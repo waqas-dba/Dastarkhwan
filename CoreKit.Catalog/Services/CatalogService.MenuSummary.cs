@@ -24,7 +24,7 @@ public sealed partial class CatalogService
         // must still answer truthfully — so every query names the tenant
         // (validated upstream against the caller's memberships) and opts
         // out of the ambient tenant filter. RLS system scope wraps the
-        // whole read for the same reason (no-op while RLS is off).
+        // whole read for the same reason.
         using var _ = _rls?.EnterSystem();
         var store = _stores is null ? null : await _stores.GetStoreByTenantAsync(tenantId, ct);
         if (store is null) return CatalogMenuSummaryDto.None;

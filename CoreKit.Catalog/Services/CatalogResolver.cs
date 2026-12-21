@@ -42,9 +42,10 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     // the DI container refuse to construct the resolver at all when a port is
     // unregistered, so a broken composition fails fast at boot/resolution
     // instead of masquerading as "no such store". The RLS scope stays
-    // optional by design: it is registered only when Access:Rls:Enabled is
-    // true (the IRlsSystemScope contract's documented pattern), and null
-    // makes the system-scope wrap a no-op while RLS is off.
+    // optional by design for partial compositions (the IRlsSystemScope
+    // contract's documented pattern); AddAccessRls registers it
+    // unconditionally, so in the composed app the wrap always declares
+    // system scope, flag on or off.
     public CatalogResolver(CatalogDbContext db, IStorePublicLookup lookup,
         ISubscriptionEntitlementReader entitlements, IBranchResolver branches,
         IRlsSystemScope? rls = null,
@@ -88,7 +89,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     {
         // Anonymous path (N-11): no tenant context exists, so the read runs
         // inside an explicit RLS system scope — the same wrap the background
-        // workers use — or, with RLS disabled (scope unregistered), unchanged.
+        // workers use (scope unregistered only in partial compositions).
         using var _ = _rls?.EnterSystem();
         var store = await ResolveVisibleStoreAsync(slug, ct);
         if (store is null) return null;

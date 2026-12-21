@@ -19,9 +19,10 @@ internal sealed class PlatformAdministratorRoleSyncService : IHostedService
         _root = root;
         _options = options;
         _logger = logger;
-        // RLS system scope (RLS plan §5), the AccessCacheInvalidationRetentionService
-        // pattern: RlsContext is registered only when Access:Rls:Enabled is true,
-        // so while the flag is off this stays null and the service runs identically.
+        // RLS system scope (RLS plan §5): RlsContext is registered
+        // unconditionally, so this startup write declares system scope even
+        // while Access:Rls:Enabled is off (the 42501 root fix, 2026-12-21).
+        // Optional only for partial compositions.
         _rls = rls;
     }
 

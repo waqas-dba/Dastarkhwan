@@ -9,12 +9,16 @@
 /// reference <c>CoreKit.Access.Contracts</c> (Tenant, Subscription, …) and so
 /// cannot reference <c>CoreKit.Access</c>'s <c>RlsContext</c> directly.
 ///
-/// Implemented by Access's <c>RlsContext</c> and registered in DI **only** when
-/// <c>Access:Rls:Enabled</c> is true. Consumers take it as an optional
-/// constructor parameter (<c>IRlsSystemScope? rls = null</c>) — the same pattern
-/// <c>AccessCacheInvalidationRetentionService</c> uses for <c>RlsContext</c> —
-/// so while RLS is disabled the parameter is null, <c>?.EnterSystem()</c> is a
-/// no-op, and the consuming service constructs and runs identically.
+/// Implemented by Access's <c>RlsContext</c> and registered in DI
+/// unconditionally: the FORCE RLS policies exist in the database as soon as
+/// their migrations are applied, so designed system-scope work must declare
+/// its scope whether or not <c>Access:Rls:Enabled</c> (the request-leg
+/// activation flag) is set — gating registration on that flag made every
+/// startup writer fail 42501 in flag-off environments (2026-12-21).
+/// Consumers still take it as an optional constructor parameter
+/// (<c>IRlsSystemScope? rls = null</c>) so partial compositions and unit
+/// tests can construct them without Access RLS wiring; null there means
+/// "no scope declared", which policied tables fail closed on.
 /// </summary>
 public interface IRlsSystemScope
 {

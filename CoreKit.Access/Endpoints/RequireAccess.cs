@@ -171,8 +171,8 @@ public static class AccessEndpointFilterExtensions
         // Non-null only from RequirePlatformScopePermissionFilter, i.e.
         // after a specific platform permission passed (FA-DB-01 must-fix
         // above). The membership-only self read passes null and stays on
-        // the narrower platform_scope SELECT leg. Null while RLS is
-        // disabled = no-op, the IRlsSystemScope pattern.
+        // the narrower platform_scope SELECT leg. Null only when RLS is
+        // unregistered (partial composition) = no-op.
         using var system = rls?.EnterSystem();
         try
         {

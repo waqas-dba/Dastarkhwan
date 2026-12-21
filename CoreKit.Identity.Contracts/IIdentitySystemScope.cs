@@ -10,8 +10,8 @@ namespace CoreKit.Identity.Contracts;
 /// are invisible post-activation and a logged-out platform token works
 /// again after restart. Identity may only reference Identity.Contracts
 /// (module boundary), so the port lives here and Integration adapts it
-/// over Access's IRlsSystemScope. Unregistered (RLS disabled / partial
-/// composition) = null = no-op, exactly the IRlsSystemScope pattern.
+/// over Access's IRlsSystemScope. Unregistered (partial composition only;
+/// AddAccessRls registers the seam unconditionally) = null = no-op.
 /// </summary>
 public interface IIdentitySystemScope
 {

@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace CoreKit.Access.Rls;
 
@@ -10,10 +11,19 @@ public sealed class RlsOptions
     public const string SectionName = "Access:Rls";
 
     /// <summary>
-    /// Off by default. This only attaches session-context interceptors; it does not create or enable
-    /// PostgreSQL RLS policies. Turn it on only after policy migrations exist and every background worker
-    /// that touches protected tables runs inside <see cref="RlsContext.EnterSystem"/>; otherwise workers
-    /// may see unfiltered rows or no rows, depending on the database schema and role.
+    /// Off by default. This flag does NOT create or remove PostgreSQL RLS
+    /// policies — the policy migrations do that, unconditionally, and a
+    /// restricted runtime role is bound by them whether or not this flag is
+    /// set. What the flag gates is only the request leg: <see cref="RlsMiddleware"/>
+    /// deriving tenant/platform scope from the authenticated request, plus the
+    /// startup activation probe. The ambient <see cref="RlsContext"/>, the
+    /// <see cref="CoreKit.Access.Contracts.IRlsSystemScope"/> seam and the
+    /// session-sync interceptors are registered unconditionally (see
+    /// <see cref="RlsServiceCollectionExtensions.AddAccessRls"/>), so designed
+    /// system-scope work — startup writers and background workers — declares
+    /// its scope to the database in every environment. Turn this on only as
+    /// part of the D-033 §9 activation act; while it is off, requests run with
+    /// no declared scope and policied tables fail closed for them.
     /// </summary>
     public bool Enabled { get; set; }
 
@@ -34,25 +44,32 @@ public sealed class RlsOptions
 public sealed class RlsBuilder
 {
     private readonly IServiceCollection _services;
-    private readonly bool _enabled;
     private readonly RlsConnectionInterceptor _connection;
     private readonly RlsCommandInterceptor _command;
     private readonly RlsTransactionInterceptor _transaction;
 
-    internal RlsBuilder(IServiceCollection services, bool enabled, RlsContext context)
+    internal RlsBuilder(IServiceCollection services, RlsContext context)
     {
         _services = services;
-        _enabled = enabled;
         _connection = new RlsConnectionInterceptor(context);
         _command = new RlsCommandInterceptor(context);
         _transaction = new RlsTransactionInterceptor(context);
     }
 
-    /// <summary>Attaches the RLS interceptors to a DbContext (requires EF Core 9+ ConfigureDbContext).</summary>
+    /// <summary>
+    /// Attaches the RLS session-sync interceptors to a DbContext (requires
+    /// EF Core 9+ ConfigureDbContext). Unconditional: the interceptors only
+    /// publish the ambient scope as app.* GUCs (inert on non-Npgsql
+    /// providers and on unpolicied tables); withholding them while
+    /// Access:Rls:Enabled is false is what made every startup writer fail
+    /// 42501 against the already-migrated FORCE RLS policies (owner live
+    /// failures 2026-12-21: FeatureFlagRegistrySynchronizer on
+    /// FLG_AuditLogs, then AccessBootstrap.EnsurePlatformRoleAsync on
+    /// ACCESS_Roles).
+    /// </summary>
     public RlsBuilder On<TContext>() where TContext : DbContext
     {
-        if (_enabled)
-            _services.ConfigureDbContext<TContext>(o => o.AddInterceptors(_connection, _command, _transaction));
+        _services.ConfigureDbContext<TContext>(o => o.AddInterceptors(_connection, _command, _transaction));
         return this;
     }
 }
@@ -67,22 +84,43 @@ public static class RlsServiceCollectionExtensions
             .Validate(o => !string.IsNullOrWhiteSpace(o.PlatformAdminPermission),
                 "Access:Rls:PlatformAdminPermission must be set.")
             .ValidateOnStart();
-        var options = configuration.GetSection(RlsOptions.SectionName).Get<RlsOptions>() ?? new RlsOptions();
+        // Registered UNCONDITIONALLY, not gated on Access:Rls:Enabled.
+        // The policies exist in the database as soon as their migrations
+        // are applied; the flag never controlled their existence, only
+        // whether the application declared a scope. Gating registration on
+        // the flag made EnterSystem() a no-op in exactly the environments
+        // where the restricted runtime role meets FORCE RLS without the
+        // activation act having run (Development on the shipped defaults):
+        // startup writers (platform-role sync, tenant role reconciliation,
+        // flag synchronization, seed bootstrap) and every background worker
+        // then read zero rows and had inserts rejected 42501.
+        //
+        // Security: registration adds no new way to reach system scope.
+        // IsSystem is set only by server code calling EnterSystem() at the
+        // pre-existing, permission- or pre-tenant-gated call sites; no
+        // header, claim or body value maps to it. The one request-driven
+        // scope setter, RlsMiddleware, stays gated on Enabled in UseRls,
+        // so while the flag is off a request declares no scope at all and
+        // the interceptors publish empty/false GUCs — the same fail-closed
+        // denial an unset GUC produced, now explicit and pool-hygienic
+        // (sync on open, reset on close).
         var context = new RlsContext();
-        if (options.Enabled)
-        {
-            services.AddSingleton(context);
-            // Contracts-level seam for background services in modules that may
-            // only reference CoreKit.Access.Contracts (RLS plan §5). Registered
-            // only when enabled, exactly like the context itself, so optional
-            // IRlsSystemScope parameters stay null while the flag is off.
-            services.AddSingleton<CoreKit.Access.Contracts.IRlsSystemScope>(context);
-        }
-        configure?.Invoke(new RlsBuilder(services, options.Enabled, context));
+        services.AddSingleton(context);
+        // Contracts-level seam for background services in modules that may
+        // only reference CoreKit.Access.Contracts (RLS plan §5).
+        services.AddSingleton<CoreKit.Access.Contracts.IRlsSystemScope>(context);
+        configure?.Invoke(new RlsBuilder(services, context));
         return services;
     }
 
-    /// <summary>Place after UseAuthentication and UseTenant. No-op when RLS is disabled.</summary>
+    /// <summary>
+    /// Place after UseAuthentication and UseTenant. No-op while
+    /// Access:Rls:Enabled is false: the request leg (tenant/platform scope
+    /// derived from the authenticated request) is the activation act's to
+    /// switch on, unlike system scope, which is always declared.
+    /// </summary>
     public static IApplicationBuilder UseRls(this IApplicationBuilder app)
-        => app.ApplicationServices.GetService<RlsContext>() is null ? app : app.UseMiddleware<RlsMiddleware>();
+        => app.ApplicationServices.GetService<IOptions<RlsOptions>>()?.Value.Enabled == true
+            ? app.UseMiddleware<RlsMiddleware>()
+            : app;
 }

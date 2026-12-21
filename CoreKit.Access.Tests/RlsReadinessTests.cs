@@ -1,4 +1,6 @@
 using CoreKit.Access.Rls;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -117,11 +119,19 @@ public sealed class RlsReadinessTests
     }
 
     [Fact]
-    public void AddAccessRls_Disabled_RegistersNeitherContextNorSystemScope()
+    public void AddAccessRls_Disabled_StillRegistersContextSystemScopeAndInterceptors()
     {
-        // The inertness contract (plan §2.2 point 4 / §5): with the flag off,
-        // background services' optional RlsContext/IRlsSystemScope parameters
-        // stay null and every service constructs and runs identically.
+        // Systemic startup-writer fix (owner live 42501s, 2026-12-21:
+        // FeatureFlagRegistrySynchronizer on FLG_AuditLogs, then
+        // AccessBootstrap.EnsurePlatformRoleAsync on ACCESS_Roles). The
+        // FORCE RLS policies bind the restricted runtime role as soon as
+        // their migrations are applied; Access:Rls:Enabled never controlled
+        // their existence. Gating registration/interceptors on the flag
+        // made EnterSystem() a no-op in flag-off environments, so every
+        // startup writer and background worker read zero rows and had
+        // inserts rejected. Registration is therefore unconditional; the
+        // flag gates only RlsMiddleware (the request leg, UseRls) and the
+        // startup activation probe.
         var services = new ServiceCollection();
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -130,11 +140,29 @@ public sealed class RlsReadinessTests
             })
             .Build();
 
-        services.AddAccessRls(configuration);
+        services.AddDbContext<CoreKit.Access.Persistence.AccessDbContext>(
+            o => o.UseNpgsql("Host=localhost;Database=not-used;Username=not-used;Password=not-used"));
+        services.AddAccessRls(configuration, rls => rls
+            .On<CoreKit.Access.Persistence.AccessDbContext>());
         using var provider = services.BuildServiceProvider();
 
-        Assert.Null(provider.GetService<RlsContext>());
-        Assert.Null(provider.GetService<IRlsSystemScope>());
+        var context = provider.GetService<RlsContext>();
+        Assert.NotNull(context);
+        Assert.Same(context, provider.GetService<IRlsSystemScope>());
+
+        // The session-sync interceptors are attached even while disabled,
+        // so a declared system scope actually reaches the database.
+        using var scope = provider.CreateScope();
+        var db = scope.ServiceProvider
+            .GetRequiredService<CoreKit.Access.Persistence.AccessDbContext>();
+        var interceptors = db.GetService<Microsoft.EntityFrameworkCore.Infrastructure.IDbContextOptions>()
+            .Extensions
+            .OfType<Microsoft.EntityFrameworkCore.Infrastructure.CoreOptionsExtension>()
+            .SelectMany(e => e.Interceptors ?? Enumerable.Empty<Microsoft.EntityFrameworkCore.Diagnostics.IInterceptor>())
+            .ToList();
+        Assert.Contains(interceptors, i => i is RlsConnectionInterceptor);
+        Assert.Contains(interceptors, i => i is RlsCommandInterceptor);
+        Assert.Contains(interceptors, i => i is RlsTransactionInterceptor);
     }
 
     [Fact]

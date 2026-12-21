@@ -181,8 +181,10 @@ public static class ServiceComposition
         builder.Services.AddTenant(builder.Configuration);
         builder.Services.AddAccess(builder.Configuration);
 
-        // FIX H1: Row-level security is now wired, but it only does anything when Access:Rls:Enabled is true
-        // (default false, so nothing changes until you decide to turn it on).
+        // RLS wiring: context, system-scope seam and session-sync interceptors are
+        // unconditional (policies bind the restricted role once migrated, flag or
+        // not — startup writers 42501'd otherwise, 2026-12-21). Access:Rls:Enabled
+        // gates only the request leg (RlsMiddleware) and the activation probe.
         builder.Services.AddAccessRls(builder.Configuration, rls => rls
             .On<IdentityDbContext>()
             .On<TenantDbContext>()

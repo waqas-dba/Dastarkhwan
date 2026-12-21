@@ -7,10 +7,10 @@ namespace CoreKit.Subscription.Services;
 
 /// <summary>
 /// Sweeps due subscriptions across ALL tenants. The optional
-/// <paramref name="rls"/> is the RLS system scope (RLS plan §5): it is only
-/// registered when <c>Access:Rls:Enabled</c> is true, so while the flag is off
-/// the parameter is null, <c>?.EnterSystem()</c> is a no-op, and this worker
-/// constructs and runs identically. When the gate is activated, each pass runs
+/// <paramref name="rls"/> is the RLS system scope (RLS plan §5),
+/// registered unconditionally (null only in partial compositions), so each
+/// pass declares system scope whether or not <c>Access:Rls:Enabled</c> is
+/// set. Each pass runs
 /// inside <c>EnterSystem()</c> so the cross-tenant sweep takes the policies'
 /// system branch.
 ///

@@ -25,9 +25,8 @@ public sealed class TenantOutboxPublisherService : BackgroundService
         _options = options.Value;
         _time = time;
         _logger = logger;
-        // RLS system scope (RLS plan §5): registered only when
-        // Access:Rls:Enabled is true; while the flag is off this stays null and
-        // the publisher constructs and runs identically.
+        // RLS system scope (RLS plan §5): registered unconditionally;
+        // optional only for partial compositions.
         _rls = rls;
     }
 

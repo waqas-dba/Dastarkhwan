@@ -158,8 +158,7 @@ public sealed class TenantResolutionMiddleware
             // policy table and the tenant GUC is only published AFTER this
             // check passes, so under the RLS interceptors the lookup would
             // see zero rows and refuse every genuine member. IRlsSystemScope
-            // is resolved per-request and is null while RLS is disabled, so
-            // the check runs identically then.
+            // is resolved per-request and registered unconditionally.
             var member = await FindMembershipAsync(context, membershipReader, tenant.Id, userId.Value, ct);
             if (member is null)
             {

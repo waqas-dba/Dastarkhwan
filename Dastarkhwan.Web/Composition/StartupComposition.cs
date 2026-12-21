@@ -468,9 +468,8 @@ public static class StartupComposition
         if (seedOptions is { Enabled: true } && !string.IsNullOrWhiteSpace(seedOptions.AdminEmail))
         {
             // RLS system scope (RLS plan §5): bootstrap writes platform-scope
-            // Access rows. RlsContext is registered only when Access:Rls:Enabled
-            // is true, so GetService returns null while the flag is off and this
-            // path runs identically.
+            // Access rows. RlsContext is registered unconditionally, so this
+            // declares system scope even while Access:Rls:Enabled is off.
             using var _ = app.Services.GetService<RlsContext>()?.EnterSystem();
             using var scope = app.Services.CreateScope();
             var bootstrap = scope.ServiceProvider.GetRequiredService<IAccessBootstrap>();

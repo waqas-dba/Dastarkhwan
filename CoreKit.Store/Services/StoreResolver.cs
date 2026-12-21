@@ -486,9 +486,9 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     {
         // Anonymous path (N-11): QR validation starts from the token with no
         // tenant context, so the chain read runs inside an explicit RLS system
-        // scope — the wrap the background workers use (IRlsSystemScope). The
-        // scope is registered only when Access:Rls:Enabled is true; while RLS
-        // is off the parameter is null and this is a no-op. Without the wrap,
+        // scope — the wrap the background workers use (IRlsSystemScope,
+        // registered unconditionally; null only in partial compositions).
+        // Without the wrap,
         // RLS activation would fail this surface closed to "no such code" for
         // every table in every store.
         using var _ = _rls?.EnterSystem();

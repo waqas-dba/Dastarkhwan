@@ -122,10 +122,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         IValidator<EraseTenantCustomerDataRequest>? eraseDataValidator = null,
         OrdersOptions? options = null,
         // B1: the RLS system scope for the anonymous public plane. Optional
-        // by design (the IRlsSystemScope contract's documented pattern): it
-        // is registered only when Access:Rls:Enabled is true, and null makes
-        // the wrap a no-op while RLS is off — the CatalogResolver /
-        // StoreResolver posture, now on the Orders public entry points too.
+        // by design for partial compositions (the IRlsSystemScope
+        // contract's documented pattern); AddAccessRls registers it
+        // unconditionally — the CatalogResolver / StoreResolver posture,
+        // now on the Orders public entry points too.
         IRlsSystemScope? rls = null,
         // B7: Identity's contact reader, for staff-activity display names.
         // Optional trailing port (the validators' posture): absent, names

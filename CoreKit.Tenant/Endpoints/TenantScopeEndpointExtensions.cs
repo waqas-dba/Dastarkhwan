@@ -84,7 +84,7 @@ internal static class TenantRouteScope
         // tenant GUC is only published at the END of this method, once
         // membership is proven — under the RLS interceptors the lookups
         // would otherwise see zero rows and refuse every genuine member.
-        // IRlsSystemScope is null while RLS is disabled (identical run).
+        // IRlsSystemScope is registered unconditionally (null only in partial compositions).
         using var systemScope = services
             .GetService<CoreKit.Access.Contracts.IRlsSystemScope>()?.EnterSystem();
 

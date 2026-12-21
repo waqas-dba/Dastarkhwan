@@ -545,7 +545,7 @@ public static class IdentityEndpointExtensions
             // app.platform_scope leg admits only platform-plane Access
             // SELECTs, so a limited identity.users.* staff member would
             // otherwise see/write zero user rows under FORCE RLS.
-            // Unregistered (RLS disabled) = null = no-op.
+            // Unregistered (partial composition only) = null = no-op.
             var items = context.HttpContext.Items;
             var hadPrevious = items.TryGetValue(PlatformScopeItemKey, out var previous);
             items[PlatformScopeItemKey] = true;

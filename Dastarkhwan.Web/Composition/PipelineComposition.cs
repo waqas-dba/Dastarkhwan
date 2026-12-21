@@ -251,7 +251,9 @@ public static class PipelineComposition
         app.UseTenant();
         // OPS-02: tenant-id log scope for the endpoint leg (ids only).
         app.UseMiddleware<TenantLogScopeMiddleware>();
-        // FIX H1: a no-op unless Access:Rls:Enabled is true. Must run after UseTenant so it sees the shop.
+        // FIX H1: unconditional since 2026-12-21 (gating the request leg on
+        // Access:Rls:Enabled hid platform membership + branch assignments in
+        // the shipped flag-off posture). Must run after UseTenant so it sees the shop.
         app.UseRls();
 
         return app;

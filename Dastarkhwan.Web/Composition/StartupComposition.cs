@@ -207,7 +207,9 @@ public static class StartupComposition
             {
                 var startupLogger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("Dastarkhwan.Startup");
                 startupLogger.LogWarning(
-                    "Access:Rls:Enabled is false; database-level row isolation is NOT active (D-033 go-live gate).");
+                    "Access:Rls:Enabled is false; the D-033 §9 activation probe is skipped. " +
+                    "Scope declaration (request + system legs) is unconditional, so migrated " +
+                    "policies still bind the restricted runtime role.");
             }
             else
             {

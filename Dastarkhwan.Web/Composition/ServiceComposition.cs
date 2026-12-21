@@ -181,10 +181,11 @@ public static class ServiceComposition
         builder.Services.AddTenant(builder.Configuration);
         builder.Services.AddAccess(builder.Configuration);
 
-        // RLS wiring: context, system-scope seam and session-sync interceptors are
-        // unconditional (policies bind the restricted role once migrated, flag or
-        // not — startup writers 42501'd otherwise, 2026-12-21). Access:Rls:Enabled
-        // gates only the request leg (RlsMiddleware) and the activation probe.
+        // RLS wiring: context, system-scope seam, session-sync interceptors and
+        // the request leg (RlsMiddleware via UseRls) are unconditional (policies
+        // bind the restricted role once migrated, flag or not — startup writers
+        // 42501'd and platform/branch membership read as absent otherwise,
+        // 2026-12-21). Access:Rls:Enabled gates only the §9 activation probe.
         builder.Services.AddAccessRls(builder.Configuration, rls => rls
             .On<IdentityDbContext>()
             .On<TenantDbContext>()

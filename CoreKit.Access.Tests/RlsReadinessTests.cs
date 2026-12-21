@@ -1,4 +1,5 @@
 using CoreKit.Access.Rls;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Configuration;
@@ -130,8 +131,9 @@ public sealed class RlsReadinessTests
         // made EnterSystem() a no-op in flag-off environments, so every
         // startup writer and background worker read zero rows and had
         // inserts rejected. Registration is therefore unconditional; the
-        // flag gates only RlsMiddleware (the request leg, UseRls) and the
-        // startup activation probe.
+        // flag gates only the startup activation probe (the request leg
+        // joined the unconditional set in the 2026-12-21 owner
+        // regression fix pinned below).
         var services = new ServiceCollection();
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -182,6 +184,104 @@ public sealed class RlsReadinessTests
         var context = provider.GetService<RlsContext>();
         Assert.NotNull(context);
         Assert.Same(context, provider.GetService<IRlsSystemScope>());
+    }
+
+    [Fact]
+    public async Task UseRls_Disabled_StillDeclaresRequestScope_TenantAndPlatformItemsReachGucs()
+    {
+        // Owner regression 2026-12-21 (after the systemic startup fix
+        // landed): with Access:Rls:Enabled=false — the shipped default,
+        // and the owner's posture once the tracked Development file was
+        // removed — the app started and login succeeded, but platform
+        // login answered "not a platform member" and the tenant portal
+        // "not assigned to any branch". Root: the interceptors were
+        // unconditional and published explicit empty/false GUCs, while
+        // RlsMiddleware (the only EnterRequest caller, and
+        // RlsContext.Current merges the validated tenant item / the
+        // check-then-scope platform item only inside EnterRequest)
+        // stayed gated on the flag. FORCE policies therefore hid
+        // ACCESS_PlatformMembers and every tenant/branch assignment
+        // row. The request leg is now unconditional like the system
+        // leg; Enabled gates only the §9 activation probe.
+        var services = new ServiceCollection();
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Access:Rls:Enabled"] = "false",
+            })
+            .Build();
+        services.AddAccessRls(configuration);
+        services.Configure<AccessOptions>(_ => { });
+        services.AddSingleton<IPermissionChecker, DenyAllPermissionChecker>();
+        using var provider = services.BuildServiceProvider();
+        var rls = provider.GetRequiredService<RlsContext>();
+
+        var userId = Guid.NewGuid();
+        var tenantId = Guid.NewGuid();
+        RlsState? seen = null;
+        var app = new ApplicationBuilder(provider);
+        app.UseRls();
+        app.Run(http =>
+        {
+            // What TenantResolutionMiddleware / the platform
+            // check-then-scope filter publish during the request.
+            http.Items[AccessScopeContextItemKeys.TenantId] = tenantId;
+            http.Items[AccessScopeContextItemKeys.PlatformScope] = true;
+            seen = rls.Current;
+            return Task.CompletedTask;
+        });
+
+        var http = new DefaultHttpContext
+        {
+            RequestServices = provider,
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+                new[] { new Claim("sub", userId.ToString()) }, "test")),
+        };
+        await app.Build()(http);
+
+        Assert.NotNull(seen);
+        Assert.Equal(userId, seen!.Value.UserId);
+        Assert.Equal(tenantId, seen.Value.TenantId);
+        Assert.True(seen.Value.IsPlatformScope);
+        // FA-DB-01 split preserved: the platform item never becomes
+        // the DB-confirmed admin leg, and no system scope leaks in.
+        Assert.False(seen.Value.IsPlatformAdmin);
+        Assert.False(seen.Value.IsSystem);
+        // Scope is restored when the request leg ends.
+        Assert.Null(rls.Current.TenantId);
+        Assert.False(rls.Current.IsPlatformScope);
+    }
+
+    [Fact]
+    public async Task UseRls_WithoutAddAccessRls_IsNoOp_PartialComposition()
+    {
+        // The one remaining no-op: a partial composition that never
+        // registered RLS at all must not fail pipeline construction.
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var ran = false;
+        var app = new ApplicationBuilder(provider);
+        app.UseRls();
+        app.Run(_ =>
+        {
+            ran = true;
+            return Task.CompletedTask;
+        });
+
+        await app.Build()(new DefaultHttpContext { RequestServices = provider });
+
+        Assert.True(ran);
+    }
+
+    private sealed class DenyAllPermissionChecker : IPermissionChecker
+    {
+        public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+            => Task.FromResult(false);
+
+        public Task<bool> HasFreshPermissionAsync(string permission, CancellationToken ct = default)
+            => Task.FromResult(false);
+
+        public Task<bool> HasPlatformPermissionAsync(string permission, CancellationToken ct = default)
+            => Task.FromResult(false);
     }
 
     [Fact]

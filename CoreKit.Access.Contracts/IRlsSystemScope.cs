@@ -12,9 +12,10 @@
 /// Implemented by Access's <c>RlsContext</c> and registered in DI
 /// unconditionally: the FORCE RLS policies exist in the database as soon as
 /// their migrations are applied, so designed system-scope work must declare
-/// its scope whether or not <c>Access:Rls:Enabled</c> (the request-leg
-/// activation flag) is set — gating registration on that flag made every
-/// startup writer fail 42501 in flag-off environments (2026-12-21).
+/// its scope whether or not <c>Access:Rls:Enabled</c> (now only the §9
+/// activation-probe flag; the request leg is unconditional too) is set —
+/// gating registration on that flag made every startup writer fail 42501
+/// in flag-off environments (2026-12-21).
 /// Consumers still take it as an optional constructor parameter
 /// (<c>IRlsSystemScope? rls = null</c>) so partial compositions and unit
 /// tests can construct them without Access RLS wiring; null there means

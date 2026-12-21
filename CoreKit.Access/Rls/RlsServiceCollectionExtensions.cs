@@ -2,7 +2,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Options;
 
 namespace CoreKit.Access.Rls;
 
@@ -14,16 +13,23 @@ public sealed class RlsOptions
     /// Off by default. This flag does NOT create or remove PostgreSQL RLS
     /// policies — the policy migrations do that, unconditionally, and a
     /// restricted runtime role is bound by them whether or not this flag is
-    /// set. What the flag gates is only the request leg: <see cref="RlsMiddleware"/>
-    /// deriving tenant/platform scope from the authenticated request, plus the
-    /// startup activation probe. The ambient <see cref="RlsContext"/>, the
-    /// <see cref="CoreKit.Access.Contracts.IRlsSystemScope"/> seam and the
-    /// session-sync interceptors are registered unconditionally (see
-    /// <see cref="RlsServiceCollectionExtensions.AddAccessRls"/>), so designed
-    /// system-scope work — startup writers and background workers — declares
-    /// its scope to the database in every environment. Turn this on only as
-    /// part of the D-033 §9 activation act; while it is off, requests run with
-    /// no declared scope and policied tables fail closed for them.
+    /// set. Nor does it gate scope declaration any more: the ambient
+    /// <see cref="RlsContext"/>, the
+    /// <see cref="CoreKit.Access.Contracts.IRlsSystemScope"/> seam, the
+    /// session-sync interceptors AND the request leg
+    /// (<see cref="RlsMiddleware"/>, via
+    /// <see cref="RlsServiceCollectionExtensions.UseRls"/>) are all
+    /// unconditional, because a policied database with no declared scope
+    /// is not "RLS off" — it is every membership/assignment row hidden
+    /// (owner regression 2026-12-21: platform login answered "not a
+    /// platform member" and the tenant portal "not assigned to any
+    /// branch" while the flag was off, because the tenant/platform
+    /// request items never reached the app.* GUCs). What the flag still
+    /// gates is only the D-033 §9 activation posture: the startup probe
+    /// that inventories policied tables and refuses a half-activated
+    /// deployment, and the <see cref="RequireInProduction"/> gate. Turn
+    /// it on as part of that activation act; leaving it off no longer
+    /// changes what any request can see.
     /// </summary>
     public bool Enabled { get; set; }
 
@@ -99,11 +105,17 @@ public static class RlsServiceCollectionExtensions
         // IsSystem is set only by server code calling EnterSystem() at the
         // pre-existing, permission- or pre-tenant-gated call sites; no
         // header, claim or body value maps to it. The one request-driven
-        // scope setter, RlsMiddleware, stays gated on Enabled in UseRls,
-        // so while the flag is off a request declares no scope at all and
-        // the interceptors publish empty/false GUCs — the same fail-closed
-        // denial an unset GUC produced, now explicit and pool-hygienic
-        // (sync on open, reset on close).
+        // scope setter, RlsMiddleware, is likewise unconditional in
+        // UseRls (2026-12-21 owner regression): gating it on Enabled
+        // while the interceptors published explicit empty/false GUCs
+        // meant the validated tenant item and the check-then-scope
+        // platform item never reached the database, so platform
+        // membership and branch assignments read as absent in exactly
+        // the shipped-default (flag-off) posture. The middleware derives
+        // scope only from the authenticated principal, the
+        // membership-validated tenant item and a DB-confirmed platform
+        // permission — declaring it always grants nothing the request
+        // did not already prove.
         var context = new RlsContext();
         services.AddSingleton(context);
         // Contracts-level seam for background services in modules that may
@@ -114,13 +126,24 @@ public static class RlsServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Place after UseAuthentication and UseTenant. No-op while
-    /// Access:Rls:Enabled is false: the request leg (tenant/platform scope
-    /// derived from the authenticated request) is the activation act's to
-    /// switch on, unlike system scope, which is always declared.
+    /// Place after UseAuthentication and UseTenant. Unconditional
+    /// whenever <see cref="AddAccessRls"/> was registered — deliberately
+    /// NOT gated on Access:Rls:Enabled (owner regression 2026-12-21).
+    /// The FORCE policies bind the restricted runtime role as soon as
+    /// their migrations are applied, and the interceptors publish the
+    /// ambient scope on every command; if the request leg stays off,
+    /// that scope is permanently empty/false, the validated tenant
+    /// item and the check-then-scope platform item never reach the
+    /// app.* GUCs (RlsContext.Current merges request items only inside
+    /// EnterRequest), and platform membership, tenant membership and
+    /// branch assignments all read as absent — "not a platform
+    /// member" / "not assigned to any branch" in the shipped-default
+    /// flag-off posture. Enabled now gates only the D-033 §9 startup
+    /// activation probe. No-op only in a partial composition that
+    /// never called AddAccessRls.
     /// </summary>
     public static IApplicationBuilder UseRls(this IApplicationBuilder app)
-        => app.ApplicationServices.GetService<IOptions<RlsOptions>>()?.Value.Enabled == true
+        => app.ApplicationServices.GetService<RlsContext>() is not null
             ? app.UseMiddleware<RlsMiddleware>()
             : app;
 }

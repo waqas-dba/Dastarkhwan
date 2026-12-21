@@ -14,7 +14,7 @@ public sealed class FeatureFlagEvaluationTests
         bool defaultEnabled = true,
         bool killSwitch = false,
         params string[] environments)
-        => new("reports.advanced", lifecycle, defaultEnabled,
+        => new("test.sample_feature", lifecycle, defaultEnabled,
             environments.Length == 0 ? new[] { "Production" } : environments, killSwitch);
 
     private static bool Eval(FeatureFlagDefinition? def,

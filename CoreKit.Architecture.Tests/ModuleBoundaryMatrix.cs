@@ -46,7 +46,9 @@ internal static class ModuleBoundaryMatrix
             // D-149: Payments owns COD lifecycle; contracts-only outward.
             ["CoreKit.Payments"] = new[] { "CoreKit.Payments.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" }, // P1: shared IdempotencyFingerprint kernel
             // D-173: Printing owns branch print policy + print documents; contracts-only outward.
-            ["CoreKit.Printing"] = new[] { "CoreKit.Printing.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts" },
+            // FeatureFlags.Contracts joins as the first flag consumer
+            // (printing.enabled, owner 2026-12-20): evaluator + key only.
+            ["CoreKit.Printing"] = new[] { "CoreKit.Printing.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.FeatureFlags.Contracts" },
             // VER-02: FeatureFlags owns release flags; Subscription.Contracts
             // only to validate the entitlement-dependency key is a known key.
             ["CoreKit.FeatureFlags"] = new[] { "CoreKit.FeatureFlags.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Subscription.Contracts" },
@@ -156,7 +158,10 @@ internal static class ModuleBoundaryMatrix
             {
                 "CoreKit.Printing.Contracts/CoreKit.Printing.Contracts.csproj",
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
-                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj"
+                "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                // First feature-flag consumer (printing.enabled):
+                // contracts only, evaluator + registry key.
+                "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj"
             },
             ["CoreKit.FeatureFlags/CoreKit.FeatureFlags.csproj"] = new[]
             {

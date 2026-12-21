@@ -7,6 +7,9 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\CoreKit.Printing.Contracts\CoreKit.Printing.Contracts.csproj" />
+    <!-- First feature-flag consumer (owner 2026-12-20): contracts only,
+         for IFeatureFlagEvaluator + the printing.enabled registry key. -->
+    <ProjectReference Include="..\CoreKit.FeatureFlags.Contracts\CoreKit.FeatureFlags.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Access.Contracts\CoreKit.Access.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Tenant.Contracts\CoreKit.Tenant.Contracts.csproj" />
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.13" />

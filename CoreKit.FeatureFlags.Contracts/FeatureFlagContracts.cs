@@ -128,9 +128,11 @@ public sealed record FeatureFlagTenantOverrideDto(
     DateTime ChangedAtUtc);
 
 /// <summary>Create a flag. Key is dotted lowercase (e.g.
-/// "reports.advanced") and immutable afterwards. New flags should be
-/// created Proposed/InDevelopment/Preview with DefaultEnabled false —
-/// deploy dark, enable progressively.</summary>
+/// "printing.enabled") and immutable afterwards. Only a key the code
+/// registry declares can be configured, and a subscription
+/// entitlement key can never be a flag key. New flags are always
+/// created Proposed with DefaultEnabled false — deploy dark, enable
+/// progressively.</summary>
 public sealed record CreateFeatureFlagRequest(
     string Key,
     string Name,
@@ -166,11 +168,19 @@ public sealed record CreateFeatureFlagRequest(
 /// stays engaged) and on any transition that turns the flag on for
 /// anyone new. ConcurrencyStamp is REQUIRED: echo the stamp from the
 /// DTO you read; empty is a validation failure and a stale stamp is a
-/// 409 feature_flags.concurrency_conflict.</summary>
+/// 409 feature_flags.concurrency_conflict. Environments may be
+/// OMITTED or sent as null: the stored environment allowlist is then
+/// preserved exactly, never rewritten to the effective (registry-
+/// intersected) subset. That tolerance is what lets the emergency
+/// stop engage and release without round-tripping environments —
+/// including when a registry change has shrunk the effective list to
+/// empty. An environments list that IS provided is validated as
+/// before (at least one supported environment, "*" = every
+/// supported environment).</summary>
 public sealed record UpdateFeatureFlagRequest(
     FeatureFlagLifecycle Lifecycle,
     bool DefaultEnabled,
-    IReadOnlyList<string> Environments,
+    IReadOnlyList<string>? Environments,
     bool KillSwitch,
     string? Reason = null,
     Guid ConcurrencyStamp = default,
@@ -272,11 +282,39 @@ public sealed record RegisteredFeatureFlag(
     string? RetiredInRelease = null);
 
 /// <summary>Current supported flag definitions. Add entries only alongside
-/// implemented, server-enforced feature gates. Empty until such a feature
-/// is approved; do not mirror subscription entitlements as flags.</summary>
+/// implemented, server-enforced feature gates; do not mirror
+/// subscription entitlements as flags (synchronization refuses an
+/// entitlement key registered as a flag key, and refuses a numeric
+/// entitlement as a flag's dependency). Every entry is born dark at
+/// synchronization (Proposed, default off, Nobody) until platform
+/// administration deliberately moves it to Preview (assigned
+/// businesses) or Released with the default on (everyone).</summary>
 public static class KnownFeatureFlags
 {
-    public static IReadOnlyList<RegisteredFeatureFlag> All { get; } = Array.Empty<RegisteredFeatureFlag>();
+    /// <summary>Receipt and kitchen printing (the first consumer,
+    /// owner-approved 2026-12-20). The Printing service evaluates
+    /// this key server-side, after its permission checks, before
+    /// generating a receipt/kitchen print document or changing
+    /// printer settings. Viewing printer settings stays available
+    /// when the flag is off, and test print is a local browser action
+    /// with no server leg. There is deliberately NO entitlement
+    /// dependency: printing has no plan entitlement, so the flag is
+    /// a purely operational release/emergency control and inventing
+    /// a dependency would couple it to a plan fact that does not
+    /// exist.</summary>
+    public const string PrintingEnabled = "printing.enabled";
+
+    public static IReadOnlyList<RegisteredFeatureFlag> All { get; } = new[]
+    {
+        new RegisteredFeatureFlag(
+            PrintingEnabled,
+            "Receipt and kitchen printing",
+            "Controls generating customer receipt and kitchen ticket print documents and changing printer settings. Viewing printer settings and test print stay available when this is off.",
+            "Printing",
+            EntitlementKeyDependency: null,
+            SupportedEnvironments: new[] { "Development", "Staging", "Production" },
+            IntroducedInRelease: "2026.12.20.1"),
+    };
 
     private static readonly IReadOnlyDictionary<string, RegisteredFeatureFlag> ByKey =
         All.ToDictionary(x => x.Key, StringComparer.Ordinal);
@@ -389,7 +427,13 @@ public interface IFeatureFlagService
 }
 
 /// <summary>Server-side evaluation for gated operations in other
-/// modules (composed through Integration). Unknown key = disabled.</summary>
+/// modules. Unknown key = disabled, and an empty tenant id
+/// (Guid.Empty — a defaulted or unresolved tenant) is ALWAYS
+/// disabled: evaluation fails closed, never on, for a caller that
+/// cannot name its tenant. The tenant id must come from the
+/// authenticated/resolved tenant context, never from client input,
+/// and the caller must still enforce its own permission and
+/// business rules (flag AND permission AND business).</summary>
 public interface IFeatureFlagEvaluator
 {
     Task<bool> IsEnabledAsync(string key, Guid tenantId, CancellationToken ct = default);

@@ -217,21 +217,28 @@ public interface IPrintingTenantStatusChecker
 public interface IPrintingService
 {
     /// <summary>Branch print policy read (store.view | orders.view |
-    /// kitchen.view, own-branch).</summary>
+    /// kitchen.view, own-branch). NOT feature-flag gated: the read
+    /// stays available while printing is turned off.</summary>
     Task<PrintingResult<BranchPrintSettingsDto>> GetSettingsAsync(Guid branchId, CancellationToken ct = default);
 
     /// <summary>Branch print policy replace (fresh store.manage |
     /// branches.manage own-branch; Closed freeze; no-change succeeds
-    /// without a save or audit row).</summary>
+    /// without a save or audit row). Also requires the
+    /// printing.enabled feature flag for the caller's tenant:
+    /// flag off answers 403 printing.feature_disabled after the
+    /// permission/branch legs.</summary>
     Task<PrintingResult<BranchPrintSettingsDto>> UpdateSettingsAsync(
         Guid branchId, UpdateBranchPrintSettingsRequest request, CancellationToken ct = default);
 
     /// <summary>Customer receipt document (orders.view, own-branch).
-    /// Policy gates the print action, not this read.</summary>
+    /// Branch policy gates the print action, not this read; the
+    /// printing.enabled feature flag DOES gate generating the
+    /// document (403 printing.feature_disabled when off).</summary>
     Task<PrintingResult<ReceiptPrintDocumentDto>> GetReceiptDocumentAsync(Guid orderId, CancellationToken ct = default);
 
     /// <summary>Kitchen ticket document (kitchen.view | orders.view,
-    /// own-branch — a kitchen-only holder works).</summary>
+    /// own-branch — a kitchen-only holder works). Gated by the
+    /// printing.enabled feature flag like the receipt document.</summary>
     Task<PrintingResult<KitchenPrintDocumentDto>> GetKitchenDocumentAsync(Guid orderId, CancellationToken ct = default);
 }
 

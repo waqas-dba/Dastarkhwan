@@ -220,6 +220,13 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
             return Fail<FeatureFlagDto>("feature_flags.validation", "Flag details are required.");
         if (await ValidationFailureAsync(_createValidator, request, ct) is { } invalid)
             return invalid;
+        // A subscription entitlement key can never be configured as
+        // a flag, registered or not (synchronization refuses it in
+        // the code registry; this is the same rule on the write
+        // path, so the two gates can never be mirrored by hand).
+        if (KnownEntitlementKeys.IsKnown(request.Key))
+            return Fail<FeatureFlagDto>("feature_flags.entitlement_key_reserved",
+                "That key is a subscription plan feature, not a feature flag. Plan features and feature flags are separate switches.", 400);
         if (!_registry.TryGet(request.Key, out _))
             return Fail<FeatureFlagDto>("feature_flags.key_not_registered",
                 "This feature is not registered in the application, so it cannot be configured.", 400);
@@ -247,6 +254,9 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
             || !EnvironmentsSupported(request.Environments, definition))
             return Fail<FeatureFlagDto>("feature_flags.definition_immutable",
                 "Feature name, description, module, release, environments and subscription requirement are set by the application definition.");
+        if (EntitlementDependencyFailure<FeatureFlagDto>(
+                definition.EntitlementKeyDependency) is { } dependencyFailure)
+            return dependencyFailure;
         var row = new FeatureFlag
         {
             Key = key,
@@ -305,14 +315,37 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
         // reloads instead of acting on a flag that already moved.
         if (request.ConcurrencyStamp != row.ConcurrencyStamp)
             return ConcurrencyConflict<FeatureFlagDto>();
-        if (!EnvironmentsSupported(request.Environments, registered))
-            return Fail<FeatureFlagDto>("feature_flags.environment_not_supported",
-                "Choose only environments supported by this feature.");
-        // "*" normalizes to the explicit supported list (canonical
-        // casing, deduplicated): the stored allowlist always names
-        // real environments, so a later registry change cannot widen
-        // it silently. Legacy stored "*" still expands at read/eval.
-        var normalizedEnvironments = NormalizeEnvironments(request.Environments, registered);
+        // Environments omitted/null = preserve the stored allowlist
+        // EXACTLY. The emergency stop must engage and release
+        // without round-tripping environments: round-tripping the
+        // effective (registry-intersected) list would silently
+        // rewrite the stored list, and when a registry change has
+        // shrunk the effective list to empty it would refuse the
+        // emergency write outright. A list that IS provided is
+        // validated and normalized exactly as before.
+        var preserveEnvironments = request.Environments is null;
+        IReadOnlyList<string> normalizedEnvironments;
+        if (preserveEnvironments)
+        {
+            // Evaluation-facing shape of the preserved list (legacy
+            // "*" expanded, unsupported names intersected away) for
+            // the retired-no-op and turn-on checks below; the stored
+            // string itself is written back untouched.
+            normalizedEnvironments = EffectiveEnvironments(
+                SplitEnvironments(row.Environments), registered);
+        }
+        else
+        {
+            if (!EnvironmentsSupported(request.Environments!, registered))
+                return Fail<FeatureFlagDto>("feature_flags.environment_not_supported",
+                    "Choose only environments supported by this feature.");
+            // "*" normalizes to the explicit supported list
+            // (canonical casing, deduplicated): the stored allowlist
+            // always names real environments, so a later registry
+            // change cannot widen it silently. Legacy stored "*"
+            // still expands at read/eval.
+            normalizedEnvironments = NormalizeEnvironments(request.Environments!, registered);
+        }
         // Retired is terminal and immutable: the only PUT accepted is
         // an exact no-op (same lifecycle/default/environments/kill
         // switch), which writes nothing — no revision bump, no audit
@@ -357,7 +390,12 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
 
         row.Lifecycle = request.Lifecycle;
         row.DefaultEnabled = request.DefaultEnabled;
-        row.Environments = JoinEnvironments(normalizedEnvironments);
+        // Omitted environments: the stored allowlist string stands
+        // exactly as it was (unsupported/legacy entries included),
+        // so releasing an emergency stop restores the prior
+        // audience and settings bit for bit.
+        if (!preserveEnvironments)
+            row.Environments = JoinEnvironments(normalizedEnvironments);
         row.KillSwitch = request.KillSwitch;
         row.ConfigRevision++;
         row.UpdatedAtUtc = UtcNow;
@@ -504,6 +542,12 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
 
     public async Task<bool> IsEnabledAsync(string key, Guid tenantId, CancellationToken ct = default)
     {
+        // An empty tenant id is a defaulted/unresolved caller, never
+        // a real business: fail closed before any snapshot,
+        // override, internal-tenant or entitlement leg can answer
+        // on for it (a Released/default-on flag previously
+        // evaluated true for Guid.Empty).
+        if (tenantId == Guid.Empty) return false;
         var snapshot = await GetSnapshotAsync(ct);
         var normalized = NormalizeKey(key);
         return await IsEnabledFromSnapshotAsync(normalized, tenantId, snapshot, ct);
@@ -512,6 +556,11 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
     private async Task<bool> IsEnabledFromSnapshotAsync(string normalized, Guid tenantId,
         FeatureFlagSnapshot snapshot, CancellationToken ct)
     {
+        if (tenantId == Guid.Empty) return false;
+        // An entitlement key is never a flag key, even if a stored
+        // row and a registry entry somehow carry one (sync and the
+        // create path refuse it; evaluation is the last leg).
+        if (KnownEntitlementKeys.IsKnown(normalized)) return false;
         if (!snapshot.Definitions.TryGetValue(normalized, out var definition))
         {
             if (_cache.ShouldWarnUnknown(normalized))
@@ -543,6 +592,12 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
     public async Task<EvaluatedFeatureFlagsDto> EvaluateAllAsync(
         Guid tenantId, CancellationToken ct = default)
     {
+        // Empty tenant: no flag is on and none is listed (absence
+        // is disabled on every client) — the same fail-closed rule
+        // as the single-key evaluation.
+        if (tenantId == Guid.Empty)
+            return new EvaluatedFeatureFlagsDto(tenantId, _options.EnvironmentName,
+                _cache.Generation, new Dictionary<string, bool>(StringComparer.Ordinal));
         var snapshot = await GetSnapshotAsync(ct);
         var flags = new Dictionary<string, bool>(StringComparer.Ordinal);
         foreach (var definition in snapshot.Definitions.Values.OrderBy(d => d.Key, StringComparer.Ordinal))
@@ -558,7 +613,8 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
         // context, never a request value. No permission leg — the
         // evaluated set is presentation facts for the caller's own
         // tenant (every gated operation re-evaluates server-side).
-        if (!_tenant.IsResolved || _tenant.Id is not { } tenantId)
+        if (!_tenant.IsResolved || _tenant.Id is not { } tenantId
+            || tenantId == Guid.Empty)
             return Fail<EvaluatedFeatureFlagsDto>("tenant.required",
                 "A resolved tenant is required.", 400);
         return FeatureFlagResult<EvaluatedFeatureFlagsDto>.Success(
@@ -700,17 +756,23 @@ public sealed class FeatureFlagService : IFeatureFlagService, IFeatureFlagEvalua
             "feature_flags.validation", errors[0].Message, 400, errors);
     }
 
-    /// <summary>The entitlement dependency is informational (the flag
-    /// never grants it) but checked: naming a key the application does
-    /// not read would document a gate that does not exist.</summary>
+    /// <summary>The entitlement dependency is an evaluated AND-gate
+    /// (the flag never grants it): naming a key the application does
+    /// not read would document a gate that does not exist, and a
+    /// numeric entitlement (a limit) read as on/off would be a
+    /// silently wrong gate. Synchronization enforces the same rule
+    /// on the code registry; this is the write-path leg.</summary>
     private static FeatureFlagResult<T>? EntitlementDependencyFailure<T>(string? dependency)
     {
         var cleaned = Clean(dependency);
         if (cleaned is null) return null;
-        return KnownEntitlementKeys.IsKnown(cleaned)
+        if (!KnownEntitlementKeys.TryGet(cleaned, out var known))
+            return Fail<T>("feature_flags.entitlement_dependency_invalid",
+                "The subscription requirement is not a known plan feature.");
+        return known.Type == EntitlementType.Boolean
             ? null
-            : Fail<T>("feature_flags.entitlement_dependency_unknown",
-                "The entitlement dependency is not a known entitlement key.");
+            : Fail<T>("feature_flags.entitlement_dependency_invalid",
+                "The subscription requirement must be an on/off plan feature, not a numeric limit.");
     }
 
     private static FeatureFlagResult<T> NotFound<T>()

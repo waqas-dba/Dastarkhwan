@@ -10,7 +10,7 @@ namespace CoreKit.FeatureFlags.Validation;
 public static partial class FeatureFlagShape
 {
     /// <summary>Dotted lowercase key, at least two segments
-    /// (e.g. "reports.advanced").</summary>
+    /// (e.g. "printing.enabled").</summary>
     [GeneratedRegex("^[a-z][a-z0-9_]{0,39}(\\.[a-z][a-z0-9_]{0,39})+$")]
     public static partial Regex KeyPattern();
 
@@ -92,7 +92,7 @@ public sealed class CreateFeatureFlagRequestValidator : AbstractValidator<Create
     public CreateFeatureFlagRequestValidator()
     {
         RuleFor(r => r.Key).Must(FeatureFlagShape.IsValidKey)
-            .WithMessage("The flag key must be dotted lowercase, for example reports.advanced. The keys registry and audit are reserved.");
+            .WithMessage("The flag key must be dotted lowercase, for example printing.enabled. The keys registry and audit are reserved.");
         RuleFor(r => r.Name).NotEmpty().MaximumLength(160);
         RuleFor(r => r.Description).MaximumLength(1000);
         RuleFor(r => r.OwningModule)
@@ -125,10 +125,16 @@ public sealed class UpdateFeatureFlagRequestValidator : AbstractValidator<Update
         RuleFor(r => r.Description).MaximumLength(1000);
         RuleFor(r => r.OwningModule).MaximumLength(60);
         RuleFor(r => r.Lifecycle).IsInEnum();
-        RuleFor(r => r.Environments).NotNull()
-            .Must(envs => envs is not null && envs.Count >= 1
-                && envs.All(FeatureFlagShape.IsValidEnvironment))
-            .WithMessage("Name at least one environment (or * for every environment).");
+        // Environments may be omitted/null on update: the stored
+        // allowlist is then preserved exactly (the emergency-stop
+        // path must not round-trip environments, and must keep
+        // working when a registry change shrank the effective list
+        // to empty). A list that IS provided keeps the historical
+        // shape rule — at least one valid environment name.
+        RuleFor(r => r.Environments)
+            .Must(envs => envs is null || (envs.Count >= 1
+                && envs.All(FeatureFlagShape.IsValidEnvironment)))
+            .WithMessage("Name at least one environment (or * for every environment), or omit environments to keep the saved list.");
         RuleFor(r => r.EntitlementKeyDependency).MaximumLength(100);
         RuleFor(r => r.IntroducedInRelease).MaximumLength(40);
         RuleFor(r => r.RetiredInRelease).MaximumLength(40)

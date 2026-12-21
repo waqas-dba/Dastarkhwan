@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using CoreKit.Access.Contracts;
+using CoreKit.FeatureFlags.Contracts;
 using CoreKit.Printing.Contracts;
 using CoreKit.Printing.Domain;
 using CoreKit.Printing.Persistence;
@@ -23,6 +24,18 @@ namespace CoreKit.Printing.Services;
 /// the settings write: a document read never changes order status,
 /// and branch policy gates the print action in the UI, never the
 /// document read.
+///
+/// Feature flag (first consumer, owner 2026-12-20): the
+/// printing.enabled flag is evaluated server-side here, AFTER the
+/// permission/tenant/branch legs, before generating a receipt or
+/// kitchen print document and before changing printer settings —
+/// flag AND permission are both required, and the tenant comes from
+/// the resolved tenant context, never from client input. Viewing
+/// printer settings is deliberately NOT gated (gating the read
+/// would make clients fall back to printing-on defaults and show
+/// print actions the server then refuses); test print is a local
+/// browser action with no server leg and stays available. Orders,
+/// payments and the kitchen board are untouched by the flag.
 /// </summary>
 public sealed partial class PrintingService : IPrintingService
 {
@@ -38,6 +51,7 @@ public sealed partial class PrintingService : IPrintingService
     private readonly ILogger<PrintingService>? _logger;
     private readonly IValidator<UpdateBranchPrintSettingsRequest> _settingsValidator;
     private readonly IBranchAccessGuard? _branchGuard;
+    private readonly IFeatureFlagEvaluator? _featureFlags;
 
     public PrintingService(PrintingDbContext db, ICurrentTenant tenant, IHttpContextAccessor http,
         TimeProvider time,
@@ -48,7 +62,8 @@ public sealed partial class PrintingService : IPrintingService
         IRlsSystemScope? rls = null,
         ILogger<PrintingService>? logger = null,
         IValidator<UpdateBranchPrintSettingsRequest>? settingsValidator = null,
-        IBranchAccessGuard? branchGuard = null)
+        IBranchAccessGuard? branchGuard = null,
+        IFeatureFlagEvaluator? featureFlags = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time;
         _permissions = permissions; _tenantStatus = tenantStatus;
@@ -56,6 +71,7 @@ public sealed partial class PrintingService : IPrintingService
         _rls = rls; _logger = logger;
         _settingsValidator = settingsValidator ?? new UpdateBranchPrintSettingsRequestValidator();
         _branchGuard = branchGuard;
+        _featureFlags = featureFlags;
     }
 
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
@@ -114,6 +130,38 @@ public sealed partial class PrintingService : IPrintingService
             return (Guid.Empty, Fail<T>("printing.tenant_suspended",
                 "The tenant is not active; printing operations are unavailable.", 403));
         return (tenantId, null);
+    }
+
+    /// <summary>The printing.enabled feature-flag leg, evaluated
+    /// only after permission, tenant and branch/order existence have
+    /// passed, so a caller without permission still gets the
+    /// permission refusal and an unknown branch/order still answers
+    /// not-found. Fail closed on every non-granting shape: empty
+    /// tenant, evaluator not wired, evaluator throwing, or the flag
+    /// simply off (born dark, Nobody, Block, kill switch, or a flag
+    /// store failure all evaluate off). Caller cancellation
+    /// propagates. The refusal is the module's existing problem
+    /// envelope with a stable code the client can match.</summary>
+    private async Task<PrintingResult<T>?> FeatureGateAsync<T>(
+        Guid tenantId, CancellationToken ct)
+    {
+        if (tenantId != Guid.Empty && _featureFlags is not null)
+        {
+            try
+            {
+                if (await _featureFlags.IsEnabledAsync(
+                        KnownFeatureFlags.PrintingEnabled, tenantId, ct))
+                    return null;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning(ex,
+                    "Printing refused for tenant {TenantId}: the printing feature flag could not be evaluated.",
+                    tenantId);
+            }
+        }
+        return Fail<T>("printing.feature_disabled",
+            "Printing is turned off for this business right now.", 403);
     }
 
     /// <summary>Own-branch narrowing: any of the given permissions held
@@ -245,6 +293,9 @@ public sealed partial class PrintingService : IPrintingService
             row?.ShowLogoOnReceipt ?? true,
             row?.ReceiptFooterText);
 
+    // Deliberately NOT feature-flag gated: settings read stays
+    // available while printing is off, so clients and support see
+    // the real saved policy instead of degrading to defaults.
     public async Task<PrintingResult<BranchPrintSettingsDto>> GetSettingsAsync(
         Guid branchId, CancellationToken ct = default)
     {
@@ -292,6 +343,10 @@ public sealed partial class PrintingService : IPrintingService
         if (branch.IsBranchClosed)
             return Fail<BranchPrintSettingsDto>("printing.invalid_transition",
                 "A Closed branch's print settings can no longer be changed.", 409);
+        // Feature-flag leg: changing printer settings is gated;
+        // viewing them (GetSettingsAsync) is not.
+        if (await FeatureGateAsync<BranchPrintSettingsDto>(tenantId, ct) is { } flagGate)
+            return flagGate;
 
         var row = await SettingsRowAsync(tenantId, branchId, tracking: true, ct);
         var current = ToSettingsDto(branchId, row);
@@ -348,6 +403,11 @@ public sealed partial class PrintingService : IPrintingService
                 Fail<T>("printing.not_found", "Order was not found.", 404));
         if (await GuardBranchAnyAsync<T>(snapshot.BranchId, permissions, ct) is { } branchGuard)
             return (tenantId, null, branchGuard);
+        // Feature-flag leg: generating either print document is
+        // gated. The order itself is untouched — staff fall back to
+        // the order/kitchen screens while printing is off.
+        if (await FeatureGateAsync<T>(tenantId, ct) is { } flagGate)
+            return (tenantId, null, flagGate);
         return (tenantId, snapshot, null);
     }
 

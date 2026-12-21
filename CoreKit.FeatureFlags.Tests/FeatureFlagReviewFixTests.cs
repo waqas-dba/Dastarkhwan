@@ -27,7 +27,7 @@ public sealed class FeatureFlagReviewFixTests
         // Proposed -> Released in one PUT turns ordinary tenants on:
         // the turn-on reason rule judges the whole jump, so no
         // reason is still a refusal and nothing is written.
-        var noReason = await h.Service().UpdateAsync("reports.advanced",
+        var noReason = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Released,
                 defaultEnabled: true, reason: null,
                 concurrencyStamp: created.Value.ConcurrencyStamp));
@@ -35,14 +35,14 @@ public sealed class FeatureFlagReviewFixTests
         Assert.Equal("reason", noReason.Failure!.FieldErrors![0].Field);
         Assert.Equal(auditBefore, await h.Db().AuditLogs.CountAsync());
 
-        var jumped = await h.Service().UpdateAsync("reports.advanced",
+        var jumped = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Released,
                 defaultEnabled: true, reason: "general release",
                 concurrencyStamp: created.Value.ConcurrencyStamp));
         Assert.True(jumped.IsSuccess, jumped.Failure?.Message);
         Assert.Equal(FeatureFlagLifecycle.Released, jumped.Value!.Lifecycle);
         Assert.Equal(created.Value.ConfigRevision + 1, jumped.Value.ConfigRevision);
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
 
         // Exactly one audit row for the jump, naming both ends.
         Assert.Equal(auditBefore + 1, await h.Db().AuditLogs.CountAsync());
@@ -55,7 +55,7 @@ public sealed class FeatureFlagReviewFixTests
 
         // Released -> Deprecated with the same default turns nobody
         // new on, so it needs no reason (rules unchanged).
-        var deprecated = await h.Service().UpdateAsync("reports.advanced",
+        var deprecated = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Deprecated,
                 defaultEnabled: true, reason: null,
                 concurrencyStamp: jumped.Value.ConcurrencyStamp));
@@ -69,7 +69,7 @@ public sealed class FeatureFlagReviewFixTests
                      FeatureFlagLifecycle.Proposed,
                  })
         {
-            var refused = await h.Service().UpdateAsync("reports.advanced",
+            var refused = await h.Service().UpdateAsync("test.sample_feature",
                 FeatureFlagHarness.Update(lifecycle: backward,
                     concurrencyStamp: await h.StampAsync()));
             Assert.False(refused.IsSuccess, backward.ToString());
@@ -79,20 +79,20 @@ public sealed class FeatureFlagReviewFixTests
 
         // ...except via Disabled: off first (a turn-off, no reason),
         // then a restart may land directly at any stage.
-        var disabled = await h.Service().UpdateAsync("reports.advanced",
+        var disabled = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Disabled,
                 defaultEnabled: false, reason: null,
                 concurrencyStamp: await h.StampAsync()));
         Assert.True(disabled.IsSuccess, disabled.Failure?.Message);
-        Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.False(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
 
         // Disabled -> Preview turns internal tenants on: reason.
-        var previewNoReason = await h.Service().UpdateAsync("reports.advanced",
+        var previewNoReason = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Preview,
                 defaultEnabled: false, reason: null,
                 concurrencyStamp: disabled.Value!.ConcurrencyStamp));
         Assert.False(previewNoReason.IsSuccess);
-        var preview = await h.Service().UpdateAsync("reports.advanced",
+        var preview = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Preview,
                 defaultEnabled: false, reason: "restart as preview",
                 concurrencyStamp: disabled.Value.ConcurrencyStamp));
@@ -100,21 +100,21 @@ public sealed class FeatureFlagReviewFixTests
 
         // Preview -> InDevelopment is backward: refused. Via
         // Disabled, a restart straight to Released is allowed.
-        var backwardFromPreview = await h.Service().UpdateAsync("reports.advanced",
+        var backwardFromPreview = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.InDevelopment,
                 defaultEnabled: false, concurrencyStamp: await h.StampAsync()));
         Assert.Equal("feature_flags.lifecycle_transition_invalid",
             backwardFromPreview.Failure!.Code);
-        Assert.True((await h.Service().UpdateAsync("reports.advanced",
+        Assert.True((await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Disabled,
                 defaultEnabled: false, reason: null,
                 concurrencyStamp: await h.StampAsync()))).IsSuccess);
-        var restarted = await h.Service().UpdateAsync("reports.advanced",
+        var restarted = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Released,
                 defaultEnabled: true, reason: "restart released",
                 concurrencyStamp: await h.StampAsync()));
         Assert.True(restarted.IsSuccess, restarted.Failure?.Message);
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
     }
 
     [Fact]
@@ -147,7 +147,7 @@ public sealed class FeatureFlagReviewFixTests
         var auditCount = await h.Db().AuditLogs.CountAsync();
 
         // Same allowlist, reversed and recased: still an exact no-op.
-        var noOp = await h.Service().UpdateAsync("reports.advanced",
+        var noOp = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Retired,
                 defaultEnabled: false,
                 environments: new[] { "staging", "PRODUCTION" },
@@ -158,7 +158,7 @@ public sealed class FeatureFlagReviewFixTests
         Assert.Equal(auditCount, await h.Db().AuditLogs.CountAsync());
 
         // A genuinely different allowlist is still refused.
-        var changed = await h.Service().UpdateAsync("reports.advanced",
+        var changed = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Retired,
                 defaultEnabled: false, environments: new[] { "Production" },
                 concurrencyStamp: await h.StampAsync()));
@@ -173,7 +173,7 @@ public sealed class FeatureFlagReviewFixTests
         await FeatureFlagHarness.CreateConfiguredAsync(h.Service(),
             FeatureFlagHarness.Create(lifecycle: FeatureFlagLifecycle.Preview,
                 defaultEnabled: false));
-        Assert.True((await h.Service().SetTenantOverrideAsync("reports.advanced",
+        Assert.True((await h.Service().SetTenantOverrideAsync("test.sample_feature",
             h.TenantId, new SetTenantOverrideRequest(TenantOverrideState.Block)))
             .IsSuccess);
 
@@ -182,7 +182,7 @@ public sealed class FeatureFlagReviewFixTests
         foreach (var missing in new string?[] { null, "", "   " })
         {
             var refused = await h.Service().RemoveTenantOverrideAsync(
-                "reports.advanced", h.TenantId, missing);
+                "test.sample_feature", h.TenantId, missing);
             Assert.False(refused.IsSuccess);
             Assert.Equal("feature_flags.validation", refused.Failure!.Code);
             Assert.Equal("reason", refused.Failure.FieldErrors![0].Field);
@@ -190,7 +190,7 @@ public sealed class FeatureFlagReviewFixTests
         Assert.Single(await h.Db().TenantOverrides.ToListAsync());
 
         var removed = await h.Service().RemoveTenantOverrideAsync(
-            "reports.advanced", h.TenantId, "block lifted after review");
+            "test.sample_feature", h.TenantId, "block lifted after review");
         Assert.True(removed.IsSuccess, removed.Failure?.Message);
         Assert.Empty(await h.Db().TenantOverrides.ToListAsync());
         var audit = await h.Db().AuditLogs
@@ -199,12 +199,12 @@ public sealed class FeatureFlagReviewFixTests
         Assert.Equal("block lifted after review", audit.Reason);
 
         // Removing an Allow only turns a business off: no reason.
-        Assert.True((await h.Service().SetTenantOverrideAsync("reports.advanced",
+        Assert.True((await h.Service().SetTenantOverrideAsync("test.sample_feature",
             h.OtherTenantId,
             new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot")))
             .IsSuccess);
         var allowRemoved = await h.Service().RemoveTenantOverrideAsync(
-            "reports.advanced", h.OtherTenantId, null);
+            "test.sample_feature", h.OtherTenantId, null);
         Assert.True(allowRemoved.IsSuccess, allowRemoved.Failure?.Message);
     }
 
@@ -214,29 +214,29 @@ public sealed class FeatureFlagReviewFixTests
         using var h = new FeatureFlagHarness();
         await FeatureFlagHarness.CreateConfiguredAsync(h.Service(),
             FeatureFlagHarness.Create());
-        var killed = await h.Service().UpdateAsync("reports.advanced",
+        var killed = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(killSwitch: true, reason: "incident 7",
                 concurrencyStamp: await h.StampAsync()));
         Assert.True(killed.IsSuccess, killed.Failure?.Message);
 
-        var allow = await h.Service().SetTenantOverrideAsync("reports.advanced",
+        var allow = await h.Service().SetTenantOverrideAsync("test.sample_feature",
             h.TenantId, new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
         Assert.False(allow.IsSuccess);
         Assert.Equal("feature_flags.kill_switch_engaged", allow.Failure!.Code);
         Assert.Empty(await h.Db().TenantOverrides.ToListAsync());
 
         // Block stays allowed while killed.
-        var block = await h.Service().SetTenantOverrideAsync("reports.advanced",
+        var block = await h.Service().SetTenantOverrideAsync("test.sample_feature",
             h.TenantId, new SetTenantOverrideRequest(TenantOverrideState.Block));
         Assert.True(block.IsSuccess, block.Failure?.Message);
         Assert.True((await h.Service().RemoveTenantOverrideAsync(
-            "reports.advanced", h.TenantId, "cleanup")).IsSuccess);
+            "test.sample_feature", h.TenantId, "cleanup")).IsSuccess);
 
         // After release the same Allow is accepted.
-        Assert.True((await h.Service().UpdateAsync("reports.advanced",
+        Assert.True((await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(killSwitch: false, reason: "incident over",
                 concurrencyStamp: await h.StampAsync()))).IsSuccess);
-        var allowed = await h.Service().SetTenantOverrideAsync("reports.advanced",
+        var allowed = await h.Service().SetTenantOverrideAsync("test.sample_feature",
             h.TenantId, new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
         Assert.True(allowed.IsSuccess, allowed.Failure?.Message);
     }
@@ -249,7 +249,7 @@ public sealed class FeatureFlagReviewFixTests
         Assert.False(FeatureFlagShape.IsValidKey("audit"));
         Assert.True(FeatureFlagShape.IsReservedKey("Registry"));
         // Only the exact route segments are reserved.
-        Assert.True(FeatureFlagShape.IsValidKey("reports.advanced"));
+        Assert.True(FeatureFlagShape.IsValidKey("test.sample_feature"));
 
         foreach (var key in new[] { "registry", "audit" })
         {

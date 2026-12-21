@@ -39,13 +39,38 @@ public sealed class FeatureFlagRegistrySynchronizer(
                 throw new InvalidOperationException(
                     $"Registered feature flag key '{definition.Key}' is reserved: "
                     + "registry and audit are platform feature-flag routes, not flag keys.");
+            // A subscription entitlement key can never be a flag key:
+            // the two gates are orthogonal (flag = released,
+            // entitlement = purchased), and mirroring one as the
+            // other would make a plan fact look like a release
+            // switch. KnownEntitlementKeys is the source of truth —
+            // every key it knows is refused here, with no hand-copied
+            // list to drift.
+            if (KnownEntitlementKeys.IsKnown(definition.Key))
+                throw new InvalidOperationException(
+                    $"Registered feature flag key '{definition.Key}' is a subscription "
+                    + "entitlement key, not a feature flag key. Entitlements and "
+                    + "feature flags are separate gates; register a distinct flag "
+                    + "key and declare the entitlement as its dependency instead.");
             if (!FeatureFlagShapeValid(definition))
                 throw new InvalidOperationException(
                     $"Registered feature flag '{definition.Key}' has invalid metadata.");
-            if (definition.EntitlementKeyDependency is { } dependency
-                && !KnownEntitlementKeys.IsKnown(dependency))
-                throw new InvalidOperationException(
-                    $"Registered feature flag '{definition.Key}' references unknown entitlement '{dependency}'.");
+            if (definition.EntitlementKeyDependency is { } dependency)
+            {
+                if (!KnownEntitlementKeys.TryGet(dependency, out var knownDependency))
+                    throw new InvalidOperationException(
+                        $"Registered feature flag '{definition.Key}' references unknown entitlement '{dependency}'.");
+                // A numeric entitlement (a limit such as branches or
+                // employees per branch) is not an on/off gate: read
+                // as a boolean it is on for nearly every entitled
+                // tenant, a silently wrong gate. Only a Boolean
+                // entitlement may be a flag dependency.
+                if (knownDependency.Type != EntitlementType.Boolean)
+                    throw new InvalidOperationException(
+                        $"Registered feature flag '{definition.Key}' depends on numeric "
+                        + $"entitlement '{dependency}'. Only an on/off (Boolean) "
+                        + "entitlement can be a feature flag dependency.");
+            }
         }
 
         var keys = definitions.Select(x => x.Key).ToArray();

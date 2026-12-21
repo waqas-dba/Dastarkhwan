@@ -73,7 +73,7 @@ internal sealed class TestFeatureFlagRegistry : IFeatureFlagRegistry
 {
     public IReadOnlyList<RegisteredFeatureFlag> All { get; } = new[]
     {
-        new RegisteredFeatureFlag("reports.advanced", "Advanced reports", null, "Orders",
+        new RegisteredFeatureFlag("test.sample_feature", "Sample feature", null, "Orders",
             null, new[] { "Production", "Staging" }, "2026.12.20.1", "2027.06.01.1"),
         new RegisteredFeatureFlag("catalog.deals_preview", "Deals preview", null, "Catalog",
             "store.digital_menu", new[] { "Production", "Staging" }, "test"),
@@ -160,7 +160,7 @@ internal sealed class FeatureFlagHarness : IDisposable
 
     /// <summary>Current stored stamp, for update calls in tests that
     /// do not thread DTOs through.</summary>
-    public async Task<Guid> StampAsync(string key = "reports.advanced")
+    public async Task<Guid> StampAsync(string key = "test.sample_feature")
     {
         await using var db = NewDb();
         return await db.Features.AsNoTracking()
@@ -168,7 +168,8 @@ internal sealed class FeatureFlagHarness : IDisposable
     }
 
     public FeatureFlagService Service(bool withActor = true, bool withPermissions = true,
-        ISubscriptionEntitlementReader? subscriptions = null, bool withTenantLookup = true)
+        ISubscriptionEntitlementReader? subscriptions = null, bool withTenantLookup = true,
+        IFeatureFlagRegistry? registry = null)
     {
         var http = new HttpContextAccessor
         {
@@ -181,14 +182,15 @@ internal sealed class FeatureFlagHarness : IDisposable
             },
         };
         return new FeatureFlagService(NewDb(), Tenant, http, Time, Cache, Options,
-            withPermissions ? Permissions : null, subscriptions: subscriptions, registry: Registry,
+            withPermissions ? Permissions : null, subscriptions: subscriptions,
+            registry: registry ?? Registry,
             tenantLookup: withTenantLookup ? TenantLookup : null);
     }
 
     public FeatureFlagsDbContext Db() => NewDb();
 
     public static CreateFeatureFlagRequest Create(
-        string key = "reports.advanced",
+        string key = "test.sample_feature",
         FeatureFlagLifecycle lifecycle = FeatureFlagLifecycle.Released,
         bool defaultEnabled = true,
         string[]? environments = null,
@@ -203,7 +205,7 @@ internal sealed class FeatureFlagHarness : IDisposable
         var registered = new TestFeatureFlagRegistry().All
             .FirstOrDefault(x => x.Key == key);
         return new CreateFeatureFlagRequest(key,
-            name ?? registered?.Name ?? "Advanced reports",
+            name ?? registered?.Name ?? "Sample feature",
             registered?.Description,
             owningModule ?? registered?.OwningModule ?? "Orders",
             lifecycle, defaultEnabled,
@@ -224,7 +226,7 @@ internal sealed class FeatureFlagHarness : IDisposable
         => new(lifecycle, defaultEnabled,
             environments ?? new[] { "Production" }, killSwitch,
             Reason: reason, ConcurrencyStamp: concurrencyStamp,
-            Name: "Advanced reports", OwningModule: "Orders",
+            Name: "Sample feature", OwningModule: "Orders",
             IntroducedInRelease: "2026.12.20.1", RetiredInRelease: retiredInRelease);
 
     public static async Task<FeatureFlagResult<FeatureFlagDto>> CreateConfiguredAsync(

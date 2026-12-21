@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using CoreKit.Access.Contracts;
+using CoreKit.FeatureFlags.Contracts;
 using CoreKit.Printing.Contracts;
 using CoreKit.Printing.Persistence;
 using CoreKit.Printing.Services;
@@ -163,6 +164,36 @@ internal sealed class FakeOrders : IPrintingOrderPort
                 ? snapshot : null);
 }
 
+/// <summary>printing.enabled evaluator fake. Enabled by default so
+/// the pre-flag service tests keep exercising the operations; gate
+/// tests flip it off, scope it per tenant, or make it throw. Every
+/// evaluation is recorded so tests can prove the key and the
+/// resolved tenant the service asked about.</summary>
+internal sealed class FakeFeatureFlags : IFeatureFlagEvaluator
+{
+    public bool Enabled { get; set; } = true;
+    public Func<Guid, bool>? EnabledFor { get; set; }
+    public bool Throw { get; set; }
+    public List<(string Key, Guid TenantId)> Evaluations { get; } = new();
+
+    public Task<bool> IsEnabledAsync(string key, Guid tenantId, CancellationToken ct = default)
+    {
+        Evaluations.Add((key, tenantId));
+        if (Throw) throw new InvalidOperationException("flag store down");
+        return Task.FromResult(
+            key == KnownFeatureFlags.PrintingEnabled
+            && (EnabledFor?.Invoke(tenantId) ?? Enabled));
+    }
+
+    public Task<EvaluatedFeatureFlagsDto> EvaluateAllAsync(Guid tenantId, CancellationToken ct = default)
+        => Task.FromResult(new EvaluatedFeatureFlagsDto(tenantId, "Production", 0,
+            new Dictionary<string, bool>
+            {
+                [KnownFeatureFlags.PrintingEnabled] =
+                    EnabledFor?.Invoke(tenantId) ?? Enabled,
+            }));
+}
+
 /// <summary>One tenant + branch + real PrintingService over SQLite.</summary>
 internal sealed class PrintingHarness : IDisposable
 {
@@ -179,6 +210,7 @@ internal sealed class PrintingHarness : IDisposable
     public FakeBranches Branches { get; } = new();
     public FakeOrders Orders { get; } = new();
     public FakeBranchGuard BranchGuard { get; }
+    public FakeFeatureFlags FeatureFlags { get; } = new();
     public PrintingService Service { get; }
 
     public PrintingHarness()
@@ -194,8 +226,17 @@ internal sealed class PrintingHarness : IDisposable
         BranchGuard = new FakeBranchGuard(Permissions);
         Service = new PrintingService(Db, Tenant, new TestHttpContextAccessor(Actor), Time,
             permissions: Permissions, tenantStatus: TenantStatus,
-            branches: Branches, orders: Orders, branchGuard: BranchGuard);
+            branches: Branches, orders: Orders, branchGuard: BranchGuard,
+            featureFlags: FeatureFlags);
     }
+
+    /// <summary>The same service with a different (or no) flag
+    /// evaluator — the unwired/throwing fail-closed legs.</summary>
+    public PrintingService ServiceWithEvaluator(IFeatureFlagEvaluator? evaluator)
+        => new(Db, Tenant, new TestHttpContextAccessor(Actor), Time,
+            permissions: Permissions, tenantStatus: TenantStatus,
+            branches: Branches, orders: Orders, branchGuard: BranchGuard,
+            featureFlags: evaluator);
 
     /// <summary>Restrict the caller to exactly these tenant-scope
     /// permissions (branch grants stay empty unless a test adds them).</summary>

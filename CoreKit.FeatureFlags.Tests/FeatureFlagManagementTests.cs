@@ -15,7 +15,7 @@ public sealed class FeatureFlagManagementTests
         await first.SynchronizeAsync();
         await first.SynchronizeAsync();
 
-        var row = await h.Db().Features.SingleAsync(x => x.Key == "reports.advanced");
+        var row = await h.Db().Features.SingleAsync(x => x.Key == "test.sample_feature");
         Assert.Equal(FeatureFlagLifecycle.Proposed, row.Lifecycle);
         Assert.False(row.DefaultEnabled);
         Assert.Equal("Production,Staging", row.Environments);
@@ -24,7 +24,7 @@ public sealed class FeatureFlagManagementTests
 
         await using (var edit = h.Db())
         {
-            row = await edit.Features.SingleAsync(x => x.Key == "reports.advanced");
+            row = await edit.Features.SingleAsync(x => x.Key == "test.sample_feature");
             row.Lifecycle = FeatureFlagLifecycle.InDevelopment;
             row.DefaultEnabled = true;
             row.Environments = "Staging";
@@ -33,7 +33,7 @@ public sealed class FeatureFlagManagementTests
         }
         await first.SynchronizeAsync();
 
-        row = await h.Db().Features.SingleAsync(x => x.Key == "reports.advanced");
+        row = await h.Db().Features.SingleAsync(x => x.Key == "test.sample_feature");
         Assert.Equal(FeatureFlagLifecycle.InDevelopment, row.Lifecycle);
         Assert.True(row.DefaultEnabled);
         Assert.Equal("Staging", row.Environments);
@@ -48,17 +48,17 @@ public sealed class FeatureFlagManagementTests
             h.Service(), FeatureFlagHarness.Create());
         Assert.True(created.IsSuccess, created.Failure?.Message);
         Assert.Equal(4, created.Value!.ConfigRevision);
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
         // Unknown keys fail closed.
-        Assert.False(await h.Service().IsEnabledAsync("reports.unknown", h.TenantId));
+        Assert.False(await h.Service().IsEnabledAsync("test.unknown", h.TenantId));
 
-        var audit = await h.Service().ListAuditAsync("reports.advanced", 1, 10);
+        var audit = await h.Service().ListAuditAsync("test.sample_feature", 1, 10);
         Assert.True(audit.IsSuccess);
         var row = Assert.Single(audit.Value!, x => x.Operation == "feature_flag.created");
         Assert.Equal("feature_flag.created", row.Operation);
         Assert.Equal(h.ActorId, row.ActorId);
         Assert.Null(row.BeforeJson);
-        Assert.Contains("reports.advanced", row.AfterJson);
+        Assert.Contains("test.sample_feature", row.AfterJson);
     }
 
     [Fact]
@@ -125,23 +125,23 @@ public sealed class FeatureFlagManagementTests
     {
         using var h = new FeatureFlagHarness();
         await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create());
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
 
-        var noReason = await h.Service().UpdateAsync("reports.advanced",
+        var noReason = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(killSwitch: true, reason: null,
                 concurrencyStamp: await h.StampAsync()));
         Assert.False(noReason.IsSuccess);
         Assert.Equal("feature_flags.validation", noReason.Failure!.Code);
 
-        var killed = await h.Service().UpdateAsync("reports.advanced",
+        var killed = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(killSwitch: true, reason: "incident 42",
                 concurrencyStamp: await h.StampAsync()));
         Assert.True(killed.IsSuccess, killed.Failure?.Message);
         Assert.Equal(5, killed.Value!.ConfigRevision);
         // Same process, no TTL wait: generation bump reloads.
-        Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.False(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
 
-        var audit = await h.Service().ListAuditAsync("reports.advanced", 1, 10);
+        var audit = await h.Service().ListAuditAsync("test.sample_feature", 1, 10);
         Assert.Equal("feature_flag.kill_switch_engaged", audit.Value![0].Operation);
         Assert.Equal("incident 42", audit.Value[0].Reason);
         Assert.Contains("\"killSwitch\":false", audit.Value[0].BeforeJson);
@@ -149,17 +149,17 @@ public sealed class FeatureFlagManagementTests
 
         // An edit while the switch STAYS engaged needs no reason
         // (the reason rule is the engagement transition only).
-        var editWhileKilled = await h.Service().UpdateAsync("reports.advanced",
+        var editWhileKilled = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(killSwitch: true, reason: null,
                 concurrencyStamp: await h.StampAsync()));
         Assert.True(editWhileKilled.IsSuccess, editWhileKilled.Failure?.Message);
 
         // Releasing the switch restores the lifecycle state (and is
         // a turn-on, so it carries a reason).
-        await h.Service().UpdateAsync("reports.advanced",
+        await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(killSwitch: false, reason: "incident over",
                 concurrencyStamp: await h.StampAsync()));
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
     }
 
     [Fact]
@@ -169,34 +169,34 @@ public sealed class FeatureFlagManagementTests
         await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create(
             lifecycle: FeatureFlagLifecycle.Preview, defaultEnabled: false));
         // Preview: internal tenant on, ordinary tenant off.
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.InternalTenantId));
-        Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.InternalTenantId));
+        Assert.False(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
 
         // Pilot Allow turns the ordinary tenant on.
-        var allowed = await h.Service().SetTenantOverrideAsync("reports.advanced",
+        var allowed = await h.Service().SetTenantOverrideAsync("test.sample_feature",
             h.TenantId, new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
         Assert.True(allowed.IsSuccess, allowed.Failure?.Message);
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
-        Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.OtherTenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
+        Assert.False(await h.Service().IsEnabledAsync("test.sample_feature", h.OtherTenantId));
 
         // Block replaces Allow on the same row.
-        await h.Service().SetTenantOverrideAsync("reports.advanced",
+        await h.Service().SetTenantOverrideAsync("test.sample_feature",
             h.TenantId, new SetTenantOverrideRequest(TenantOverrideState.Block, "abuse"));
-        Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.False(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
         Assert.Single(await h.Db().TenantOverrides.ToListAsync());
 
         // Removal returns to the lifecycle default; second removal 404s.
         var removed = await h.Service().RemoveTenantOverrideAsync(
-            "reports.advanced", h.TenantId, "pilot over");
+            "test.sample_feature", h.TenantId, "pilot over");
         Assert.True(removed.IsSuccess, removed.Failure?.Message);
         var again = await h.Service().RemoveTenantOverrideAsync(
-            "reports.advanced", h.TenantId, null);
+            "test.sample_feature", h.TenantId, null);
         Assert.Equal(404, again.Failure!.HttpStatus);
 
         // Tenant-deletion purge removes only that tenant's overrides.
-        await h.Service().SetTenantOverrideAsync("reports.advanced",
+        await h.Service().SetTenantOverrideAsync("test.sample_feature",
             h.TenantId, new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
-        await h.Service().SetTenantOverrideAsync("reports.advanced",
+        await h.Service().SetTenantOverrideAsync("test.sample_feature",
             h.OtherTenantId, new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
         await h.Service().PurgeTenantDataAsync(h.TenantId);
         var remaining = await h.Db().TenantOverrides.ToListAsync();
@@ -206,7 +206,7 @@ public sealed class FeatureFlagManagementTests
         Assert.Single(await h.Db().Features.ToListAsync());
         var purgeAudit = Assert.Single(await h.Db().AuditLogs.ToListAsync(),
             a => a.Operation == "feature_flag.tenant_override_purged");
-        Assert.Equal("reports.advanced", purgeAudit.FeatureKey);
+        Assert.Equal("test.sample_feature", purgeAudit.FeatureKey);
         Assert.Equal(h.TenantId, purgeAudit.TenantId);
         Assert.Contains("\"Allow\"", purgeAudit.BeforeJson);
         Assert.Null(purgeAudit.AfterJson);
@@ -229,7 +229,7 @@ public sealed class FeatureFlagManagementTests
         Assert.True(evaluated.IsSuccess, evaluated.Failure?.Message);
         Assert.Equal(h.TenantId, evaluated.Value!.TenantId);
         Assert.Equal("Production", evaluated.Value.Environment);
-        Assert.True(evaluated.Value.Flags["reports.advanced"]);
+        Assert.True(evaluated.Value.Flags["test.sample_feature"]);
         Assert.False(evaluated.Value.Flags["catalog.deals_preview"]);
 
         h.Tenant.Id = null;
@@ -275,32 +275,32 @@ public sealed class FeatureFlagManagementTests
         Assert.Equal(FeatureFlagLifecycle.Proposed, created.Value!.Lifecycle);
         Assert.False(created.Value.DefaultEnabled);
 
-        var earlyAllow = await h.Service().SetTenantOverrideAsync("reports.advanced", h.TenantId,
+        var earlyAllow = await h.Service().SetTenantOverrideAsync("test.sample_feature", h.TenantId,
             new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"));
         Assert.Equal("feature_flags.lifecycle_not_ready_for_pilot", earlyAllow.Failure!.Code);
-        Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.False(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
 
         // One PUT may jump straight to Released (no stage-walking);
         // the turn-on reason rule still applies to the jump.
-        var jumped = await h.Service().UpdateAsync("reports.advanced",
+        var jumped = await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(lifecycle: FeatureFlagLifecycle.Released,
                 defaultEnabled: true, reason: "general release",
                 concurrencyStamp: await h.StampAsync()));
         Assert.True(jumped.IsSuccess, jumped.Failure?.Message);
         Assert.Equal(FeatureFlagLifecycle.Released, jumped.Value!.Lifecycle);
-        Assert.True((await h.Service().SetTenantOverrideAsync("reports.advanced", h.TenantId,
+        Assert.True((await h.Service().SetTenantOverrideAsync("test.sample_feature", h.TenantId,
             new SetTenantOverrideRequest(TenantOverrideState.Allow, "pilot"))).IsSuccess);
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
     }
 
     [Fact]
     public async Task Unregistered_key_cannot_be_created_or_evaluated()
     {
         using var h = new FeatureFlagHarness();
-        var result = await h.Service().CreateAsync(FeatureFlagHarness.Create(key: "reports.unregistered"));
+        var result = await h.Service().CreateAsync(FeatureFlagHarness.Create(key: "test.unregistered"));
         Assert.False(result.IsSuccess);
         Assert.Equal("feature_flags.key_not_registered", result.Failure!.Code);
-        Assert.False(await h.Service().IsEnabledAsync("reports.unregistered", h.TenantId));
+        Assert.False(await h.Service().IsEnabledAsync("test.unregistered", h.TenantId));
     }
 
     [Fact]
@@ -309,11 +309,11 @@ public sealed class FeatureFlagManagementTests
         using var h = new FeatureFlagHarness(environment: "Staging");
         await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create(
             environments: new[] { "Production" }));
-        Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
-        await h.Service().UpdateAsync("reports.advanced",
+        Assert.False(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
+        await h.Service().UpdateAsync("test.sample_feature",
             FeatureFlagHarness.Update(environments: new[] { "Production", "Staging" },
                 concurrencyStamp: await h.StampAsync()));
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
     }
 
     [Fact]
@@ -321,7 +321,7 @@ public sealed class FeatureFlagManagementTests
     {
         using var h = new FeatureFlagHarness();
         await FeatureFlagHarness.CreateConfiguredAsync(h.Service(), FeatureFlagHarness.Create());
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
 
         // Simulate another process engaging the kill switch directly
         // in the database (no generation bump in this process).
@@ -332,10 +332,10 @@ public sealed class FeatureFlagManagementTests
             await db.SaveChangesAsync();
         }
         // Within the TTL the snapshot still answers...
-        Assert.True(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.True(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
         // ...and after 30 s the backstop reloads: max latency 30 s.
         h.Time.Now += TimeSpan.FromSeconds(31);
-        Assert.False(await h.Service().IsEnabledAsync("reports.advanced", h.TenantId));
+        Assert.False(await h.Service().IsEnabledAsync("test.sample_feature", h.TenantId));
     }
 }
 

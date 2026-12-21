@@ -403,6 +403,7 @@
       "corekit.identity": {
         "type": "Project",
         "dependencies": {
+          "CoreKit.FeatureFlags.Contracts": "[1.0.0, )",
           "CoreKit.Identity.Contracts": "[1.0.0, )",
           "CoreKit.Shared": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
@@ -411,6 +412,7 @@
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Microsoft.IdentityModel.JsonWebTokens": "[8.23.0, )",
+          "Microsoft.IdentityModel.Protocols.OpenIdConnect": "[8.19.2, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
         }
       },

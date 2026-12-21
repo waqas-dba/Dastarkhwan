@@ -298,27 +298,22 @@ public sealed class StoreCustomerPolicyTests : IDisposable
         Assert.Null(doc.Published);
         Assert.All(doc.History, h => Assert.False(h.IsCurrent));
 
-        // Leg 2 — store mismatch: fabricated Terms version under a
-        // foreign StoreId (FK enforcement off to simulate the corrupt
-        // direct write the tenant-only FK cannot prevent in principle),
-        // Terms pointer aimed at it.
+        // Leg 2 — policy mismatch: fabricated Terms version owned by
+        // the PRIVACY policy row (same tenant/store, so every FK is
+        // satisfied — the corrupt direct write the tenant-only pointer
+        // FK cannot prevent), Terms pointer aimed at it. Provider-
+        // portable: no FK-disable pragma, so this runs identically on
+        // the CI PostgreSQL harness and local SQLite.
+        var privacyPolicy = await _db.CustomerPolicies.SingleAsync(x => x.Kind == Privacy);
         var foreignVersion = new StoreCustomerPolicyVersion
         {
-            Id = Guid.NewGuid(), TenantId = tenantId, StoreId = Guid.NewGuid(),
-            PolicyId = termsPolicy.Id, Kind = Terms, Version = 99,
+            Id = Guid.NewGuid(), TenantId = tenantId, StoreId = store.Id,
+            PolicyId = privacyPolicy.Id, Kind = Terms, Version = 99,
             Content = "Foreign terms.", ContentSha256 = new string('a', 64),
             PublishedAtUtc = Instant,
         };
-        await _db.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys=OFF");
-        try
-        {
-            _db.CustomerPolicyVersions.Add(foreignVersion);
-            await _db.SaveChangesAsync();
-        }
-        finally
-        {
-            await _db.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys=ON");
-        }
+        _db.CustomerPolicyVersions.Add(foreignVersion);
+        await _db.SaveChangesAsync();
         _db.ChangeTracker.Clear();
         termsPolicy = await _db.CustomerPolicies.SingleAsync(x => x.Kind == Terms);
         termsPolicy.CurrentVersionId = foreignVersion.Id;
@@ -493,18 +488,22 @@ public sealed class StoreCustomerPolicyTests : IDisposable
         Assert.True((await Service().PublishCustomerPolicyAsync(Terms)).IsSuccess);
 
         // Simulate pre-pointer data, then run the backfill logic.
+        // Schema-qualified on PostgreSQL (the CI harness, where the
+        // tables live in the store schema exactly as the migration
+        // writes them); SQLite has no schemas.
+        var schema = _testDb.IsPostgres ? "store." : string.Empty;
         await _db.Database.ExecuteSqlRawAsync(
-            "UPDATE \"STO_CustomerPolicies\" SET \"CurrentVersionId\" = NULL");
+            $"UPDATE {schema}\"STO_CustomerPolicies\" SET \"CurrentVersionId\" = NULL");
         _db.ChangeTracker.Clear();
         Assert.Null(await Public().GetPublishedCustomerPolicyAsync(slug, Terms, Instant));
-        await _db.Database.ExecuteSqlRawAsync(@"
-            UPDATE ""STO_CustomerPolicies"" AS p
+        await _db.Database.ExecuteSqlRawAsync($@"
+            UPDATE {schema}""STO_CustomerPolicies"" AS p
             SET ""CurrentVersionId"" = v.""Id""
-            FROM ""STO_CustomerPolicyVersions"" AS v
+            FROM {schema}""STO_CustomerPolicyVersions"" AS v
             WHERE v.""PolicyId"" = p.""Id""
               AND v.""Version"" = (
                   SELECT MAX(v2.""Version"")
-                  FROM ""STO_CustomerPolicyVersions"" AS v2
+                  FROM {schema}""STO_CustomerPolicyVersions"" AS v2
                   WHERE v2.""PolicyId"" = p.""Id"")");
         _db.ChangeTracker.Clear();
         Assert.Equal("Legacy v2.",

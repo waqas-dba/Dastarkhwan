@@ -288,6 +288,11 @@ internal static class ModuleBoundaryMatrix
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal)
         {
             ["CoreKit.Access"] = new[] { "CoreKit.Access.Tests" },
+            // Google sign-in (2026-12-21): the OIDC test seam
+            // (GoogleOidcClient's internal constructor — fake
+            // discovery/JWKS + stub token endpoint) is exercised by
+            // CoreKit.Identity.Tests only.
+            ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Tests" },
         };
 
     /// <summary>All production module names (evaluated assembly names).</summary>

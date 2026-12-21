@@ -127,6 +127,50 @@ public sealed class StoreStorefrontConfigTests : IDisposable
     }
 
     [Fact]
+    public async Task Published_policy_reader_by_store_is_kind_general_and_tenant_scoped()
+    {
+        // Table/QR terms consent reader leg: the kind-general read behind
+        // validate exposure + POST /qr/table/policy answers only the
+        // exact tenant+store's latest PUBLISHED version per kind.
+        await SetupAsync();
+        var store = await _db.Stores.SingleAsync();
+        IStorePublishedOrderingTermsReader reader =
+            new StoreResolver(_db, _tenantStatus, new StoreEntitlementGate(_entitlements));
+
+        // Nothing published yet (drafts below must not leak either).
+        Assert.Null(await reader.GetPublishedCustomerPolicyByStoreAsync(
+            store.TenantId, store.Id, CustomerPolicyKind.OrderingTerms));
+        Assert.True((await Service().SaveCustomerPolicyDraftAsync(CustomerPolicyKind.OrderingTerms,
+            new SaveCustomerPolicyDraftRequest("Draft terms only."))).IsSuccess);
+        Assert.Null(await reader.GetPublishedCustomerPolicyByStoreAsync(
+            store.TenantId, store.Id, CustomerPolicyKind.OrderingTerms));
+
+        Assert.True((await Service().PublishCustomerPolicyAsync(CustomerPolicyKind.OrderingTerms)).IsSuccess);
+        Assert.True((await Service().SaveCustomerPolicyDraftAsync(CustomerPolicyKind.PrivacyPolicy,
+            new SaveCustomerPolicyDraftRequest("We keep your phone for your order only."))).IsSuccess);
+        Assert.True((await Service().PublishCustomerPolicyAsync(CustomerPolicyKind.PrivacyPolicy)).IsSuccess);
+
+        var terms = await reader.GetPublishedCustomerPolicyByStoreAsync(
+            store.TenantId, store.Id, CustomerPolicyKind.OrderingTerms);
+        Assert.Equal(1, terms!.Version);
+        Assert.Equal("Draft terms only.", terms.Content);
+        var privacy = await reader.GetPublishedCustomerPolicyByStoreAsync(
+            store.TenantId, store.Id, CustomerPolicyKind.PrivacyPolicy);
+        Assert.Equal(1, privacy!.Version);
+        // The ordering-terms convenience read is the same row.
+        Assert.Equal(terms.VersionId,
+            (await reader.GetPublishedOrderingTermsAsync(store.TenantId, store.Id))!.VersionId);
+
+        // Wrong tenant, wrong store and an undefined kind all answer null.
+        Assert.Null(await reader.GetPublishedCustomerPolicyByStoreAsync(
+            Guid.NewGuid(), store.Id, CustomerPolicyKind.OrderingTerms));
+        Assert.Null(await reader.GetPublishedCustomerPolicyByStoreAsync(
+            store.TenantId, Guid.NewGuid(), CustomerPolicyKind.OrderingTerms));
+        Assert.Null(await reader.GetPublishedCustomerPolicyByStoreAsync(
+            store.TenantId, store.Id, (CustomerPolicyKind)99));
+    }
+
+    [Fact]
     public async Task Customer_policy_does_not_publish_html_or_blank_text()
     {
         await SetupAsync();

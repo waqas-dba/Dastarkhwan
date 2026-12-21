@@ -170,6 +170,34 @@ public sealed class WebHttpSurfaceTests
         Assert.Equal(unknownProblem, malformedProblem);
     }
 
+    // Table/QR terms consent: POST /qr/table/policy is anonymous on the
+    // real pipeline and every failure — bad token, bad kind, malformed
+    // body — is validate's ONE identical store.qr_invalid, no-store.
+    // (The published happy path executes in Integration.Tests'
+    // TableQrPolicyEndpointTests; this harness cannot seed a table QR.)
+    [Fact]
+    public async Task Qr_policy_failures_are_the_same_generic_404_as_validate()
+    {
+        using var validate = await PostQrValidate(
+            "{\"token\":\"webhttp-unknown-token-0123456789abcdef\"}");
+        var expected = NormalizeTraceId(await validate.Content.ReadAsStringAsync());
+
+        foreach (var json in new[]
+                 {
+                     "{\"token\":\"webhttp-unknown-token-0123456789abcdef\",\"kind\":\"terms\"}",
+                     "{\"token\":\"webhttp-unknown-token-0123456789abcdef\",\"kind\":\"refund\"}",
+                     "{ this is not json",
+                 })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/qr/table/policy");
+            request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var response = await Client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+            Assert.Equal(expected, NormalizeTraceId(await response.Content.ReadAsStringAsync()));
+        }
+    }
+
     // Coverage item 5: the tenant-plane happy path — a real JWT from the real
     // login endpoint reads the tenant's own store back over HTTP.
     [Fact]

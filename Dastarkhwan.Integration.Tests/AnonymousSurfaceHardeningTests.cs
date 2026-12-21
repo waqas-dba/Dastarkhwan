@@ -80,8 +80,9 @@ public sealed class AnonymousSurfaceHardeningTests
     public void Sec7_the_qr_validate_handler_sets_no_store_before_every_return_path()
     {
         var source = ReadSource("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs");
-        // MapStoreQrValidation now maps TWO table-token handlers —
-        // /qr/table/validate and (2026-12-16) /qr/table/menu — each with
+        // MapStoreQrValidation now maps THREE table-token handlers —
+        // /qr/table/validate, (2026-12-16) /qr/table/menu and
+        // /qr/table/policy (table/QR terms consent) — each with
         // its own NoStore(http); at the top. Pin each handler's region
         // separately: the validate region ends where the menu route
         // begins, and the menu region ends at the full MapStorefront
@@ -104,13 +105,26 @@ public sealed class AnonymousSurfaceHardeningTests
         // The menu handler carries the identical discipline: exactly one
         // NoStore(http);, before its first failure and success returns.
         var menuHandler = Region(source, "app.MapPost(\"/qr/table/menu\"",
-            "public static IEndpointRouteBuilder MapStorefront");
+            "app.MapPost(\"/qr/table/policy\"");
         Assert.Equal(1, menuHandler.Split("NoStore(http);").Length - 1);
         var menuNoStoreAt = menuHandler.IndexOf("NoStore(http);", StringComparison.Ordinal);
         Assert.True(menuNoStoreAt < menuHandler.IndexOf("QrInvalid()", StringComparison.Ordinal),
             "Menu handler: NoStore(http) must precede the first QrInvalid() return.");
         Assert.True(menuNoStoreAt < menuHandler.IndexOf("Results.Ok", StringComparison.Ordinal),
             "Menu handler: NoStore(http) must precede the success return.");
+
+        // The policy handler carries the identical discipline, plus the
+        // shared rate-limit policy on its registration chain.
+        var policyHandler = Region(source, "app.MapPost(\"/qr/table/policy\"",
+            "public static IEndpointRouteBuilder MapStorefront");
+        Assert.Equal(1, policyHandler.Split("NoStore(http);").Length - 1);
+        var policyNoStoreAt = policyHandler.IndexOf("NoStore(http);", StringComparison.Ordinal);
+        Assert.True(policyNoStoreAt < policyHandler.IndexOf("QrInvalid()", StringComparison.Ordinal),
+            "Policy handler: NoStore(http) must precede the first QrInvalid() return.");
+        Assert.True(policyNoStoreAt < policyHandler.IndexOf("Results.Ok", StringComparison.Ordinal),
+            "Policy handler: NoStore(http) must precede the success return.");
+        Assert.Contains(".AllowAnonymous().RequireRateLimiting(StorePublicPolicy)",
+            policyHandler, StringComparison.Ordinal);
 
         // The helper itself still pins the exact header value.
         Assert.Contains("http.Response.Headers.CacheControl = \"no-store\"", source, StringComparison.Ordinal);

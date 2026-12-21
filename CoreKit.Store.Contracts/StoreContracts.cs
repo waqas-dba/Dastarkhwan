@@ -1060,11 +1060,21 @@ public interface IStorePublicProfile
 }
 
 /// <summary>Trusted internal reader used by Orders to resolve the current
-/// published Ordering Terms for a store; no client-selected version is accepted.</summary>
+/// published Ordering Terms for a store; no client-selected version is accepted.
+/// The kind-general read serves the table-QR plane (validate exposure +
+/// POST /qr/table/policy): tenant/store ids MUST come from the token-resolved
+/// table context, never from request data (STR-SEC-017), and callers must
+/// project the result without VersionId or any other internal Guid.</summary>
 public interface IStorePublishedOrderingTermsReader
 {
     Task<PublishedCustomerPolicyDto?> GetPublishedOrderingTermsAsync(Guid tenantId, Guid storeId,
         CancellationToken ct = default);
+
+    /// <summary>The current published policy of one kind for exactly this
+    /// tenant's store, or null when none is published (an undefined kind
+    /// also answers null). Latest published version wins; drafts never read.</summary>
+    Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyByStoreAsync(Guid tenantId, Guid storeId,
+        CustomerPolicyKind kind, CancellationToken ct = default);
 }
 
 /// <summary>

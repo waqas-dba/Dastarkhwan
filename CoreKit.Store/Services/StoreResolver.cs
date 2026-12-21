@@ -744,12 +744,19 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             row.Id, row.Kind, row.Version, row.Content, row.ContentSha256, row.PublishedAtUtc);
     }
 
-    public async Task<PublishedCustomerPolicyDto?> GetPublishedOrderingTermsAsync(Guid tenantId,
+    public Task<PublishedCustomerPolicyDto?> GetPublishedOrderingTermsAsync(Guid tenantId,
         Guid storeId, CancellationToken ct = default)
+        => GetPublishedCustomerPolicyByStoreAsync(tenantId, storeId, CustomerPolicyKind.OrderingTerms, ct);
+
+    public async Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyByStoreAsync(Guid tenantId,
+        Guid storeId, CustomerPolicyKind kind, CancellationToken ct = default)
     {
+        if (!Enum.IsDefined(kind)) return null;
         using var scope = _rls?.EnterSystem();
+        // Tenant AND store predicates both named: a store id from another
+        // tenant can never answer here, whatever the caller resolved.
         var row = await _db.CustomerPolicyVersions.AsPlatformAdmin().AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.StoreId == storeId && x.Kind == CustomerPolicyKind.OrderingTerms)
+            .Where(x => x.TenantId == tenantId && x.StoreId == storeId && x.Kind == kind)
             .OrderByDescending(x => x.Version).FirstOrDefaultAsync(ct);
         return row is null ? null : new PublishedCustomerPolicyDto(
             row.Id, row.Kind, row.Version, row.Content, row.ContentSha256, row.PublishedAtUtc);

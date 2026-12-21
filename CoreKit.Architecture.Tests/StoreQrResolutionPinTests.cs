@@ -67,6 +67,29 @@ public sealed class StoreQrResolutionPinTests
     }
 
     [Fact]
+    public void The_table_policy_route_and_validate_terms_exposure_are_pinned_without_guids()
+    {
+        // Table/QR terms consent: validate appends the published-terms
+        // exposure and POST /qr/table/policy serves the published text,
+        // both off the token-resolved store only. The executed happy
+        // paths live in Integration.Tests (TableQrPolicyEndpointTests);
+        // this pin keeps the route + projection shape from drifting —
+        // above all, no VersionId/internal Guid may enter either body.
+        var endpoints = ReadProduction("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs");
+        Assert.Contains("MapPost(\"/qr/table/policy\"", endpoints, StringComparison.Ordinal);
+        Assert.Contains("bool HasPublishedOrderingTerms = false", endpoints, StringComparison.Ordinal);
+        Assert.Contains("int? OrderingTermsVersion = null", endpoints, StringComparison.Ordinal);
+        Assert.Contains("string? OrderingTermsContentSha256 = null", endpoints, StringComparison.Ordinal);
+        Assert.Contains("bool HasPublishedPrivacyPolicy = false", endpoints, StringComparison.Ordinal);
+        var start = endpoints.IndexOf("record TableQrPolicyResponse", StringComparison.Ordinal);
+        Assert.True(start >= 0, "TableQrPolicyResponse is missing.");
+        var declaration = endpoints[start..endpoints.IndexOf(");", start, StringComparison.Ordinal)];
+        Assert.Contains("string Kind, int Version, string Content", declaration, StringComparison.Ordinal);
+        Assert.DoesNotContain("Guid", declaration, StringComparison.Ordinal);
+        Assert.DoesNotContain("VersionId", declaration, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void The_strict_rate_limit_partition_covers_qr_table_paths_only()
     {
         var endpoints = ReadProduction("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs");

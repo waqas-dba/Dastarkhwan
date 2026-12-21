@@ -319,8 +319,17 @@ public sealed class FakeBranchOrderingSettingsReader : IBranchOrderingSettingsRe
 public sealed class FakeStorePublishedOrderingTermsReader : IStorePublishedOrderingTermsReader
 {
     public PublishedCustomerPolicyDto? Current { get; set; }
+    public PublishedCustomerPolicyDto? CurrentPrivacy { get; set; }
     public Task<PublishedCustomerPolicyDto?> GetPublishedOrderingTermsAsync(Guid tenantId, Guid storeId,
         CancellationToken ct = default) => Task.FromResult(Current);
+    public Task<PublishedCustomerPolicyDto?> GetPublishedCustomerPolicyByStoreAsync(Guid tenantId, Guid storeId,
+        CustomerPolicyKind kind, CancellationToken ct = default)
+        => Task.FromResult(kind switch
+        {
+            CustomerPolicyKind.OrderingTerms => Current,
+            CustomerPolicyKind.PrivacyPolicy => CurrentPrivacy,
+            _ => null,
+        });
 }
 
 /// <summary>

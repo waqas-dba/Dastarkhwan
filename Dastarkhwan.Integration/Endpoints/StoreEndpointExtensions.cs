@@ -528,7 +528,8 @@ public static class StoreEndpointExtensions
     {
         app.MapPost("/qr/table/validate", async (HttpContext http, ITableContextResolver resolver,
             IOrderPublicService orders, IBranchOrderingSettingsReader settings,
-            IStoreAvailability availability, TimeProvider time, CancellationToken ct) =>
+            IStoreAvailability availability, IStorePublishedOrderingTermsReader policies,
+            TimeProvider time, CancellationToken ct) =>
         {
             // SEC-7 (Deep Independent Review 2026-12-05): the same no-store
             // posture the /s routes carry (STR-NFR-004), set FIRST so it
@@ -550,7 +551,7 @@ public static class StoreEndpointExtensions
             // "token" costs a few KB of memory at most. The resolver's own
             // syntactic gate then rejects anything that is not exactly a token,
             // at zero query cost.
-            var (tokenParsed, token, freshScan) = await ReadTableTokenAsync(http, ct);
+            var (tokenParsed, token, freshScan, _) = await ReadTableTokenAsync(http, ct);
             if (!tokenParsed) return QrInvalid();
             // Shape validation (FluentValidation Stage 4):
             // ValidateTableQrRequestValidator is deliberately RULE-FREE
@@ -596,6 +597,17 @@ public static class StoreEndpointExtensions
             var deliverySettings = http.RequestServices.GetService<IDeliveryService>() is { } deliveryService
                 ? await deliveryService.GetSettingsForBranchSystemAsync(context.TenantId, context.BranchId, ct)
                 : null;
+            // Table/QR terms consent: the guest page must know BEFORE
+            // placement whether this store has published Ordering Terms
+            // (and the exact version + content hash placement will demand
+            // acceptance of — orders.terms_changed / acceptance_required)
+            // and whether a Privacy Policy is published to link to. Ids
+            // come from the token-resolved context only; content itself
+            // is fetched from POST /qr/table/policy, never embedded here.
+            var orderingTerms = await policies.GetPublishedCustomerPolicyByStoreAsync(
+                context.TenantId, context.StoreId, CustomerPolicyKind.OrderingTerms, ct);
+            var privacyPolicy = await policies.GetPublishedCustomerPolicyByStoreAsync(
+                context.TenantId, context.StoreId, CustomerPolicyKind.PrivacyPolicy, ct);
             return Results.Ok(new TableQrValidationResponse(
                 context.StoreName, context.BranchName, context.TableName, context.SectionName, context.StoreSlug,
                 context.BranchCode,
@@ -623,7 +635,13 @@ public static class StoreEndpointExtensions
                 IsOpen: dineIn?.IsOpen,
                 NextOpeningUtc: dineIn?.NextOpeningUtc,
                 Timezone: dineIn?.Timezone,
-                DineInAvailable: dineIn?.IsEligible));
+                DineInAvailable: dineIn?.IsEligible,
+                // Appended table/QR terms-consent exposure (see above):
+                // published-only facts, no ids, no content.
+                HasPublishedOrderingTerms: orderingTerms is not null,
+                OrderingTermsVersion: orderingTerms?.Version,
+                OrderingTermsContentSha256: orderingTerms?.ContentSha256,
+                HasPublishedPrivacyPolicy: privacyPolicy is not null));
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         // The table-token menu (2026-12-16): the same published-menu
         // payload the guest page previously fetched from the public
@@ -639,7 +657,7 @@ public static class StoreEndpointExtensions
             ICatalogPublicMenu menu, CancellationToken ct) =>
         {
             NoStore(http);
-            var (tokenParsed, token, _) = await ReadTableTokenAsync(http, ct);
+            var (tokenParsed, token, _, _) = await ReadTableTokenAsync(http, ct);
             if (!tokenParsed) return QrInvalid();
             var context = await resolver.ResolveTableContextAsync(token, ct);
             if (context is null || !context.DigitalMenuEnabled) return QrInvalid();
@@ -648,25 +666,64 @@ public static class StoreEndpointExtensions
                 context.BranchId, context.BranchCode, context.BranchName, ct);
             return result is null ? QrInvalid() : Results.Ok(result);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
+        // The table-token published-policy read (table/QR terms consent):
+        // the seated guest reads the store's CURRENT published Ordering
+        // Terms / Privacy Policy addressed by the QR token, so a store
+        // that is not publicly listed still shows its terms before the
+        // guest agrees to them at placement. Oracle-free exactly like
+        // validate/menu: malformed/oversized/non-object body, bad token,
+        // bad kind, unpublished policy and the digital-menu leg ALL
+        // answer the one identical QrInvalid — the response never reveals
+        // whether the token, the kind or the publication was the failure.
+        // The success projection carries no VersionId or any internal
+        // Guid; kind echoes the canonical "terms" | "privacy" word.
+        // The /qr/table prefix puts it in the same 120/min/IP partition.
+        app.MapPost("/qr/table/policy", async (HttpContext http, ITableContextResolver resolver,
+            IStorePublishedOrderingTermsReader policies, CancellationToken ct) =>
+        {
+            NoStore(http);
+            var (tokenParsed, token, _, rawKind) = await ReadTableTokenAsync(http, ct, readKind: true);
+            if (!tokenParsed) return QrInvalid();
+            var kind = rawKind?.ToLowerInvariant() switch
+            {
+                "terms" => CustomerPolicyKind.OrderingTerms,
+                "privacy" => CustomerPolicyKind.PrivacyPolicy,
+                _ => (CustomerPolicyKind?)null,
+            };
+            if (kind is null) return QrInvalid();
+            var context = await resolver.ResolveTableContextAsync(token, ct);
+            if (context is null || !context.DigitalMenuEnabled) return QrInvalid();
+            var policy = await policies.GetPublishedCustomerPolicyByStoreAsync(
+                context.TenantId, context.StoreId, kind.Value, ct);
+            if (policy is null) return QrInvalid();
+            return Results.Ok(new TableQrPolicyResponse(
+                kind.Value == CustomerPolicyKind.OrderingTerms ? "terms" : "privacy",
+                policy.Version, policy.Content, policy.ContentSha256, policy.PublishedAtUtc));
+        }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }
 
-    /// <summary>The bounded hand-parse both table-token routes share
+    /// <summary>The bounded hand-parse the table-token routes share
     /// (the validate route's original discipline): 4 KB cap, JSON
     /// object, case-insensitive string "token" property, plus the
     /// S-03 optional boolean "freshScan" (validate only: true/absent
     /// = a fresh scan may auto-open, false = join-only poll; absent
-    /// defaults true so older guest pages keep scan-and-order).
-    /// Parsed=false for every unreadable/oversized/malformed body —
-    /// a non-boolean freshScan included — and the caller answers
+    /// defaults true so older guest pages keep scan-and-order) and
+    /// the optional string "kind" (read only when the policy route
+    /// asks — validate/menu ignore the property entirely, whatever
+    /// its type, so their behaviour is byte-identical to before).
+    /// Parsed=false for every unreadable/oversized/malformed body — a non-boolean
+    /// freshScan or non-string kind included — and the caller answers
     /// its one identical failure; a parsed body without a usable
     /// token yields Token=null and the resolver's syntactic gate
-    /// answers the same.</summary>
-    private static async Task<(bool Parsed, string? Token, bool FreshScan)> ReadTableTokenAsync(
-        HttpContext http, CancellationToken ct)
+    /// answers the same. A non-object root parses with Token/Kind
+    /// null and collapses identically at the caller.</summary>
+    private static async Task<(bool Parsed, string? Token, bool FreshScan, string? Kind)> ReadTableTokenAsync(
+        HttpContext http, CancellationToken ct, bool readKind = false)
     {
-        if (http.Request.ContentLength is > 4096) return (false, null, true);
+        if (http.Request.ContentLength is > 4096) return (false, null, true, null);
         string? token = null;
+        string? kind = null;
         var freshScan = true;
         try
         {
@@ -676,7 +733,7 @@ public static class StoreEndpointExtensions
             while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
             {
                 buffer.Write(chunk, 0, read);
-                if (buffer.Length > 4096) return (false, null, true);
+                if (buffer.Length > 4096) return (false, null, true, null);
             }
             using var document = JsonDocument.Parse(buffer.ToArray());
             if (document.RootElement.ValueKind == JsonValueKind.Object)
@@ -689,17 +746,23 @@ public static class StoreEndpointExtensions
                     else if (string.Equals(property.Name, "freshScan", StringComparison.OrdinalIgnoreCase))
                     {
                         if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                            return (false, null, true);
+                            return (false, null, true, null);
                         freshScan = property.Value.GetBoolean();
+                    }
+                    else if (readKind && string.Equals(property.Name, "kind", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (property.Value.ValueKind != JsonValueKind.String)
+                            return (false, null, true, null);
+                        kind = property.Value.GetString();
                     }
                 }
             }
         }
         catch (JsonException)
         {
-            return (false, null, true);
+            return (false, null, true, null);
         }
-        return (true, token, freshScan);
+        return (true, token, freshScan, kind);
     }
 
     /// <summary>
@@ -1113,7 +1176,25 @@ public sealed record TableQrValidationResponse(string StoreName, string BranchNa
     // composed entitled ∧ configured ∧ open boolean; legs collapsed).
     // Nulls only when the verdict itself is unavailable.
     bool? IsOpen = null, DateTime? NextOpeningUtc = null,
-    string? Timezone = null, bool? DineInAvailable = null);
+    string? Timezone = null, bool? DineInAvailable = null,
+    // Table/QR terms consent, appended: whether the token-resolved
+    // store has published Ordering Terms (with the exact version +
+    // content hash placement demands acceptance of) and whether a
+    // Privacy Policy is published. Defaults are the unpublished
+    // truth, so older constructions stay honest.
+    bool HasPublishedOrderingTerms = false,
+    int? OrderingTermsVersion = null,
+    string? OrderingTermsContentSha256 = null,
+    bool HasPublishedPrivacyPolicy = false);
+
+/// <summary>The POST /qr/table/policy success body: the current
+/// published policy of the requested kind for the token-resolved
+/// store — canonical kind word ("terms" | "privacy"), version,
+/// content, its SHA-256 and publication instant. Deliberately NO
+/// VersionId and no tenant/store/branch Guid: the guest needs the
+/// text and the hash placement checks, nothing internal.</summary>
+public sealed record TableQrPolicyResponse(string Kind, int Version, string Content,
+    string ContentSha256, DateTime PublishedAtUtc);
 
 /// <summary>What the guest page may know about dine-in verification
 /// (2026-12-16): the policy, the area mode and the accuracy ceiling

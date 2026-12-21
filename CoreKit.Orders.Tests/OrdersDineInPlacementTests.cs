@@ -154,6 +154,14 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         { AcceptedTermsContentSha256 = hash });
         Assert.False(missing.IsSuccess);
         Assert.Equal("orders.terms_acceptance_required", missing.Failure!.Code);
+
+        // Stale consent: agreed, but to a superseded text (wrong hash)
+        // — 409 terms_changed, and still nothing is created.
+        var stale = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-terms-stale") with
+        { AcceptOrderingTerms = true, AcceptedTermsContentSha256 = new string('d', 64) });
+        Assert.False(stale.IsSuccess);
+        Assert.Equal("orders.terms_changed", stale.Failure!.Code);
+        Assert.Equal(409, stale.Failure.HttpStatus);
         Assert.Empty((await s.Service.GetTableSessionAsync(session.Id)).Value!.Bill.Orders);
 
         var accepted = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-terms-yes") with
@@ -161,7 +169,68 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         Assert.True(accepted.IsSuccess, accepted.Failure?.Code);
         var row = await _db.Orders.SingleAsync();
         Assert.Equal(s.OrderingTerms.Current.VersionId, row.AcceptedOrderingTermsVersionId);
+        Assert.Equal(1, row.AcceptedOrderingTermsVersion);
         Assert.Equal(hash, row.AcceptedOrderingTermsContentSha256);
+        Assert.Equal("Table orders are paid in cash.", row.AcceptedOrderingTermsContent);
+        Assert.NotNull(row.AcceptedOrderingTermsAtUtc);
+    }
+
+    [Fact]
+    public async Task QrOrder_NoPublishedTerms_PlacesWithoutConsentAndSnapshotsNothing()
+    {
+        var s = Build();
+        await OpenAsync(s);
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId);
+        // s.OrderingTerms.Current stays null: no published terms, so no
+        // consent is demanded and no snapshot is invented.
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-terms-none"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+        var row = await _db.Orders.SingleAsync();
+        Assert.Null(row.AcceptedOrderingTermsVersionId);
+        Assert.Null(row.AcceptedOrderingTermsVersion);
+        Assert.Null(row.AcceptedOrderingTermsContentSha256);
+        Assert.Null(row.AcceptedOrderingTermsContent);
+        Assert.Null(row.AcceptedOrderingTermsAtUtc);
+    }
+
+    [Fact]
+    public async Task StaffWalkInAndSessionOrders_NeverSnapshotCustomerConsent()
+    {
+        // Sibling sweep (table/QR terms consent): staff-plane placement
+        // carries NO customer-consent fields at all — neither the
+        // generic staff/walk-in request nor the staff session-add — so
+        // even with terms published, staff orders snapshot no fake
+        // consent. Consent exists only on the customer planes
+        // (PublicOrderRequest / PublicDineInOrderRequest).
+        Assert.Null(typeof(CreateStaffOrderRequest).GetProperty("AcceptOrderingTerms"));
+        Assert.Null(typeof(CreateStaffOrderRequest).GetProperty("AcceptedTermsContentSha256"));
+        Assert.Null(typeof(CreateSessionOrderRequest).GetProperty("AcceptOrderingTerms"));
+        Assert.Null(typeof(CreateSessionOrderRequest).GetProperty("AcceptedTermsContentSha256"));
+
+        var s = Build();
+        var session = await OpenAsync(s);
+        s.OrderingTerms!.Current = new PublishedCustomerPolicyDto(Guid.NewGuid(),
+            CustomerPolicyKind.OrderingTerms, 1, "Table orders are paid in cash.",
+            new string('c', 64), _time.Now.UtcDateTime);
+
+        var staff = await s.Service.CreateStaffOrderAsync(OrdersSeed.StaffRequest(s, "staff-terms-1"));
+        Assert.True(staff.IsSuccess, staff.Failure?.Code);
+        var walkIn = await s.Service.CreateStaffOrderAsync(
+            OrdersSeed.StaffRequest(s, "staff-terms-2", orderType: OrderType.WalkIn));
+        Assert.True(walkIn.IsSuccess, walkIn.Failure?.Code);
+        var sessionAdd = await s.Service.AddSessionOrderAsync(session.Id, SessionOrder(s, "staff-terms-3"));
+        Assert.True(sessionAdd.IsSuccess, sessionAdd.Failure?.Code);
+
+        var rows = await _db.Orders.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+        Assert.Equal(3, rows.Count);
+        Assert.All(rows, row =>
+        {
+            Assert.Null(row.AcceptedOrderingTermsVersionId);
+            Assert.Null(row.AcceptedOrderingTermsVersion);
+            Assert.Null(row.AcceptedOrderingTermsContentSha256);
+            Assert.Null(row.AcceptedOrderingTermsContent);
+            Assert.Null(row.AcceptedOrderingTermsAtUtc);
+        });
     }
 
     [Fact]

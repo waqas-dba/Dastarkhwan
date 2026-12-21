@@ -141,7 +141,17 @@ public sealed class OrdersDineInPlacementTests : IDisposable
         s.OrderingTerms!.Current = new PublishedCustomerPolicyDto(Guid.NewGuid(),
             CustomerPolicyKind.OrderingTerms, 1, "Table orders are paid in cash.", hash, _time.Now.UtcDateTime);
 
-        var missing = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-terms-no"));
+        // Consent parity with the public plane: no hash at all means the
+        // terms appeared/changed since checkout started
+        // (orders.terms_changed); the current hash without acceptance
+        // means the guest saw them but did not agree
+        // (orders.terms_acceptance_required).
+        var unseen = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-terms-unseen"));
+        Assert.False(unseen.IsSuccess);
+        Assert.Equal("orders.terms_changed", unseen.Failure!.Code);
+
+        var missing = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "qr-terms-no") with
+        { AcceptedTermsContentSha256 = hash });
         Assert.False(missing.IsSuccess);
         Assert.Equal("orders.terms_acceptance_required", missing.Failure!.Code);
         Assert.Empty((await s.Service.GetTableSessionAsync(session.Id)).Value!.Bill.Orders);

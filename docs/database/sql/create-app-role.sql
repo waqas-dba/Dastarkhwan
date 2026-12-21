@@ -126,6 +126,10 @@ REVOKE DELETE ON flags."FLG_Features" FROM dastarkhwan_app;
 REVOKE UPDATE ON payments."PAY_CodPaymentHistory" FROM dastarkhwan_app;
 -- Data-erasure log is append-only evidence (audit F-05).
 REVOKE UPDATE, DELETE ON orders."ORD_DataErasureLogs" FROM dastarkhwan_app;
+-- Published customer-policy versions are immutable evidence (checkpoint
+-- 2026-12-20): no UPDATE at runtime; DELETE kept for tenant-deletion
+-- purge. Drafts (STO_CustomerPolicies) stay mutable.
+REVOKE UPDATE ON store."STO_CustomerPolicyVersions" FROM dastarkhwan_app;
 
 -- Migrations-history tables: the runtime only reads them (startup
 -- pending-migration check); the owner writes them during migrations.

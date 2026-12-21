@@ -150,7 +150,8 @@ BEGIN
       EXECUTE format('REVOKE UPDATE, DELETE ON %s FROM dastarkhwan_app', t);
     END IF;
   END LOOP;
-  FOREACH t IN ARRAY ARRAY['delivery."DEL_DeliveryHistory"','delivery."DEL_DeliveryAssignmentHistory"']
+  FOREACH t IN ARRAY ARRAY['delivery."DEL_DeliveryHistory"','delivery."DEL_DeliveryAssignmentHistory"',
+    'store."STO_CustomerPolicyVersions"']
   LOOP
     IF to_regclass(t) IS NOT NULL THEN
       EXECUTE format('REVOKE UPDATE ON %s FROM dastarkhwan_app', t);

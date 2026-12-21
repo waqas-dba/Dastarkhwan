@@ -51,8 +51,11 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // Store boundary (2026-12-16): STO_StoreBoundaries
             // (tenant-direct) takes store 12 → 13. Branch dine-in
             // verification (2026-12-16): STO_BranchDineInVerifications
-            // (tenant-direct) takes store 13 → 14.
-            Assert.Equal(14, bySchema["store"]);
+            // (tenant-direct) takes store 13 → 14. Customer policies
+            // (checkpoint 2026-12-20): STO_CustomerPolicies +
+            // STO_CustomerPolicyVersions (both tenant-direct) take
+            // store 14 → 16.
+            Assert.Equal(16, bySchema["store"]);
             // Deals (2026-12-15): CAT_DealComponents (child-via-parent)
             // takes catalog 13 -> 14. Reusable add-on groups (2026-12-16):
             // CAT_ProductModifierGroups + CAT_BranchModifierOverrides
@@ -82,6 +85,8 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             Assert.Equal(2, bySchema["identity"]);
             // VER-02: FLG_Features + FLG_TenantOverrides + FLG_AuditLogs.
             Assert.Equal(3, bySchema["flags"]);
+            // D-173: PRN_BranchPrintSettings + PRN_PrintingAuditLogs.
+            Assert.Equal(2, bySchema["printing"]);
         }
 
         // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
@@ -180,6 +185,14 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         Assert.True(await Has("subscription.\"SUB_PaymentInstructions\"", "DELETE"));
         Assert.False(await Has("orders.\"ORD_DataErasureLogs\"", "UPDATE"));
         Assert.False(await Has("orders.\"ORD_DataErasureLogs\"", "DELETE"));
+
+        // Customer policies (checkpoint 2026-12-20): drafts are mutable;
+        // published versions are immutable evidence — UPDATE revoked,
+        // DELETE kept for tenant-deletion purge.
+        Assert.True(await Has("store.\"STO_CustomerPolicies\"", "UPDATE"));
+        Assert.True(await Has("store.\"STO_CustomerPolicyVersions\"", "INSERT"));
+        Assert.False(await Has("store.\"STO_CustomerPolicyVersions\"", "UPDATE"));
+        Assert.True(await Has("store.\"STO_CustomerPolicyVersions\"", "DELETE"));
     }
 
     [Fact]

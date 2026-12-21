@@ -91,6 +91,13 @@ public sealed class BranchNarrowingMatrixTests
         },
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs"] = new[]
         {
+            // Incl. GET /customer-policies (store.view, checkpoint
+            // 2026-12-20): tenant-wide policy drafts are tenant-only —
+            // GetCustomerPoliciesAsync re-checks tenant store.view via
+            // GuardTenantOnlyAsync (StoreService.CustomerPolicies.cs,
+            // guard defined in StoreService.cs), so a branch-only
+            // store.view holder is denied, never narrowed to a branch
+            // slice of store-wide data.
             "CoreKit.Store/Services/StoreService.cs",
             "CoreKit.Store/Services/StoreService.Branches.cs",
         },
@@ -145,7 +152,8 @@ public sealed class BranchNarrowingMatrixTests
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|catalog.view"] = 1,
         // D-173: the print-settings read moved to Printing (below);
         // Store keeps no orders.view/kitchen.view endpoint.
-        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 16,
+        // 17th store.view: GET /customer-policies (tenant-only, above).
+        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 17,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.manage"] = 13,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.view"] = 4,
         ["Dastarkhwan.Integration/Endpoints/TenantEndpointExtensions.cs|tenants.members.read"] = 1,

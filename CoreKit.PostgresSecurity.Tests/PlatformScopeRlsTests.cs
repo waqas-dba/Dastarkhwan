@@ -18,7 +18,7 @@ public sealed class PlatformScopeRlsTests : PgSecurityTestBase
     [Fact]
     public async Task PlatformScopeLeg_AdmitsPlatformRowsOnly_NeverTenantRows()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var counts = await AsAppAsync(async (c, t) =>
         {
@@ -46,7 +46,7 @@ public sealed class PlatformScopeRlsTests : PgSecurityTestBase
     [Fact]
     public async Task PlatformScopeLeg_IsSelectOnlyOnAccessTables()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // UPDATE/DELETE under platform_scope alone touch zero rows: the
         // FOR ALL policy carries no platform_scope leg, and the
@@ -107,7 +107,7 @@ public sealed class PlatformScopeRlsTests : PgSecurityTestBase
     [Fact]
     public async Task SubscriptionsManageOnlyStaff_SystemScopeAfterPermission_WorksCrossTenant()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var forced = await AsAppAsync((c, t) => CountAsync(c, t, """
             SELECT count(*) FROM pg_class cl
@@ -190,7 +190,7 @@ public sealed class PlatformScopeRlsTests : PgSecurityTestBase
     [Fact]
     public async Task PlatformAdminLeg_StillReadsAcrossTenants()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var stores = await AsAppAsync(
             (c, t) => CountAsync(c, t, """SELECT count(*) FROM store."STO_Stores" """),

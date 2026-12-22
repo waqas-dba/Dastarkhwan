@@ -2,9 +2,10 @@ namespace CoreKit.PostgresSecurity.Tests.Support;
 
 /// <summary>
 /// One scratch database per test class (created, migrated with the real migrations, given
-/// the runtime role, seeded with the two-tenant fixture). When PostgreSQL is unavailable
-/// and not required, <see cref="Db"/> is null and every scenario returns immediately —
-/// the D-062 soft-skip; in CI the gate variable makes unavailability a failure instead.
+/// the runtime role, seeded with the two-tenant fixture). When PostgreSQL is not
+/// configured, <see cref="Db"/> is null and every scenario fails explicitly via
+/// <see cref="RequireAvailable"/> (NOT EXECUTED) — never a silent pass. In CI the
+/// COREKIT_REQUIRE_POSTGRES gate makes unavailability fail even earlier, at creation.
 /// Test parallelization is disabled for this assembly: the runtime role is cluster-level
 /// state shared by every scratch database on the server.
 /// </summary>
@@ -13,6 +14,18 @@ public abstract class PgSecurityTestBase : IAsyncLifetime
     protected ScratchDatabase? Db { get; private set; }
 
     protected bool Available => Db is not null;
+
+    /// <summary>
+    /// First line of every scenario: proceeds only when the scratch
+    /// database exists; otherwise throws the explicit NOT EXECUTED
+    /// failure (see <see cref="PostgresGate"/>). Replaces the former
+    /// <c>if (!Available) return;</c> silent pass.
+    /// </summary>
+    protected void RequireAvailable()
+    {
+        if (Db is null)
+            throw PostgresGate.NotExecuted();
+    }
 
     public async Task InitializeAsync()
     {

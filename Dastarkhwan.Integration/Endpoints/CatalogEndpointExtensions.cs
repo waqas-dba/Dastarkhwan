@@ -3,7 +3,6 @@ using CoreKit.Catalog.Contracts;
 using Dastarkhwan.Integration.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using System.Text.Json;
 
@@ -307,35 +306,15 @@ public static class CatalogEndpointExtensions
             ToHttp(await service.ClearBranchOverrideAsync(menuId, itemId, branchId, concurrencyStamp, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
 
-        // CSV import/export (Phase 6): the staged workflow — upload, review,
-        // confirm — plus menu exports. Import/export fold under catalog.manage
-        // (D-076 decision 9); the upload is a multipart form post, so
-        // antiforgery is disabled for that route and the Kestrel body limit is
-        // raised to 1.1 MB before reading the multipart body so Catalog's 1 MB
-        // CSV limit can enforce cleanly with multipart framing headroom.
-        const long maxImportRequestBytes = 1L * 1024 * 1024 + 4 * 1024;
-        group.MapPost("/import", async (HttpContext http, ICatalogExcelService service, CancellationToken ct) =>
-        {
-            var sizeFeature = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
-            if (sizeFeature is { IsReadOnly: false })
-                sizeFeature.MaxRequestBodySize = maxImportRequestBytes;
-            if (!http.Request.HasFormContentType)
-                return CanonicalProblem.Create("catalog", "catalog.import_file_required",
-                    "A multipart/form-data file upload is required.", StatusCodes.Status400BadRequest);
-            var form = await http.Request.ReadFormAsync(ct);
-            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
-            if (file is null)
-                return CanonicalProblem.Create("catalog", "catalog.import_file_required",
-                    "A .csv file must be provided in the form upload.", StatusCodes.Status400BadRequest);
-            if (!file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
-                return CanonicalProblem.Create("catalog", "catalog.import_file_required",
-                    "Only .csv files are supported.", StatusCodes.Status400BadRequest);
-            await using var stream = file.OpenReadStream();
-            return ToHttp(await service.StageImportAsync(stream, file.FileName, ct));
-        }).RequireAuthorization().RequireAccessPermission("catalog.manage")
-            .RequireRateLimiting("tenant.write").DisableAntiforgery();
+        // CSV import/export (Phase 6): the staged workflow — stage,
+        // review, confirm — plus menu exports. Import/export fold under
+        // catalog.manage (D-076 decision 9). There is deliberately NO
+        // multipart file-upload route: the binding rule is browser-parsed,
+        // the original spreadsheet is never uploaded, so the legacy
+        // POST /catalog/import original-file endpoint was removed
+        // (2026-12-22 MVP fix stack) and only structured rows arrive.
         // Structured-rows import (D-100): rows the client parsed and mapped
-        // itself arrive as JSON — the same staged session flow as the upload,
+        // itself arrive as JSON — the staged session flow,
         // with no file parsing on the server. CTO-01: a full 10,000-row list
         // is several MB as JSON, over the host's 1 MB request-body ceiling,
         // so the client sends bounded parts — the first part stages the

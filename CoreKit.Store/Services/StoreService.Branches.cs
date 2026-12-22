@@ -82,13 +82,22 @@ public sealed partial class StoreService
 
     // ---------------------------------------------------------------------------
     // Creation — permission AND entitlement (D-048 fencing). The entitlement limit
-    // is resolved through the ST-02 gate BEFORE the lock is taken (STR-NFR-006:
-    // the reader runs on Subscription's own DbContext and cannot join this
-    // transaction, so limit+count are not one atomic snapshot — the count check
-    // itself IS atomic, read under the per-store advisory lock, and a downgrade
-    // landing mid-create can admit at most one create under the microseconds-old
-    // limit, which is benign). UNIQUE(StoreId, Code) and the partial Main index
-    // are the database backstops.
+    // is resolved through the ST-02 gate INSIDE the per-store advisory lock,
+    // immediately before the count check (VER-STORE-001): resolving it before
+    // queueing let every create waiting on the lock serialize against a limit
+    // captured before a downgrade committed, admitting branches up to the OLD
+    // limit. Inside the lock each create revalidates against the limit current
+    // when its turn comes — the gate's generation-keyed cache (D-101) makes a
+    // committed same-instance downgrade visible to that resolution. The reader
+    // still runs on Subscription's own DbContext and cannot join this
+    // transaction (STR-NFR-006), so limit+count are not one atomic snapshot
+    // against the downgrade writer itself: a downgrade committing after the
+    // lock holder resolved its limit can admit that ONE in-flight create under
+    // the previous limit (it linearizes before the downgrade); every queued
+    // create behind it revalidates. Closing even that window requires the
+    // Subscription downgrade writer to take this same per-store lock, which is
+    // outside Store's module boundary. UNIQUE(StoreId, Code) and the partial
+    // Main index are the database backstops.
     // ---------------------------------------------------------------------------
 
     public async Task<StoreResult<StoreBranchDto>> CreateBranchAsync(CreateBranchRequest request, CancellationToken ct = default)
@@ -124,20 +133,6 @@ public sealed partial class StoreService
                 "That branch code is reserved for the platform and cannot be used for a branch.");
         var timezone = NormalizeBranchTimezone(request.Timezone)!;
 
-        // Entitlement BEFORE the lock (STR-NFR-006). A resolved limit of zero is the
-        // gate's fail-closed answer for unconfigured / mis-typed / unavailable —
-        // the plan grants no branches at all, which is a different signal from a
-        // configured limit that happens to be full (spec §D.11).
-        var limit = await _entitlements.GetBranchLimitAsync(tenantId, ct);
-        if (!limit.IsUnlimited && limit.Limit == 0)
-        {
-            _logger?.LogWarning(
-                "Branch creation denied for tenant {TenantId} (store {StoreId}): the plan grants no branches (store.max_branches resolved to zero).",
-                tenantId, store!.Id);
-            return Fail<StoreBranchDto>("store.branches_not_entitled",
-                "The tenant's plan does not include branches (store.max_branches is not configured).", 403);
-        }
-
         var strategy = _db.Database.CreateExecutionStrategy();
         try
         {
@@ -145,6 +140,24 @@ public sealed partial class StoreService
             {
                 await using var tx = await _db.Database.BeginTransactionAsync(ct);
                 await TakeBranchLockAsync(store!.Id, ct);
+
+                // Entitlement revalidated INSIDE the lock (VER-STORE-001), on
+                // every execution-strategy attempt: the limit that decides this
+                // create is the one current when the lock was acquired, never
+                // one captured while queueing behind other creates. A resolved
+                // limit of zero is the gate's fail-closed answer for
+                // unconfigured / mis-typed / unavailable — the plan grants no
+                // branches at all, which is a different signal from a
+                // configured limit that happens to be full (spec §D.11).
+                var limit = await _entitlements.GetBranchLimitAsync(tenantId, ct);
+                if (!limit.IsUnlimited && limit.Limit == 0)
+                {
+                    _logger?.LogWarning(
+                        "Branch creation denied for tenant {TenantId} (store {StoreId}): the plan grants no branches (store.max_branches resolved to zero).",
+                        tenantId, store.Id);
+                    return Fail<StoreBranchDto>("store.branches_not_entitled",
+                        "The tenant's plan does not include branches (store.max_branches is not configured).", 403);
+                }
 
                 // The STR-FR-009 counting rule: every non-Closed branch counts.
                 var count = await _db.Branches.CountAsync(x => x.StoreId == store.Id && x.Status != StoreBranchStatus.Closed, ct);

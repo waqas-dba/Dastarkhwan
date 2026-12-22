@@ -3,12 +3,21 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using CoreKit.Identity.Persistence;
+using CoreKit.Identity.Settings;
+using Microsoft.Extensions.Options;
 
 namespace CoreKit.Identity.Services;
 
 /// <summary>
-/// Deletes refresh / e-mail-verification tokens one day after they expired. Revoked-but-unexpired
-/// refresh tokens are kept on purpose: they are what makes replay detection work.
+/// Deletes e-mail-verification tokens one day after they expired, and
+/// refresh tokens one day after they expired — except REVOKED refresh
+/// tokens, which are kept until their family's absolute expiry plus
+/// the same one-day grace (B-4, auth audit 2026-12-22). A revoked row
+/// is the replay-detection record: purging it at its own expiry + 1d
+/// while its successor/family lives on (sliding 14d, absolute 90d)
+/// turned a replayed stolen token into a plain unknown-token refusal
+/// and lost the family-revocation theft signal. Never-revoked expired
+/// rows carry no such signal and still purge at expiry + 1d.
 /// </summary>
 public sealed class IdentityTokenRetentionService : BackgroundService
 {
@@ -18,13 +27,20 @@ public sealed class IdentityTokenRetentionService : BackgroundService
     private readonly IServiceScopeFactory _scopes;
     private readonly TimeProvider _time;
     private readonly ILogger<IdentityTokenRetentionService> _logger;
+    private readonly int _refreshAbsoluteDays;
 
     public IdentityTokenRetentionService(
-        IServiceScopeFactory scopes, TimeProvider time, ILogger<IdentityTokenRetentionService> logger)
+        IServiceScopeFactory scopes, TimeProvider time, ILogger<IdentityTokenRetentionService> logger,
+        IOptions<JwtOptions>? jwtOptions = null)
     {
         _scopes = scopes;
         _time = time;
         _logger = logger;
+        // Same absolute cap SessionIssuer enforces; a deployment that
+        // disables the cap (0) still bounds replay-record retention to
+        // the default 90 days from family start rather than forever.
+        var absoluteDays = jwtOptions?.Value.RefreshTokenAbsoluteDays ?? 90;
+        _refreshAbsoluteDays = absoluteDays > 0 ? absoluteDays : 90;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -47,12 +63,19 @@ public sealed class IdentityTokenRetentionService : BackgroundService
         var db = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
         var cutoff = _time.GetUtcNow().UtcDateTime - Grace;
 
+        // B-4: a revoked row is deletable only once its family is past
+        // absolute expiry (+ grace, via cutoff): family start is
+        // FamilyStartedAt, falling back to the row's CreatedAt for
+        // pre-column legacy rows.
+        var familyStartCutoff = cutoff.AddDays(-_refreshAbsoluteDays);
         var totalRefresh = 0;
         int deleted;
         do
         {
             deleted = await db.RefreshTokens
-                .Where(t => t.ExpiresAt < cutoff)
+                .Where(t => t.ExpiresAt < cutoff
+                    && (t.RevokedAt == null
+                        || (t.FamilyStartedAt ?? t.CreatedAt) < familyStartCutoff))
                 .OrderBy(t => t.ExpiresAt)
                 .Take(batchSize)
                 .ExecuteDeleteAsync(ct);

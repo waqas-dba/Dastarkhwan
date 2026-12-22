@@ -21,8 +21,10 @@ builder.Host.UseDefaultServiceProvider((context, options) =>
     }
 });
 // API-6 (D-066): a global 1 MB request-size ceiling for JSON endpoints.
-// Upload routes that intentionally allow larger payloads (e.g. POST /catalog/import
-// with a 5 MB workbook cap) raise the per-request limit before reading the form.
+// Upload routes that intentionally allow larger payloads (e.g. POST
+// /media/upload) raise the per-request limit before reading the form.
+// Catalog import is structured JSON rows only — the original spreadsheet
+// is parsed in the browser and never uploaded.
 // The QR validation route keeps its own tighter 4 KB bound.
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 1_048_576);
 // Centralized configuration: environment allowlist, crown-jewel

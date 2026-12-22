@@ -16,7 +16,7 @@ public sealed class BranchAndActivationRlsTests : PgSecurityTestBase
     [Fact]
     public async Task BranchRows_AnswerOnlyToTheOwningTenant()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // Reads: each tenant sees its own branch rows on every
         // scope-keyed table, never the other tenant's branch.
@@ -85,7 +85,7 @@ public sealed class BranchAndActivationRlsTests : PgSecurityTestBase
     [Fact]
     public async Task BranchLeg_UnknownBranch_MissingAndInvalidContext_AllDeny()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // A branch id that exists in no tenant is admitted for nobody:
         // the leg is an EXISTS over store."STO_Branches", not a shape check.
@@ -123,7 +123,7 @@ public sealed class BranchAndActivationRlsTests : PgSecurityTestBase
     [Fact]
     public async Task ActivationTokens_AreTenantIsolated()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var asA = await AsAppAsync((c, t) => GuidsAsync(c, t,
             """SELECT "Id" FROM identity."Identity_AccountActivationTokens" """),
@@ -165,7 +165,7 @@ public sealed class BranchAndActivationRlsTests : PgSecurityTestBase
     [Fact]
     public async Task ActivationRedemptionShape_SystemScopeClaims_TenantScopeCannotClaimForeign()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // The anonymous redeem path enters system scope (no tenant GUC
         // exists pre-auth): lookup by hash + atomic single-use claim.
@@ -195,7 +195,7 @@ public sealed class BranchAndActivationRlsTests : PgSecurityTestBase
     [Fact]
     public async Task ExplicitFalsePlatformAndSystemLegs_DoNotWidenTenantScope()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // RlsSession always writes all four GUCs; the false shape must
         // behave exactly like tenant-only (no accidental bypass from a
@@ -212,7 +212,7 @@ public sealed class BranchAndActivationRlsTests : PgSecurityTestBase
     [Fact]
     public async Task StartupProbeBranchLegPredicate_DetectsMissingLeg()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // Review R1-01: the startup probe asserts policy CONTENT for the
         // five Access scope tables — the branch leg (STO_Branches EXISTS

@@ -10,8 +10,9 @@ operator procedure.
 (80/443, automatic HTTPS, on-demand certificates for tenant custom
 domains gated by the API). The web container publishes no port and
 trusts forwarded headers only from Caddy's fixed compose-network
-address. All ten modules (Identity, Tenant, Access, Subscription,
-Delivery, Printing, Store, Catalog, Orders, Payments) share one database
+address. All twelve modules (Identity, Tenant, Access, Subscription,
+Delivery, Printing, Store, Catalog, Orders, Payments, FeatureFlags,
+Notifications) share one database
 (`dastarkhwan_db`), each in its own schema with its own EF Core
 migrations history table. Uploaded media lives in the `web-media`
 volume. The built frontend (`dist/`) is mounted read-only into both
@@ -95,7 +96,7 @@ are rejected at startup, so every value must be real.
 
 | Variable | Required | Feeds | Notes |
 |---|---|---|---|
-| `RLS_ENABLED` | No (default `false`) | `Access:Rls:Enabled` | `true` only as part of the activation act (§4) |
+| `RLS_ENABLED` | No (default `false`) | `Access:Rls:Enabled` | `true` only as part of the activation act (§4). Scope declaration (RlsContext, interceptors, request middleware) is unconditional either way — this flag gates only the §9 startup activation probe and the RequireInProduction gate; it does not switch policies or GUCs on/off |
 | `RLS_REQUIRE_IN_PRODUCTION` | No (default `true`) | `Access:Rls:RequireInProduction` | With RLS off and this `true` the app **refuses to start** outside Development — by design. Pre-activation staging sets it `false` explicitly; production executes activation instead |
 | `MEDIA_MAX_BYTES` | No (default 5242880) | `Media:MaxBytes` | Per-file upload ceiling |
 | `CAPTCHA_MODE` | No (default `Off`) | `Identity:Captcha:Mode` | `Off`/`OnSuspicious`/`Always`; enabling also needs `CAPTCHA_PROVIDER`, `CAPTCHA_SITE_KEY`, `CAPTCHA_SECRET_KEY`, `CAPTCHA_CLIENT_WIDGET_CONFIGURED=true` — startup refuses half-configured captcha |
@@ -127,7 +128,7 @@ docker compose up -d db              # wait until healthy
 # apply migrations (§3) — the web app will not start until this is done
 docker compose up -d
 curl -fsS https://$APP_HOST/health/live    # {"status":"live"}
-curl -fsS https://$APP_HOST/health/ready   # {"status":"ready"} = all ten schemas reachable
+curl -fsS https://$APP_HOST/health/ready   # {"status":"ready"} = all twelve module contexts reachable
 ```
 
 `/health/ready` 503 = a module database is unreachable; check
@@ -221,7 +222,7 @@ platform admin issues a fresh token from the portal).
 Outside Development the host **never migrates on startup**. On boot it
 checks every module database and refuses to start when the database is
 unreachable or any module has pending migrations. (In Development
-only, the host auto-migrates all ten contexts — never rely on that in
+only, the host auto-migrates all twelve contexts — never rely on that in
 a deployed environment.)
 
 **Run migrations as the owner role `dastarkhwan`.** The runtime role's
@@ -238,8 +239,8 @@ backfills branch print policy from the Store print columns the later
 Store migration drops (D-173); running Store first succeeds
 silently and **loses that data**:
 
-**Identity → Tenant → Access → Subscription → Delivery → Printing → Store → Catalog → Orders → Payments**
-(Payments last: its initial migration backfills COD rows from delivery orders, D-149)
+**Identity → Tenant → Access → Subscription → Delivery → Printing → Store → Catalog → Orders → Payments → FeatureFlags → Notifications**
+(Payments after Orders: its initial migration backfills COD rows from delivery orders, D-149; FeatureFlags and Notifications are additive and order-free after that)
 
 Run the shipped script in a one-off SDK container on the stack network
 (the database has no host port, by design), from the repository root:
@@ -256,7 +257,7 @@ docker run --rm --network dastarkhwan-net -v "$PWD":/src -w /src \
     bash scripts/migrate.sh'
 ```
 
-All ten must succeed before the web container passes its gate. On a
+All twelve must succeed before the web container passes its gate. On a
 legacy database, take a backup first (§5) and rehearse against a
 restored copy. **Irreversible migrations (F-12):** several drop columns
 (Urdu values, manual-transfer toggle, legacy delivery columns); Down
@@ -394,7 +395,7 @@ RESTORE_CONFIRM=dastarkhwan_db \
 ```
 
 It stops web, restores DB (`--clean --if-exists --no-owner`) and media
-(replace — deleted files do not resurrect), checks the ten module
+(replace — deleted files do not resurrect), checks the twelve module
 schemas, restarts web, and reports whether the `dastarkhwan_app` role
 exists. **Post-activation restores** must then re-verify the app
 role's grants and RLS policies (activation checklist §9) before
@@ -411,7 +412,7 @@ the dump; do not re-run §3 unless the dump predates the code).
 `scripts/restore-test.sh` runs the drill automatically on a schedule:
 newest set → checksum/decrypt verification → restore into a scratch
 database (`dastarkhwan_restore_test`, production names refused) →
-ten-schema, migrations-history, row-count and media integrity
+twelve-schema, migrations-history, row-count and media integrity
 checks → recorded result + failure alert (runbook:
 `docs/deployment/BACKUP-RESTORE-TEST-RUNBOOK.md`). Before go-live and
 quarterly, additionally do the manual pass the automation cannot:
@@ -434,8 +435,10 @@ failed drill is a P1 against the backup policy.
 - Logs are container stdout with compose rotation (10 MB × 3 per
   service); no log shipping or metrics export yet — the external
   health/disk alerts in §4 are the minimum operating signal.
-- RLS stays off (`RLS_ENABLED=false`) until the D-033 activation act;
-  the app refuses Production startup in that state unless staging
+- The RLS activation probe stays off (`RLS_ENABLED=false`) until the
+  D-033 activation act; scope declaration is unconditional, so migrated
+  policies bind the restricted runtime role regardless of the flag.
+  The app refuses Production startup with the flag off unless staging
   explicitly sets `RLS_REQUIRE_IN_PRODUCTION=false`.
 
 ## Appendix — Release identity, media quota/disk alerting, slow queries, PG18 (MVP-01/03/06/07)

@@ -124,3 +124,52 @@ Frontend checks and outcomes:
 The 62 PostgresSecurity cases remain excluded from the exercised-test count because they returned before database assertions. Live PostgreSQL, full positive RLS row isolation, a live frontend/backend journey, security/dependency scans, load and recovery evidence remain pending or unavailable. No commit or push has been made. `docs/verification/assurance-report.md` is the only audit-created repository file so far; generated backend build outputs are under ignored `bin/` directories and frontend test outputs are in the approved external assurance directory.
 
 Final verdict and release recommendation remain **NOT VERIFIED**. The report records completed local evidence and current blockers; it does not approve release or close the unresolved defects and assurance gaps.
+
+## 8. Continuation — independent audit of remediation lanes (2026-12-22)
+
+Appended by the independent auditor; sections 1–7 above are preserved as
+history and are superseded only where this section says so. Trees: backend
+`35d8878` (= `518806a` + this report), frontend `a391e72`, both with
+uncommitted lane changes; owner approved build/test on the cloned trees.
+**No commit, no push. Production remains NOT READY; this is not a release
+approval.** Full synthesis, changed-file inventory and ranked residual risks:
+`00-final-synthesis.md` in the continuation programme files. Auth §9 is taken
+as reported (PASS WITH OBSERVATIONS, separate uncommitted trees, no auth edits
+here); the combined auth + assurance integrated state has not been verified
+together.
+
+Method: `git status`/`diff` inspection of both trees (`git grep` only for
+searches), assertion-structure review of the new test files, and auditor spot
+re-runs of the two FE tests in dispute. PostgreSQL/live evidence below is the
+lanes' execution on disposable PostgreSQL 16.16 (xUnit console runner; vstest
+testhost would not connect in the sandbox) — CI on PostgreSQL 18 and the owner
+live retest remain the authoritative verdicts.
+
+| ID | Status | Continuation verdict |
+|---|---|---|
+| VER-STORE-001 | PARTIALLY | Queued-create defect verified fixed (entitlement resolved inside the per-store advisory lock; reproduced red-before 7/9, green-after 9/9 on real PostgreSQL). Residual: one in-flight create can still linearize before a concurrent downgrade, and cross-instance visibility is bounded by the 60 s gate TTL; closing that needs a designed cross-module fence. |
+| VER-RLS-001 | VERIFIED FIXED | RLS plan + SEC03 rehearsal reconciled: twelve schemas, unconditional scope declaration, flag gates only the §9 activation probe; history preserved under a dated reconciliation box. Production activation not performed. |
+| VER-RLS-002 | VERIFIED FIXED | Startup fact now drives production `ValidateDatabaseAsync` over all twelve contexts as the restricted role with the probe armed; executed green on disposable PG16. PG18/CI owed. |
+| VER-RLS-003 | VERIFIED FIXED | All 90 policy tables seeded (90/90, empty seed-gap/masked-probe allowlists asserted exact) and CRUD-probed as `dastarkhwan_app`: 3,432 outcomes, 0 failures, incl. no-context/unknown/malformed GUC. PG16 boundary as above. |
+| VER-RLS-004 | VERIFIED FIXED | Silent pass eliminated: 59 scenario guards + 2 migration guards now fail explicitly as NOT EXECUTED without PostgreSQL (auditor grep-verified; lane executed the no-server run). Local no-server runs are red by design. |
+| VER-DEP-001 | VERIFIED FIXED | Deployment + backup-restore docs reconciled ten→twelve modules/schemas/contexts, migration order and `RLS_ENABLED` semantics corrected. |
+| VER-FE-001 | VERIFIED FIXED | Real defect: change/delete buttons were not disabled while busy, so a confirmed deletion could be silently dropped. Fixed and test strengthened; auditor re-ran the variant test green (954 ms). |
+| VER-FE-002 | CONFIRMED | **Still failing; lane evidence mis-scoped.** The original failure (`StorefrontPage.test.tsx:708`, FA-RW-12) was not re-run by its lane, which tested TablePage/table-dine-in instead. Auditor re-ran FA-RW-12: 1 failed / 42 skipped. Product-vs-stale-test not established; item remains open. |
+| VER-FE-003 | PARTIALLY | Pinned-Chromium environment fixed; mock suite 178/188 in one default-parallel pass, all 10 failures green on single-worker rerun. Not green in one default pass on this CPU budget; mock-API evidence only. |
+| VER-E2E-001 | PARTIALLY | Commercial journey verified live on a disposable stack (105/105 API steps, restart persistence, browser checks), but the checked-in `e2e-real` suite still does not cover it and is red (stale duplicate-registration expectation vs anti-enumeration 202). |
+| REQ-TRIAL-01 | PARTIALLY | No auto-trial observed live; plan request → invoice → manual payment → verify → Active; no-plan writes refused. Owner journey retest owed. |
+| REQ-ENT-KEY-01 | PARTIALLY | 13 canonical keys pinned and spot-verified at gates, created live; not an exhaustive per-endpoint audit. Per-plan values remain the owner's (unset = refused by design). |
+| REQ-TENANT-01 | PARTIALLY | All-table A/B probes + live API isolation strong in the tested shape; boundary is PG16/Development posture and unperformed production §9 activation. |
+| REQ-RLS-01 | PARTIALLY | Restricted role fails closed on all 90 tables as executed; same environment boundary. |
+| REQ-BRANCH-LIMIT-01 | PARTIALLY | See VER-STORE-001 residual window. |
+| REQ-E2E-ORDER-01 | PARTIALLY | See VER-E2E-001. |
+
+New observations from the live lane, ranked in the synthesis: `tenant.write`
+20/min/actor is hit by normal work (P1); bundle first-load margin 0.1 KB
+(169.9/170 KB gzip); startup port-closed window 18–57 s; fresh-DB entitlement
+feature asymmetry (`store.custom_domain` pre-seeded, other 12 absent);
+`npm audit` blocked by registry policy (no FE vulnerability verdict);
+solution-wide NuGet scan inconclusive (Web project clean). Owner items
+unchanged: live retest on his real account, migrations in order +
+`create-app-role.sql`, Firebase/Google custody, born-dark flag enablement,
+per-plan values, physical printer bench, §9 RLS activation act.

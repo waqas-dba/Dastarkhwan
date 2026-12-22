@@ -99,6 +99,26 @@ public sealed class MigrationSnapshotTests
         }
     }
 
+    /// <summary>
+    /// A-1: the NormalizedEmail canonical check constraint
+    /// (20261221191100) exists in BOTH snapshot and live model with
+    /// the ASCII-scoped SQL, so model/snapshot/migration cannot drift.
+    /// </summary>
+    [Fact]
+    public void NormalizedEmailCanonicalCheck_ExistsInSnapshotAndLiveModel()
+    {
+        foreach (var model in new[] { BuildSnapshotModel(), BuildLiveFacetModel() })
+        {
+            var user = model.FindEntityType("CoreKit.Identity.Entities.User")!;
+            var check = user.GetCheckConstraints()
+                .SingleOrDefault(c => c.Name == "CK_Identity_Users_NormalizedEmailCanonical");
+            Assert.NotNull(check);
+            Assert.Equal(
+                "octet_length(\"Email\") <> length(\"Email\") OR \"NormalizedEmail\" = upper(trim(\"Email\"))",
+                check!.Sql);
+        }
+    }
+
     private static void AssertAuditLogIndexes(IModel model)
     {
         var audit = model.FindEntityType(AuditLogEntityName);

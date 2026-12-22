@@ -35,7 +35,7 @@ public sealed class StartupWritersRlsDisabledTests : PgSecurityTestBase
     [Fact]
     public async Task StartupWriters_WithRlsFlagOff_AsAppRole_WriteUnderDeclaredSystemScope()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>

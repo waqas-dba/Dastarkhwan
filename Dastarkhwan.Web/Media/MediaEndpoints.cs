@@ -100,8 +100,8 @@ public static class MediaEndpoints
             IOptions<MediaOptions> options, ILoggerFactory loggerFactory, CancellationToken ct) =>
         {
             var maxBytes = options.Value.MaxBytes;
-            // Raise the host's global 1 MB JSON ceiling for this route only
-            // (the catalog-import precedent): the file cap + multipart framing.
+            // Raise the host's global 1 MB JSON ceiling for this route only:
+            // the file cap + multipart framing.
             var sizeFeature = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
             if (sizeFeature is { IsReadOnly: false })
                 sizeFeature.MaxRequestBodySize = maxBytes + 1024 * 1024;

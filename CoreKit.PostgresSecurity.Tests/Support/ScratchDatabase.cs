@@ -20,10 +20,11 @@ namespace CoreKit.PostgresSecurity.Tests.Support;
 /// §K complaint about the existing PG suites), then given the runtime role by applying the
 /// repository's own <c>docs/database/sql/create-app-role.sql</c>. Dropped on disposal.
 ///
-/// Gate (D-062 convention): when <c>COREKIT_REQUIRE_POSTGRES=1</c> is set, an unavailable
-/// server is a loud failure, never a silent skip. When it is unset and no connection string
-/// is configured, creation returns null and the tests skip — the suite can never pass
-/// vacuously in CI, where the gate is always set.
+/// Gate: when <c>COREKIT_REQUIRE_POSTGRES=1</c> is set, an unavailable
+/// server is a loud failure here. When it is unset and no connection string
+/// is configured, creation returns null and every scenario then fails
+/// explicitly as NOT EXECUTED (<see cref="PostgresGate"/>) — the suite can
+/// never pass vacuously, in CI or locally.
 /// </summary>
 public sealed class ScratchDatabase : IAsyncDisposable
 {

@@ -7,6 +7,7 @@ using CoreKit.Delivery.Persistence;
 using CoreKit.Printing.Persistence;
 using CoreKit.FeatureFlags.Persistence;
 using CoreKit.Notifications.Persistence;
+using CoreKit.FeatureFlags.Contracts;
 using CoreKit.FeatureFlags.Services;
 using CoreKit.Orders.Persistence;
 using CoreKit.Payments.Persistence;
@@ -62,7 +63,8 @@ public static class StartupComposition
             app.Configuration.GetValue<bool?>("Identity:CookieSession:RequireSecure") ?? true,
             app.Configuration.GetValue<bool>(PlatformSecurityPosture.AcknowledgementKey),
             app.Configuration.GetValue<bool>("Identity:Seed:Enabled"),
-            app.Configuration.GetValue<bool?>("Identity:Seed:MustChangePassword") ?? true))
+            app.Configuration.GetValue<bool?>("Identity:Seed:MustChangePassword") ?? true,
+            app.Configuration.GetValue<bool>("Identity:CookieSession:CrossSite")))
         {
             if (line.StartsWith("WARNING", StringComparison.Ordinal))
                 postureLogger.LogWarning("{Posture}", line);
@@ -435,6 +437,41 @@ public static class StartupComposition
         {
             await scope.ServiceProvider.GetRequiredService<FeatureFlagRegistrySynchronizer>()
                 .SynchronizeAsync();
+        }
+
+        // C-2/C-3 (auth audit 2026-12-22): name every Google gate at
+        // startup (config / flag / redirect host — states only, no
+        // values) so a missing button is diagnosable from the log,
+        // and refuse startup when config is enabled but the Google
+        // tables are unreachable (migration not applied) instead of
+        // showing a button whose /start 500s.
+        var googleConfigEnabled =
+            app.Configuration.GetValue<bool>("Identity:Google:Enabled");
+        using (var scope = app.Services.CreateScope())
+        {
+            await Dastarkhwan.Web.Configuration.GoogleStartupGuard.EnsureTablesPresentAsync(
+                scope.ServiceProvider.GetRequiredService<IdentityDbContext>(),
+                googleConfigEnabled);
+            var flagState = "not-evaluated";
+            if (scope.ServiceProvider.GetService<IFeatureFlagEvaluator>() is { } flags)
+            {
+                try
+                {
+                    // Same fixed platform scope the sign-in surface
+                    // evaluates at (pre-tenant; GoogleSignInService).
+                    flagState = await flags.IsEnabledAsync(
+                        KnownFeatureFlags.IdentityGoogleSignIn,
+                        Guid.Parse("00000000-0000-0000-0000-000000000001"))
+                        ? "enabled" : "disabled";
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    flagState = "unavailable";
+                }
+            }
+            postureLogger.LogInformation("{GoogleGates}",
+                Dastarkhwan.Web.Configuration.GoogleStartupGuard.GateSummary(
+                    app.Configuration, flagState));
         }
     }
 

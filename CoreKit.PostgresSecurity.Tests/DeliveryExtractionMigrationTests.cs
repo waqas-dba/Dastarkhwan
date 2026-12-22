@@ -18,7 +18,7 @@ namespace CoreKit.PostgresSecurity.Tests;
 /// the pickup placeholder (the pickup-only enum can parse every row),
 /// migrated history was removed exactly once, and pickup history
 /// survived. Same D-062 gate as the rest of the suite: no server and
-/// no COREKIT_REQUIRE_POSTGRES = soft-skip; required-but-missing throws.
+/// no server = explicit NOT EXECUTED failure (PostgresGate), never a silent pass.
 /// Note: if the migration role is a superuser/BYPASSRLS owner, RLS does
 /// not bind it and the H1 leg is proven by the SQL-order unit pins
 /// instead; the C1 normalization is proven here regardless.
@@ -40,7 +40,7 @@ public sealed class DeliveryExtractionMigrationTests
             if (required)
                 throw new InvalidOperationException(
                     "COREKIT_REQUIRE_POSTGRES=1 is set but ConnectionStrings__Default is not configured.");
-            return;
+            throw Support.PostgresGate.NotExecuted();
         }
 
         var databaseName = "corekit_pgsec_legacy_" + Guid.NewGuid().ToString("N")[..12];

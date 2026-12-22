@@ -157,7 +157,7 @@ public sealed class PrintingExtractionMigrationTests
             if (required)
                 throw new InvalidOperationException(
                     "COREKIT_REQUIRE_POSTGRES=1 is set but ConnectionStrings__Default is not configured.");
-            return;
+            throw Support.PostgresGate.NotExecuted();
         }
 
         var databaseName = "corekit_pgsec_printing_" + Guid.NewGuid().ToString("N")[..12];

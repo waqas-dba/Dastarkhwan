@@ -23,7 +23,7 @@ public sealed class FeatureFlagSynchronizerRlsTests : PgSecurityTestBase
     [Fact]
     public async Task Synchronize_WithoutRlsRegistration_InsertsFlagsAndAudit_AndIsIdempotent()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         await using (var context = Db!.CreateContext<FeatureFlagsDbContext>(
             Db.AppConnectionString, o => new FeatureFlagsDbContext(o)))

@@ -12,7 +12,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     [Fact]
     public async Task ChildTables_FollowTheirParentTenant()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         foreach (var (sql, label) in new[]
         {
@@ -37,7 +37,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     [Fact]
     public async Task TwoHopChildren_FollowTheirGrandparentTenant()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // CAT_Modifiers: GroupId -> CAT_ModifierGroups.TenantId (direct since reusable groups, 2026-12-16).
         // CAT_BranchItemOverrides: MenuItemId -> CAT_MenuItems.MenuId -> CAT_Menus.TenantId.
@@ -57,7 +57,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     [Fact]
     public async Task StoreQrs_FollowTheirParentStore()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // D-134 (A-02): STO_StoreQrs is classification (b) child via parent
         // over STO_Stores (the always-present StoreId). Tenant A sees its
@@ -77,7 +77,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     [Fact]
     public async Task ChildInsert_StoreQrUnderAnotherTenantsStore_IsRejected()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // A store QR under tenant B's store, attempted from tenant A's
         // context: the EXISTS-over-parent WITH CHECK fails even though the
@@ -97,7 +97,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     [Fact]
     public async Task ChildInsert_WithAnotherTenantsParent_IsRejected()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // A menu item under tenant B's menu, attempted from tenant A's context: the
         // EXISTS-over-parent WITH CHECK fails even though the row would carry no tenant id.
@@ -116,7 +116,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     [Fact]
     public async Task ChildInsert_WithOwnParent_AndAnotherTenantsProduct_IsBoundByTheMenuChain()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // Decided semantics (plan §2.3, audit §D.6): CAT_MenuItems' authoritative tenant
         // chain is MenuId; the ProductId leg is same-tenant by application construction.
@@ -150,7 +150,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     [Fact]
     public async Task ChildInsert_OrderItemUnderAnotherTenantsOrder_IsRejected()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // The Orders analogue of the menu-item case (design §9 classification
         // (c)): ORD_OrderItems binds through its parent ORD_Orders row, so an
@@ -171,7 +171,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     [Fact]
     public async Task ChildInsert_InvoiceLineUnderAnotherTenantsInvoice_IsRejected()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // The scenario-9 Subscription analogue of the menu-item case: SUB_InvoiceLines
         // binds through its parent invoice, so a line under tenant B's invoice is a
@@ -191,7 +191,7 @@ public sealed class ChildTablePolicyTests : PgSecurityTestBase
     [Fact]
     public async Task ChildInsert_WithNonexistentParent_IsAnRlsDenial_AndTheUnchainedFkStillSurfaces()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // The original form of this fact (audit scenario 13) expected a nonexistent
         // parent to surface as 23503 (foreign_key_violation). CI #196 proved that

@@ -9,7 +9,13 @@ runtime role, and that callers without a session fail closed.
 
 This rehearsal does **not** activate RLS anywhere. Production config
 (`Access:Rls:Enabled`, compose `RLS_ENABLED`) is untouched; activation
-remains the owner's checklist act.
+remains the owner's checklist act. Note the current wiring:
+`Access:Rls:Enabled` no longer gates scope declaration — `RlsContext`,
+the session-sync interceptors and the request middleware are registered
+unconditionally on all twelve module contexts, and migrated FORCE
+policies bind the restricted runtime role whether or not the flag is
+set. The flag gates only the D-033 §9 startup activation probe (and
+the RequireInProduction gate).
 
 ## What is pinned
 
@@ -37,7 +43,7 @@ dotnet test CoreKit.PostgresSecurity.Tests \
   --filter ExplicitTenantResolverRlsTests
 ```
 
-The harness creates a scratch database, applies all ten modules'
+The harness creates a scratch database, applies all twelve modules'
 real migrations, applies `docs/database/sql/create-app-role.sql`,
 seeds tenants A/B, runs as `dastarkhwan_app`, and drops the scratch
 database. CI already runs this suite with the gate set; a green run

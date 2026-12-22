@@ -138,7 +138,10 @@ public sealed class BranchNarrowingMatrixTests
         // CatalogService.ResolveScopeAsync (tenant permission only), while
         // branch variant-price writes use HasPermissionForBranchAsync and
         // branch variant-override reads use AuthorizedBranchIdsAsync.
-        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.manage"] = 66,
+        // 66 -> 65 (2026-12-22 MVP fix stack): legacy multipart
+        // POST /catalog/import removed (original spreadsheet never
+        // uploaded); its catalog.manage gate went with it.
+        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.manage"] = 65,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.view"] = 17,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|orders.create"] = 1,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|orders.update"] = 1,

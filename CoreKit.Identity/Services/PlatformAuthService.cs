@@ -144,7 +144,12 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         // The lookup is normalized (mixed-case addresses must work) and EVERY failure
         // below answers the same generic error, so neither account existence, token
         // validity, password correctness nor platform membership is revealed.
-        var normalizedEmail = (request.Email ?? string.Empty).Trim().ToUpperInvariant();
+        // Shared canonicalization (A-1 P3): one normalizer decides what
+        // "the same email" means on every surface. Blank stays blank —
+        // the lookup below then finds nothing and refuses generically.
+        var normalizedEmail = string.IsNullOrWhiteSpace(request.Email)
+            ? string.Empty
+            : IdentityNormalizer.NormalizeEmail(request.Email);
         var candidate = await _db.Users.FirstOrDefaultAsync(u => u.NormalizedEmail == normalizedEmail, ct);
         if (candidate?.EnrollmentToken is not { } storedHash)
             return IdentityErrors.InvalidCredentials;

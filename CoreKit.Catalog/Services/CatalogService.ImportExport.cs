@@ -2034,7 +2034,11 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     /// <summary>The shared export projection: one row per placement (section,
     /// product, description, base-leg price, currency, modifiers) plus one
     /// column per distinct active variant name. This is a partial round trip,
-    /// not a full catalog backup. Exact loss register (C-A15): product image
+    /// not a full catalog backup. Exact loss register (C-A15): deal
+    /// composition and deal identity (a deal exports as a plain food at its
+    /// deal price) and product discounts (%/Rs. off and the struck original
+    /// price) — re-import recreates plain full-price foods, which the FE
+    /// export copy discloses; product image
     /// URL and prep notes; inactive variants/modifier groups/modifiers;
     /// variant/modifier display order beyond column/spec order; placement
     /// display order, channel flags, availability and placement description

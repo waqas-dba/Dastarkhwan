@@ -12,7 +12,24 @@ public sealed class UserConfiguration : IEntityTypeConfiguration<User>
 {
     public void Configure(EntityTypeBuilder<User> builder)
     {
-        builder.ToTable("Identity_Users");
+        // A-1 (auth audit 2026-12-22): NormalizedEmail must stay the
+        // canonical upper(trim(Email)) IdentityNormalizer produces, or
+        // the account becomes email-unreachable while mobile login
+        // keeps working (exact-equality lookup). The database refuses
+        // a non-canonical write instead of letting the state recur.
+        // ASCII-scoped on purpose: PostgreSQL upper() follows the
+        // database collation while .NET ToUpperInvariant follows
+        // invariant casing — they can differ for non-ASCII letters
+        // (and trim() here is space-only, like btrim, while .NET
+        // Trim also strips other whitespace). For a non-ASCII Email
+        // (octet_length > length) the constraint passes and the
+        // application normalizer remains the writer of record; ASCII
+        // addresses — the validated shape — are fully pinned.
+        // trim() spelling (not btrim) keeps the same expression valid
+        // on SQLite, where the test suites EnsureCreated this model.
+        builder.ToTable("Identity_Users", t => t.HasCheckConstraint(
+            "CK_Identity_Users_NormalizedEmailCanonical",
+            "octet_length(\"Email\") <> length(\"Email\") OR \"NormalizedEmail\" = upper(trim(\"Email\"))"));
 
         builder.HasKey(x => x.Id);
         builder.Property(x => x.Id).ValueGeneratedNever(); // ids are created in code

@@ -32,18 +32,23 @@ public interface IRefreshTokenRepository
     /// <summary>Revoking an unknown or already revoked token is not an error.</summary>
     Task RevokeByHashAsync(string tokenHash, string reason, DateTime now, CancellationToken ct = default);
 
-    /// <summary>Ends every session of a user in one statement.</summary>
+    /// <summary>Ends every session of a user. Takes the user-row lock
+    /// first in one transaction (B-1) so a successor minted by an
+    /// in-flight rotation is revoked too, never missed.</summary>
     Task<int> RevokeAllForUserAsync(Guid userId, string reason, DateTime now, CancellationToken ct = default);
 
-    /// <summary>Ends every session of a user on ONE surface (purpose) in one
-    /// statement, leaving the other surface's families untouched
-    /// (AUTH-PL-10: MFA enrollment revokes platform families only).</summary>
+    /// <summary>Ends every session of a user on ONE surface (purpose),
+    /// leaving the other surface's families untouched
+    /// (AUTH-PL-10: MFA enrollment revokes platform families only).
+    /// User-row lock first, one transaction (B-1).</summary>
     Task<int> RevokeAllForUserByPurposeAsync(Guid userId, string purpose, string reason, DateTime now, CancellationToken ct = default);
 
     /// <summary>Returns true if any token in the family is unrevoked and not expired.</summary>
     Task<bool> HasActiveTokenInFamilyAsync(Guid familyId, DateTime now, CancellationToken ct = default);
 
-    /// <summary>Revokes every unrevoked token in the family.</summary>
+    /// <summary>Revokes every unrevoked token in the family. Locks the
+    /// family owner's user row first in one transaction (B-1) so a
+    /// successor minted by an in-flight rotation cannot survive logout.</summary>
     Task<int> RevokeAllInFamilyAsync(Guid familyId, string reason, DateTime now, CancellationToken ct = default);
 
     /// <summary>

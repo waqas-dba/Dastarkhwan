@@ -15,7 +15,7 @@ public sealed class PublicSurfaceTests : PgSecurityTestBase
     [Fact]
     public async Task PublishedMenus_FailClosedWithoutContext()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var count = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM catalog."CAT_PublishedMenus" """));
@@ -25,7 +25,7 @@ public sealed class PublicSurfaceTests : PgSecurityTestBase
     [Fact]
     public async Task PublishedMenus_UnderSystemScope_ContainOnlyPublishedSnapshots()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var rows = await AsAppAsync(async (c, t) =>
         {
@@ -46,7 +46,7 @@ public sealed class PublicSurfaceTests : PgSecurityTestBase
     [Fact]
     public async Task BranchTableQrs_FailClosedWithoutContext()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // N-11: STO_BranchTableQrs had no PostgresSecurity coverage. The QR
         // row binds through its parent branch (EXISTS-over-parent policy):
@@ -61,7 +61,7 @@ public sealed class PublicSurfaceTests : PgSecurityTestBase
     [Fact]
     public async Task BranchTableQrs_UnderSystemScope_ResolveByTokenHash()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // The anonymous QR-validation read shape (StoreResolver enters the
         // system scope, then probes by token hash): under the system branch
@@ -84,7 +84,7 @@ public sealed class PublicSurfaceTests : PgSecurityTestBase
     [Fact]
     public async Task BranchTableQrs_AreBoundToTheOwningTenantOutsideTheSystemScope()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var forA = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM store."STO_BranchTableQrs" """), tenant: SeedData.TenantA);
@@ -97,7 +97,7 @@ public sealed class PublicSurfaceTests : PgSecurityTestBase
     [Fact]
     public async Task DraftMenus_AreTenantBoundEvenThoughSnapshotsArePublic()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var draftsForA = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM catalog."CAT_Menus" """), tenant: SeedData.TenantA);

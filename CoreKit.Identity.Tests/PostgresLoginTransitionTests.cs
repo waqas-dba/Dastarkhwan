@@ -228,6 +228,97 @@ public sealed class PostgresLoginTransitionTests
         }
     }
 
+    /// <summary>
+    /// B-1 (auth audit 2026-12-22): logout / purpose revocation racing
+    /// an in-flight rotation must revoke the successor the rotation
+    /// mints. Deterministic interleaving: the rotation transaction
+    /// holds the user-row lock with the successor inserted but
+    /// uncommitted; the revocation starts and must BLOCK on that lock
+    /// (before the fix it blocked on the old token row, then ran with
+    /// a snapshot excluding the successor and the family survived);
+    /// after the rotation commits, the revocation completes and no
+    /// active token remains. Both revocation surfaces are exercised.
+    /// </summary>
+    [Fact]
+    public async Task Revocation_RacingInFlightRotation_RevokesSuccessor_OnPostgres()
+    {
+        var scratch = await PostgresScratchDb.TryCreateAsync(_output);
+        if (scratch is null) return;
+
+        await using (scratch)
+        {
+            await using (var setup = CreateContext(scratch.ConnectionString))
+                await setup.Database.EnsureCreatedAsync();
+            var userId = await SeedActiveUserAsync(scratch.ConnectionString);
+            var now = FixedNow.UtcDateTime;
+
+            foreach (var purpose in new[] { RefreshTokenPurposes.Tenant, RefreshTokenPurposes.Platform })
+            {
+                var familyId = Guid.NewGuid();
+                var oldTokenId = Guid.NewGuid();
+                var successorId = Guid.NewGuid();
+                await using (var seed = CreateContext(scratch.ConnectionString))
+                {
+                    seed.RefreshTokens.Add(new RefreshToken
+                    {
+                        Id = oldTokenId, UserId = userId,
+                        TokenHash = "hash-old-" + purpose,
+                        CreatedAt = now, FamilyStartedAt = now,
+                        ExpiresAt = now.AddDays(14), FamilyId = familyId,
+                        Purpose = purpose, Persistent = true
+                    });
+                    await seed.SaveChangesAsync();
+                }
+
+                // In-flight rotation: user-row guard lock held, old
+                // revoked, successor inserted, NOT yet committed.
+                await using var rotationDb = CreateContext(scratch.ConnectionString);
+                await using var rotationTx = await rotationDb.Database.BeginTransactionAsync();
+                await rotationDb.Users
+                    .Where(u => u.Id == userId)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(u => u.SecurityVersion, u => u.SecurityVersion));
+                await rotationDb.RefreshTokens
+                    .Where(t => t.Id == oldTokenId && t.RevokedAt == null)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(t => t.RevokedAt, (DateTime?)now)
+                        .SetProperty(t => t.RevokedReason, RefreshTokenRevokedReasons.Rotated));
+                rotationDb.RefreshTokens.Add(new RefreshToken
+                {
+                    Id = successorId, UserId = userId,
+                    TokenHash = "hash-successor-" + purpose,
+                    CreatedAt = now, FamilyStartedAt = now,
+                    ExpiresAt = now.AddDays(14), FamilyId = familyId,
+                    Purpose = purpose, Persistent = true
+                });
+                await rotationDb.SaveChangesAsync();
+
+                // Revocation starts mid-rotation: it must wait for the
+                // user-row lock, not complete against the old snapshot.
+                await using var revokeDb = CreateContext(scratch.ConnectionString);
+                var repo = new RefreshTokenRepository(revokeDb);
+                var revokeTask = purpose == RefreshTokenPurposes.Tenant
+                    ? repo.RevokeAllInFamilyAsync(
+                        familyId, RefreshTokenRevokedReasons.Logout, now)
+                    : repo.RevokeAllForUserByPurposeAsync(
+                        userId, purpose, RefreshTokenRevokedReasons.MfaEnrolled, now);
+                var winner = await Task.WhenAny(revokeTask, Task.Delay(500));
+                Assert.NotSame(revokeTask, winner);
+
+                await rotationTx.CommitAsync();
+
+                var revoked = await revokeTask.WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.Equal(1, revoked);
+
+                await using var verify = CreateContext(scratch.ConnectionString);
+                var tokens = await verify.RefreshTokens.AsNoTracking()
+                    .Where(t => t.FamilyId == familyId).ToListAsync();
+                Assert.Equal(2, tokens.Count);
+                Assert.All(tokens, t => Assert.NotNull(t.RevokedAt));
+            }
+        }
+    }
+
     private static async Task<Guid> SeedActiveUserAsync(string connectionString)
     {
         await using var db = CreateContext(connectionString);

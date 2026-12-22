@@ -1,5 +1,40 @@
 # Dastarkhwan — RLS Implementation Plan (Go-Live Gate D-033)
 
+> **Current-state reconciliation (2026-12-22, VER-RLS-001 / VER-DEP-001).**
+> Sections below preserve the plan's history; where they conflict with this
+> box, this box (and the code it cites) wins.
+>
+> - **Twelve modules/schemas**, not seven/six/ten: `identity`, `tenant`,
+>   `access`, `subscription`, `delivery`, `printing`, `store`, `catalog`,
+>   `orders`, `payments`, `flags`, `notifications`. Startup
+>   (`StartupComposition.ValidateDatabaseAsync`), health readiness, the
+>   role script (`docs/database/sql/create-app-role.sql`), migrate/restore
+>   scripts and the PostgresSecurity harness all cover twelve.
+> - **Scope declaration is unconditional.** `AddAccessRls` registers
+>   `RlsContext`, the `IRlsSystemScope` seam and the session-sync
+>   interceptors on all twelve DbContexts, and `UseRls` installs the
+>   request middleware, **whether or not `Access:Rls:Enabled` is set**
+>   (`CoreKit.Access/Rls/RlsServiceCollectionExtensions.cs`,
+>   `ServiceComposition.AddCoreKitModules`). Migrated FORCE policies bind
+>   the restricted runtime role as soon as their migrations are applied;
+>   the flag never controlled policy existence or GUC declaration. The
+>   flag now gates **only** the D-033 §9 startup activation probe (the
+>   90-policied-table inventory check in `ValidateDatabaseAsync`) and the
+>   `RequireInProduction` startup gate. Turning it off does **not**
+>   disable RLS, restore visibility, or make a policied database safe to
+>   run without declared scopes — that combination hid platform/branch
+>   membership in the 2026-12-21 owner regression.
+> - **Inventory:** 90 policied tables (ENABLE+FORCE+policy) plus the
+>   named unpolicied-by-design exclusions, enforced by the startup probe
+>   and pinned by `CoreKit.PostgresSecurity.Tests`
+>   (`RoleAndStartupTests.PolicyInventory...`,
+>   `AllPolicyTablesRlsTests`). The §2.3 classification tables are the
+>   historical seven-schema subset, not the current inventory.
+> - **Activation remains owner-gated** (§9): role creation, runtime
+>   connection switch and `Access:Rls:Enabled=true` in production are
+>   still the owner's checklist act. Nothing here claims production
+>   activation has happened.
+
 **Status:** Readiness refreshed 2026-12-05 (Theme K, D-063); **gate package
 completed 2026-12-06 (D-079)** — **activation is owner-gated**. The
 classification (§2.3) now covers all **57 tables across seven schemas** (Catalog's
@@ -8,21 +43,22 @@ table added 2026-12-09, D-119), the six policy migrations (§6) are **written** 
 unapplied in the modules' migration streams, the app-role script (§4/§6) covers
 seven schemas with least-privilege tightening (audit F-08), the E-8 plumbing
 (§2.2) and the background-service system-scope wraps (§5) are landed. All of it
-remains inert while `Access:Rls:Enabled` stays `false` in shipped
-configuration: the policy migrations have not been applied to any database,
-the role script has not been run, and no enabled flag exists in any shipped
-non-Development configuration (the Development file is the §4 parity
-exception, carved out in §2.1). Nothing in this document is activated until the owner runs the
-Activation Checklist (§9) at go-live.
+was written as inert while `Access:Rls:Enabled` stayed `false`; that
+posture is superseded — scope declaration is now unconditional and
+migrated policies bind the restricted role flag or no flag (see the
+reconciliation box above). Production activation (role switch + flag)
+still waits for the owner to run the Activation Checklist (§9) at go-live.
 **Gate:** `decisions.md` D-033 — no production deployment carrying real tenant data until
 this plan is executed and its verification suite (§7) is green.
 **Baseline:** master `aee902a` (2026-12-04); classification refreshed against
 `342d17f` (2026-12-05), the review-remediation branch head at refresh time;
 Catalog classification and the policy migrations added against `b210c62`
 (2026-12-06, D-079).
-**Scope:** the seven module schemas (`identity`, `tenant`, `access`, `subscription`,
-`store`, `catalog`, `orders`) in the single PostgreSQL database `dastarkhwan_db`, the runtime/migration
-role split, and every background path that touches tenant tables.
+**Scope (current):** the twelve module schemas (`identity`, `tenant`, `access`,
+`subscription`, `delivery`, `printing`, `store`, `catalog`, `orders`, `payments`,
+`flags`, `notifications`) in the single PostgreSQL database `dastarkhwan_db`, the
+runtime/migration role split, and every background path that touches tenant tables.
+(The original seven-schema scope is preserved in the history below.)
 **Findings closed (readiness only):** DBA-1 (role script now exists, §4/§6),
 DBA-2 (E-8 resolved, §2.2), DBA-3 (classification + worker inventory refreshed,
 §2.3/§5), SEC-3 (the DB backstop is now an executable gate, §9 — not an open design
@@ -82,21 +118,17 @@ All of this is in `CoreKit.Access/Rls/` today and needs no redesign:
 | `RlsConnectionInterceptor` | On open: invalidate + sync. On close: reset GUCs. |
 | `RlsTransactionInterceptor` | On transaction start: re-sync with the transaction attached (transaction-local GUCs, §2.2). On rollback, commit, or transaction failure: invalidate the connection's applied state, forcing a re-sync before the next command. |
 | `RlsCommandInterceptor` | Before every reader/non-query/scalar command: re-sync if `RlsContext.Current` changed since the connection was opened. |
-| Registration | `AddAccessRls` registers the `RlsContext` singleton (and its `IRlsSystemScope` mapping) and the interceptors **only when `Access:Rls:Enabled` is true** (default `false`). Since Theme K the section is explicit in the shipped `Dastarkhwan.Web/appsettings.json` as `"Access": { "Rls": { "Enabled": false } }` — visible, and off. `Dastarkhwan.Web/Composition/ServiceComposition.cs` attaches the interceptors to all seven DbContexts (`.On<IdentityDbContext>().On<TenantDbContext>().On<AccessDbContext>().On<SubscriptionDbContext>().On<StoreDbContext>().On<CatalogDbContext>().On<OrdersDbContext>()`). |
+| Registration | `AddAccessRls` registers the `RlsContext` singleton (and its `IRlsSystemScope` mapping) and the interceptors **unconditionally**; `UseRls` likewise installs `RlsMiddleware` whenever `AddAccessRls` was called. `Access:Rls:Enabled` (default `false`) gates only the §9 startup activation probe and the RequireInProduction gate. `Dastarkhwan.Web/Composition/ServiceComposition.cs` attaches the interceptors to all twelve DbContexts (Identity, Tenant, Access, Subscription, Delivery, Printing, FeatureFlags, Notifications, Store, Catalog, Orders, Payments). |
 
-What does **not** exist yet: any **applied** policy — the six
-`AddRowLevelSecurityPolicies` migrations (§6) are written (D-079; Orders'
-added D-103) but have not
-been run against any database — and any second database role in use (the role
-script exists — `docs/sql/create-app-role.sql`, extended to seven schemas —
-but has **not** been run; §4). `Access:Rls:Enabled` must stay `false`
-in shipped configuration until the owner activates the gate — with the flag
-on and no policies applied, nothing is enforced; with policies applied and
-the flag off, no GUCs are set and the fail-closed policies return no rows
-(§3). The two halves are activated together or not at all. (Development is
-the one deliberate exception: `appsettings.Development.json` sets the flag
-`true` for local parity per §4, because a policy-bearing local database with
-the flag off is the unsupported combination.)
+Current state: the policy migrations exist across all twelve modules
+(90 policied tables) and bind the restricted runtime role wherever they
+have been applied, flag or no flag, because scope declaration is
+unconditional. What remains owner-gated is the production activation
+act itself: creating/switching to `dastarkhwan_app` in production and
+setting `Access:Rls:Enabled=true` so the §9 startup probe verifies the
+inventory on every boot. Do not read `Enabled=false` as "RLS off": with
+policies applied and the runtime role restricted, rows are policy-bound
+either way; the flag only skips the probe (startup logs that warning).
 
 FA-DB-01 split (2026-12-17): the `PlatformScope` request item no longer
 derives `IsPlatformAdmin`. It maps only to the narrower `app.platform_scope`
@@ -148,13 +180,13 @@ the rollback and the next re-sync would run under the pre-rollback values.
    the last applied sync was transaction-local (`RlsSession.ShouldSkip`), as
    belt-and-braces if an end event is ever missed. The command interceptor's
    pre-command re-sync stays as the final safety net for session-level values.
-4. **Inertness.** The interceptors are registered **only** when
-   `Access:Rls:Enabled` is true: `RlsServiceCollectionExtensions.AddAccessRls`
-   registers the `RlsContext` singleton only in that branch, and
-   `RlsBuilder.On<TContext>()` calls `ConfigureDbContext(...AddInterceptors...)`
-   only when its `_enabled` flag is set. With the flag off (the shipped default,
-   now explicit in `appsettings.json`) none of this code executes, no GUC statement
-   is ever issued, and runtime isolation behaviour is unchanged.
+4. **No inertness (superseded).** Registration was originally gated on
+   `Access:Rls:Enabled`; that gating caused the 2026-12-21 regressions
+   (startup writers 42501, platform/branch membership invisible) once
+   policies were migrated but the flag stayed off. `AddAccessRls`,
+   `RlsBuilder.On<TContext>()` and `UseRls` are now unconditional: GUCs
+   are declared on every command in every environment, and the flag
+   gates only the §9 activation probe.
 5. **Proof still owed at activation.** The pooled-connection rollback test in §7
    (proof 7) is a gate criterion, not a nice-to-have — it needs real PostgreSQL and
    therefore runs on activation day, not in this readiness pass. The unit-level
@@ -165,7 +197,9 @@ the rollback and the next re-sync would run under the pre-rollback values.
 
 Derived from each module's DbContext model at `342d17f` (five schemas) and
 extended to Catalog at `b210c62` (D-079, from the 2026-12-06 audit §D.6) —
-**every table in all seven DbContexts is listed; none is missing.** Each table carries exactly one
+**every table in the then-seven DbContexts is listed** (historical subset;
+the current twelve-schema inventory is the startup probe's 90 policied
+tables plus named exclusions — see the reconciliation box). Each table carries exactly one
 **classification**:
 
 - **(a) Tenant-scoped direct** — the row itself carries the tenant key (a `TenantId`
@@ -297,7 +331,7 @@ menu side only.
 **Schema `orders`** (`OrdersDbContext`) — added 2026-12-09 (D-103, the Orders
 module build). Per D-033(d) the module ships its EF query filters immediately
 and its RLS policies in its own migration (`AddRowLevelSecurityPolicies`);
-runtime stays gated by `Access:Rls:Enabled` (default false). `ORD_Orders`
+scope declaration is unconditional (the flag gates only the §9 probe). `ORD_Orders`
 carries `TenantId` with the fail-closed query filter; children carry none and
 are reached through the filtered parent. `ORD_OrderCounters` carries
 `TenantId` but deliberately has **no** query filter (allocation runs under
@@ -444,9 +478,16 @@ CREATE POLICY platform_isolation ON access."ACCESS_PlatformMembers"
 Platform membership is read during sign-in and claim confirmation, which run in platform
 or system context (§5); a plain tenant session has no path that needs these rows.
 
-**Excluded / no-policy tables** (see §2.3): all of schema `identity` (class (d)),
-`TENANT_Tenants` (class (d)), and the class (c) catalog/reference tables `SUB_Plans`,
-`SUB_PlanVersions`, `SUB_Features`, `SUB_PlanEntitlements`, `SUB_PaymentInstructions`.
+**Excluded / no-policy tables** (current list is the startup probe's
+`unpoliciedByDesign` set in `StartupComposition.ValidateDatabaseAsync`):
+the global-identity tables (`Identity_Users`, refresh/email-verification
+tokens, outboxes, email outbox, tutorial state/progress, audit logs,
+account-deletion requests), `TENANT_Tenants`, and the class (c)
+catalog/reference tables `SUB_Plans`, `SUB_PlanVersions`, `SUB_Features`,
+`SUB_PlanEntitlements`, `SUB_PaymentInstructions`. Note the identity
+schema is no longer wholly excluded: activation tokens, revoked tokens,
+external logins and pending external registrations are policied
+(system/platform legs).
 
 ---
 
@@ -459,11 +500,11 @@ halves: `FORCE` on every policy table (§3) **and** a runtime role that is not t
 
 | Role | Used by | Properties |
 |---|---|---|
-| `dastarkhwan` (existing) | Migrations only (`docs/DEPLOYMENT.md` §3 step) and operator DDL | Owner of the six schemas and their tables. Never used by the running application after this pass. |
-| `dastarkhwan_app` (new) | The web application at runtime | `LOGIN`, no superuser / createdb / createrole, **no `BYPASSRLS`**, owns nothing. `USAGE` on the six schemas (`identity`, `tenant`, `access`, `subscription`, `store`, `catalog`); `SELECT, INSERT, UPDATE, DELETE` on all tables, **tightened** per audit F-08 (D-079): audit tables are `SELECT, INSERT` only and the six migrations-history tables are `SELECT` only at runtime; `SUB_Plans`/`SUB_PlanVersions`/`SUB_Features`/`SUB_PaymentInstructions` lose `DELETE` (no hard-delete workflow — verified; `SUB_PlanEntitlements` and `TENANT_Tenants` keep it because entitlement re-sync and archived-tenant deletion use it). `USAGE, SELECT` on all sequences (defensive — keys are client-generated Guids today). `ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan` so tables created by future owner-run migrations receive the same grants automatically — note the grants attach to the **creating** role, so migrations must run as `dastarkhwan` (audit F-17). |
+| `dastarkhwan` (existing) | Migrations only (`docs/DEPLOYMENT.md` §3 step) and operator DDL | Owner of the twelve schemas and their tables. Never used by the running application after this pass. |
+| `dastarkhwan_app` (new) | The web application at runtime | `LOGIN`, no superuser / createdb / createrole, **no `BYPASSRLS`**, owns nothing. `USAGE` on the twelve schemas (`identity`, `tenant`, `access`, `subscription`, `delivery`, `printing`, `store`, `catalog`, `orders`, `payments`, `flags`, `notifications`); `SELECT, INSERT, UPDATE, DELETE` on all tables, **tightened** per audit F-08 (D-079): audit tables are `SELECT, INSERT` only and the twelve migrations-history tables are `SELECT` only at runtime; `SUB_Plans`/`SUB_PlanVersions`/`SUB_Features`/`SUB_PaymentInstructions` lose `DELETE` (no hard-delete workflow — verified; `SUB_PlanEntitlements` and `TENANT_Tenants` keep it because entitlement re-sync and archived-tenant deletion use it). `USAGE, SELECT` on all sequences (defensive — keys are client-generated Guids today). `ALTER DEFAULT PRIVILEGES FOR ROLE dastarkhwan` so tables created by future owner-run migrations receive the same grants automatically — note the grants attach to the **creating** role, so migrations must run as `dastarkhwan` (audit F-17). |
 
 **Readiness (DBA-1 residue, landed 2026-12-05):** the role definition now exists as
-`docs/sql/create-app-role.sql` — an idempotent script (role creation inside a `DO`
+`docs/database/sql/create-app-role.sql` — an idempotent script (role creation inside a `DO`
 block, grants and `ALTER DEFAULT PRIVILEGES` re-runnable) that the operator runs
 once as the owner at activation, supplying the app password out-of-band via a psql
 variable. No password appears in the script or anywhere in the repository. Its
@@ -481,13 +522,15 @@ Consequences to state plainly:
   bootstraps the owner). The one-off migration container in DEPLOYMENT §3 keeps the
   owner string it already uses. No appsettings file changes — connection strings arrive
   by environment, per the existing rule.
-- **Local development:** the Development host auto-migrates and normally connects as the
-  local owner. Once the policy migrations exist, a policy-bearing database combined with
-  `Access:Rls:Enabled=false` returns no tenant rows (fail-closed) — that combination is
-  unsupported. The pass therefore also sets `Access:Rls:Enabled=true` in
-  `appsettings.Development.json`, so local requests and workers set real GUCs and behave
-  exactly as production does. Sqlite-based tests are unaffected: they use
-  `EnsureCreated` and never run the PostgreSQL policy migrations.
+- **Local development:** the Development host auto-migrates all twelve
+  contexts. Scope declaration is unconditional, so local requests and
+  workers set real GUCs and behave as production does whether or not
+  `Access:Rls:Enabled` is set; the flag only adds the §9 startup probe
+  outside Development. (The earlier "flag off = no rows" combination is
+  gone with unconditional registration; do not set the flag true in
+  production casually — it arms the activation probe.) Sqlite-based
+  tests are unaffected: they use `EnsureCreated` and never run the
+  PostgreSQL policy migrations.
 
 ---
 
@@ -510,7 +553,7 @@ take when run by a DB-confirmed administrator.
 
 *FA-DB-01 residual, recorded precisely (2026-12-18):* after a specific
 platform permission passes its DB check, the handler runs in the FULL
-system leg (`app.is_system` admits all 77 policied tables), broader than
+system leg (`app.is_system` admits all 90 policied tables), broader than
 the one permission names. Per-permission narrowing would require a new
 GUC leg in every policy plus per-handler table allowlists — a migration
 program, not done. Enforced instead: the unlocking permission must be
@@ -530,13 +573,14 @@ Platform actions remain audit-logged per module, which is what makes the flag au
 **Background and system work.** `RlsContext.EnterSystem()` sets `app.is_system='true'`,
 the third branch of every policy. Standing rule for future code (already written in
 `RlsOptions`): every hosted service that touches tenant tables enters `EnterSystem()`,
-or `Enter(...)` with an explicit tenant for single-tenant jobs. `RlsContext` is only
-registered when RLS is enabled — background services take it as **optional**
-(`RlsContext? rls = null`, or the contracts-level `IRlsSystemScope?` where the module
-boundary allows only a `CoreKit.Access.Contracts` reference — `RlsContext` implements
-that interface and `AddAccessRls` registers the mapping only when enabled), so with
-the flag off the parameter is `null`, `?.EnterSystem()` is a no-op, and every service
-constructs and runs **identically** to before. That property is the existing
+or `Enter(...)` with an explicit tenant for single-tenant jobs. `RlsContext` is
+registered **unconditionally** — background services may still take it as
+**optional** (`RlsContext? rls = null`, or the contracts-level
+`IRlsSystemScope?` where the module boundary allows only a
+`CoreKit.Access.Contracts` reference) for partial compositions that never
+called `AddAccessRls`, but in the composed host it is always present and
+`EnterSystem()` always declares the system GUC, flag or no flag. That
+optional-parameter shape is the existing
 `AccessCacheInvalidationRetentionService` pattern (its optional-`RlsContext`
 constructor parameter, `AccessCacheInvalidationRetentionService.cs:67` in the
 pre-refresh baseline), mirrored by every wrap below in Theme K.
@@ -560,7 +604,7 @@ in production code, grepped across all modules:
 | `AccessCatalogStartupCheck` | Access | No DB work — resolves the in-memory permission catalog | Not wrapped |
 | `GrantStoreStartupCheck`, `AccessBackgroundContextStartupCheck` | Access | No DB work — in-memory grant store / registration-shape checks | Not wrapped |
 | `ForwardedHeadersStartupCheck` | Web | No DB work — configuration check | Not wrapped |
-| `ValidateDatabaseAsync` (startup path, `StartupComposition`) | Web | DDL/connectivity only — migrations and pending-migration checks are never policy-bound | Not wrapped |
+| `ValidateDatabaseAsync` (startup path, `StartupComposition`) | Web | Twelve-context migrate/pending gate; outside Development with `Access:Rls:Enabled=true` also the §9 activation probe (90-table inventory, runtime-role check); then feature-flag registry synchronization under system scope | Probe + synchronizer; migrations/DDL are never policy-bound |
 
 No Store, Catalog or Integration hosted service exists today (Catalog verified
 service-free by the 2026-12-06 audit). If one is added, the standing
@@ -594,7 +638,9 @@ separately (the processor takes the former; the worker now enters the latter).
     `CAT_MenuBranches`, `CAT_ProductVariants`, `CAT_ModifierGroups`,
     `CAT_Modifiers` (two-hop), `CAT_BranchItemOverrides` (two-hop),
     `CAT_ImportRows`.
-  - Identity: **no migration** — no policy tables (§2.3, class (d)).
+  - Identity: originally **no migration** (§2.3, class (d)); since superseded —
+    activation/revoked tokens, external logins and pending external
+    registrations carry policies in their creating migrations.
   - **Written 2026-12-06 (D-079)** — the five migrations now exist in the
     modules' migration streams, unapplied: Tenant `20261206130832`, Access
     `20261206130841`, Subscription `20261206130849`, Store `20261206130857`,
@@ -610,7 +656,7 @@ separately (the processor takes the former; the worker now enters the latter).
   `dotnet ef migrations has-pending-model-changes` staying clean for all policy
   contexts.
 - **Role creation is not an EF migration.** Roles are cluster-level and migrations are
-  per-module/per-database. `docs/sql/create-app-role.sql` ships instead (§4): an
+  per-module/per-database. `docs/database/sql/create-app-role.sql` ships instead (§4): an
   idempotent script the operator runs once as the owner, supplying the app password
   out-of-band. No password appears in the script or anywhere in the repository.
 - **Ordering — single gate sequence, rehearsed, not a staged rollout.** PostgreSQL
@@ -628,24 +674,31 @@ separately (the processor takes the former; the worker now enters the latter).
 Policies can only be verified against real PostgreSQL — Sqlite has no RLS engine, and
 the existing Sqlite suites (which use `EnsureCreated` and never see these migrations)
 remain the application-logic suites, untouched. **Landed (D-082, 2026-12-06):** the
-suite lives in its own project, `CoreKit.PostgresSecurity.Tests` (31 facts), rather
+suite lives in its own project, `CoreKit.PostgresSecurity.Tests`, rather
 than as a class inside `Dastarkhwan.Integration.Tests` — it needs project references
-to all six module persistence assemblies plus the Access RLS stack, which the
-Integration suite does not carry. Each test class creates an isolated scratch
-database, applies the REAL migrations of all six contexts (`MigrateAsync`, never
-`EnsureCreated` — the audit's exact complaint about the pre-existing PG suites), then
-applies `docs/sql/create-app-role.sql` to it; the tenant scenarios then run AS
+to all twelve module persistence assemblies plus the Access RLS stack and the
+Web composition root, which the Integration suite does not carry. Each test
+class creates an isolated scratch database, applies the REAL migrations of all
+twelve contexts (`MigrateAsync`, never `EnsureCreated` — the audit's exact
+complaint about the pre-existing PG suites), then applies
+`docs/database/sql/create-app-role.sql` to it; the tenant scenarios then run AS
 `dastarkhwan_app`, driving the session variables the way `RlsSession` does (raw
 `set_config` for the policy scenarios, the real interceptor stack for the hygiene
-scenarios). Gating follows the D-062 pattern: `COREKIT_REQUIRE_POSTGRES=1` with no
-reachable server fails loudly; unset with no connection string soft-skips locally.
-The eight proofs below are covered, and the suite adds: the 39-policy inventory and
+scenarios). Gating: `COREKIT_REQUIRE_POSTGRES=1` with no reachable server fails
+loudly at scratch creation; with no connection string configured every scenario
+fails explicitly as NOT EXECUTED — there is no silent-pass/soft-skip path.
+The eight proofs below are covered, and the suite adds: the 90-table policy
+inventory (machine-read from `pg_policies`/`pg_class`, every policied table
+probed as the runtime role under tenant A / tenant B / no context / invalid
+context in `AllPolicyTablesRlsTests`), the production
+`ValidateDatabaseAsync` startup gate over all twelve contexts as the runtime
+role with the activation probe armed, and
 FORCE flags read back from `pg_policies`/`pg_class`; cross-tenant INSERT/UPDATE-move/
 DELETE rejection; child-table parent ownership including Catalog's two two-hop
 chains; the public surface exposing only published snapshots; the runtime role's
 least-privilege grant pins and no-DDL/no-BYPASSRLS checks; savepoint-rollback
 context integrity (audit scenario 19, the F-09 proof); and startup with
-`Access:Rls:Enabled=true` under the app role across all six contexts. Required proofs:
+`Access:Rls:Enabled=true` under the app role across all twelve contexts. Required proofs:
 
 1. **Cross-tenant read (EF):** under tenant A's context, queries for tenant B's
    subscriptions, invoices and payments return nothing.
@@ -670,7 +723,8 @@ context integrity (audit scenario 19, the F-09 proof); and startup with
    pooled connection: B sees only B's rows, never A's. Then return the connection and
    re-check it out with no context: it sees nothing.
 8. **End-to-end as the runtime role:** the composed smoke test passes with the
-   application connecting as `dastarkhwan_app` and `Access:Rls:Enabled=true`.
+   application connecting as `dastarkhwan_app` with the §9 probe armed
+   (`Access:Rls:Enabled=true`) — scope declaration itself is unconditional.
 
 The suite is a gate criterion (§1): all eight proofs green in CI, where the PostgreSQL
 service container is available. The CI step + guard floor (31) is prepared as a
@@ -691,7 +745,7 @@ keeps the operational notes around it.
 1. Take a backup of the target database (`docs/DEPLOYMENT.md` §5).
 2. Rehearse steps 3–7 on the staging stack with production-shaped dummy data; the §7
    suite must be green there first.
-3. Apply the five policy migrations (DEPLOYMENT §3 procedure, owner connection).
+3. Apply all twelve modules' migrations incl. policy migrations (DEPLOYMENT §3, owner).
 4. Run `docs/sql/create-app-role.sql` as the owner; store the app password in the
    secrets manager.
 5. Update the production `.env`: web connection string → `dastarkhwan_app`,
@@ -712,8 +766,11 @@ owner (DDL is not policy-bound, so this works even under `FORCE`):
 ALTER TABLE subscription."SUB_Subscriptions" DISABLE ROW LEVEL SECURITY;
 ```
 
-…repeated for every policy-bearing table in §2.3, then set `Access:Rls:Enabled=false` and, if the role
-split is implicated, point the web connection string back at the owner. The migrations'
+…repeated for every policy-bearing table (the current 90-table inventory,
+not only §2.3's historical subset). Setting `Access:Rls:Enabled=false`
+alone is **not** a rollback — it only disarms the startup probe while
+policies keep binding the runtime role. If the role split is implicated,
+point the web connection string back at the owner as well. The migrations'
 `Down` methods are the tidy version of the same move for a planned reversal. Investigate
 offline; re-attempting the gate requires the §7 suite green again.
 
@@ -750,10 +807,10 @@ not be started without the owner's explicit go-ahead:
 1. **Owner go-ahead recorded** — a new decision entry in `decisions.md` authorizing
    activation of the D-033 gate (this checklist is not itself authorization).
 2. **Create the app role** — as the owner `dastarkhwan`, run
-   `docs/sql/create-app-role.sql` once, supplying the app password out-of-band
+   `docs/database/sql/create-app-role.sql` once, supplying the app password out-of-band
    (`psql -v app_password=...`); store that password in the secrets manager only.
    Verify: `\du dastarkhwan_app` shows `LOGIN`, no superuser/createdb/createrole,
-   no `BYPASSRLS`. Then verify the grants landed on **all six** schemas —
+   no `BYPASSRLS`. Then verify the grants landed on **all twelve** schemas —
    including the `FOR ROLE dastarkhwan` default-privilege caveat (audit F-17:
    grants attach to the creating role, so migrations must have run as
    `dastarkhwan`):
@@ -764,10 +821,11 @@ not be started without the owner's explicit go-ahead:
              AND has_table_privilege('dastarkhwan_app', quote_ident(t.schemaname) || '.' || quote_ident(t.tablename), 'SELECT')) AS selectable_tables,
           (SELECT count(*) FROM pg_tables t WHERE t.schemaname = n.nspname) AS total_tables
    FROM pg_namespace n
-   WHERE n.nspname IN ('identity','tenant','access','subscription','store','catalog');
+   WHERE n.nspname IN ('identity','tenant','access','subscription','delivery','printing','store','catalog','orders','payments','flags','notifications');
    -- every row: usage = true and selectable_tables = total_tables.
    ```
-3. **Policy migrations — DONE (D-079, 2026-12-06).** The five
+3. **Policy migrations — DONE and since extended to twelve modules
+   (90 policied tables).** Historically the five
    `<timestamp>_AddRowLevelSecurityPolicies` migrations per §6 (Tenant, Access,
    Subscription, Store, Catalog; none for Identity) are written and sit
    unapplied in the migration streams, using the §3 templates for exactly the
@@ -778,7 +836,7 @@ not be started without the owner's explicit go-ahead:
    `dotnet ef migrations has-pending-model-changes` was recorded clean for
    every context at writing time. Nothing in this step remains except
    **applying** them, which happens in steps 4 and 6 below.
-4. **Rehearse on staging** — backup (§8), apply the five migrations as the owner on
+4. **Rehearse on staging** — backup (§8), apply all twelve modules' migrations as the owner on
    the staging stack loaded with production-shaped dummy data, point the staging web
    app at `dastarkhwan_app`, set `Access:Rls:Enabled=true` (and
    `appsettings.Development.json` per §4 for local parity — already set, D-079).
@@ -788,7 +846,7 @@ not be started without the owner's explicit go-ahead:
    plus the savepoint-integrity and least-privilege scenarios; plus the DEPLOYMENT
    §4 spot check (runtime role, no GUCs → zero rows; tenant GUC → that tenant's rows
    only; system GUC → worker flows complete).
-6. **Apply to production** — backup; apply the five migrations (owner); confirm the
+6. **Apply to production** — backup; apply all twelve modules' migrations (owner); confirm the
    app role from step 2; update the production `.env` (web connection string →
    `Username=dastarkhwan_app`, `Access__Rls__Enabled=true`); restart the web
    container; `/health/ready` green.

@@ -49,7 +49,7 @@ public sealed class ExplicitTenantResolverRlsTests : PgSecurityTestBase
     [Fact]
     public async Task ExplicitTenantReads_AreBoundedByTheTenantSession()
     {
-        if (!Available) return;
+        RequireAvailable();
         var rls = new RlsContext();
         using (rls.Enter(null, SeedData.TenantA, isPlatformAdmin: false))
         {
@@ -68,7 +68,7 @@ public sealed class ExplicitTenantResolverRlsTests : PgSecurityTestBase
     [Fact]
     public async Task GetBranchById_WithoutTenantPredicate_IsStillRlsBounded()
     {
-        if (!Available) return;
+        RequireAvailable();
         var rls = new RlsContext();
         using (rls.Enter(null, SeedData.TenantA, isPlatformAdmin: false))
         {
@@ -83,7 +83,7 @@ public sealed class ExplicitTenantResolverRlsTests : PgSecurityTestBase
     [Fact]
     public async Task NoSession_FailsClosed_AndExplicitScopesAnswer()
     {
-        if (!Available) return;
+        RequireAvailable();
         var rls = new RlsContext();
         var resolver = Resolver(rls, tenant: null);
 

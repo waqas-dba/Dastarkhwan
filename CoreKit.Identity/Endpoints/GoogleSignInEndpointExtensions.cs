@@ -19,12 +19,16 @@ namespace CoreKit.Identity.Endpoints;
 /// CSRF header, link/unlink/status an authenticated tenant
 /// session. Every route joins the identity-auth rate limit.
 /// Disabled config or born-dark flag off answers 404 (status/
-/// unlink excepted, see service). Every Google route except
-/// unlink requires the request host to be the central domain
-/// named by the allowlisted RedirectUri when Google is
-/// configured — shop custom domains can never host the Google
-/// flow. Unlink stays host/flag-ungated on purpose: removing a
-/// credential must remain possible during incident response.
+/// unlink excepted, see service). The Google FLOW routes
+/// (start/callback/link, pending/complete when configured) require
+/// the request host to be the central domain named by the
+/// allowlisted RedirectUri — shop custom domains can never host
+/// the Google flow. Status and unlink stay host/flag-ungated on
+/// purpose (C-1): a linked owner signed in on a shop domain must
+/// still reach Disconnect, and removing a credential must remain
+/// possible during incident response. Off the central host status
+/// reports Enabled=false (linked state only — no Connect offer, and
+/// no client id ever leaves runtime-config off-host).
 /// </summary>
 internal static class GoogleSignInEndpointExtensions
 {
@@ -206,14 +210,20 @@ internal static class GoogleSignInEndpointExtensions
                 IGoogleSignInService service, HttpContext http,
                 IOptions<GoogleSignInOptions> options, CancellationToken ct) =>
             {
-                // Host-gated when configured; when Google config
-                // was removed entirely the status (and Disconnect)
-                // must stay reachable for a linked account.
-                if (!IsCentralHostWhenConfigured(http, options.Value))
-                    return Common.IdentityResult
-                        .Failure<GoogleStatusDto>(IdentityErrors.GoogleNotAvailable)
-                        .ToHttpResult();
-                return (await service.GetStatusAsync(ct)).ToHttpResult();
+                // C-1: status answers on ANY host for the
+                // authenticated caller — a linked owner on a shop
+                // domain must reach Disconnect. Off the central
+                // host (or unconfigured) Enabled is masked false:
+                // linked state only, no Connect offer. The client
+                // id is never in this payload; runtime-config keeps
+                // enabled=false/clientId=null off-host.
+                var result = await service.GetStatusAsync(ct);
+                if (result.IsFailure)
+                    return result.ToHttpResult();
+                var status = IsCentralHostWhenConfigured(http, options.Value)
+                    ? result.Value
+                    : result.Value with { Enabled = false };
+                return Common.IdentityResult.Success(status).ToHttpResult();
             })
             .RequireAuthorization();
     }

@@ -82,6 +82,35 @@ public sealed class PlatformSecurityPostureTests
     }
 
     [Fact]
+    public void Production_cross_site_cookie_is_a_shortfall()
+    {
+        // B-5: CrossSite=true (SameSite=None refresh cookies, the
+        // split-origin dev shape) copied into production must refuse
+        // startup unless the owner acknowledgement covers it.
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            PlatformSecurityPosture.Validate(
+                isDevelopment: false, requireMfa: true,
+                requireSecureCookie: true, ownerAcknowledgedInsecurePosture: false,
+                crossSiteCookie: true));
+        Assert.Contains("CrossSite", ex.Message);
+
+        var lines = PlatformSecurityPosture.Validate(
+            isDevelopment: false, requireMfa: true,
+            requireSecureCookie: true, ownerAcknowledgedInsecurePosture: true,
+            crossSiteCookie: true);
+        Assert.Contains(lines, l => l.StartsWith("WARNING", StringComparison.Ordinal)
+            && l.Contains("CrossSite", StringComparison.Ordinal));
+        Assert.Contains(lines, l => l.Contains("CookieCrossSite=True"));
+
+        // Development split-origin work is never blocked.
+        var dev = PlatformSecurityPosture.Validate(
+            isDevelopment: true, requireMfa: false,
+            requireSecureCookie: false, ownerAcknowledgedInsecurePosture: false,
+            crossSiteCookie: true);
+        Assert.NotEmpty(dev);
+    }
+
+    [Fact]
     public void Shipped_config_pins_refresh_lifetime_and_rate_limits()
     {
         // REV-E-03 / REV-A-01: the shipped values — 14d sliding refresh
@@ -95,6 +124,15 @@ public sealed class PlatformSecurityPostureTests
             new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
         var identity = doc.RootElement.GetProperty("Identity");
         Assert.Equal(14, identity.GetProperty("Jwt").GetProperty("RefreshTokenDays").GetInt32());
+        // B-2: shipped access lifetimes match the code defaults
+        // (tenant 15m / platform 10m), never the old 120/30.
+        Assert.Equal(15, identity.GetProperty("Jwt").GetProperty("AccessTokenMinutes").GetInt32());
+        Assert.Equal(10, identity.GetProperty("Jwt").GetProperty("PlatformAccessTokenMinutes").GetInt32());
+        Assert.Equal(15, new JwtOptions().AccessTokenMinutes);
+        Assert.Equal(10, new JwtOptions().PlatformAccessTokenMinutes);
+        // B-6: 30s reuse grace in shipped config and code default.
+        Assert.Equal(30, identity.GetProperty("Jwt").GetProperty("RefreshReuseGraceSeconds").GetInt32());
+        Assert.Equal(30, new JwtOptions().RefreshReuseGraceSeconds);
         Assert.Equal(10, identity.GetProperty("RateLimit").GetProperty("PermitLimit").GetInt32());
         Assert.Equal(60, identity.GetProperty("RateLimit").GetProperty("RefreshPermitLimit").GetInt32());
         Assert.Equal(10, new IdentityRateLimitOptions().PermitLimit);

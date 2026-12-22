@@ -46,7 +46,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
     [Fact]
     public async Task AnonymousPlacement_WithoutSystemScope_RefusesPriceChanged_TheB1Defect()
     {
-        if (!Available) return;
+        RequireAvailable();
         await AugmentSeedAsync();
 
         // OrderService constructed WITHOUT the scope (the pre-B1 shape):
@@ -68,7 +68,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
     [Fact]
     public async Task AnonymousPlacement_WithSystemScope_PlacesAndStatusReceiptCancelWork()
     {
-        if (!Available) return;
+        RequireAvailable();
         await AugmentSeedAsync();
 
         var service = BuildService(withSystemScope: true, out var contexts);
@@ -98,7 +98,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
     [Fact]
     public async Task AnonymousPlacement_UnpublishedStoreAndOtherTenantStayInvisible()
     {
-        if (!Available) return;
+        RequireAvailable();
         await AugmentSeedAsync();
 
         var service = BuildService(withSystemScope: true, out var contexts);
@@ -130,7 +130,7 @@ public sealed class AnonymousPublicOrderRlsTests : PgSecurityTestBase
     [Fact]
     public async Task GuestDineInPlacementAndTableBill_WorkUnderSystemScope()
     {
-        if (!Available) return;
+        RequireAvailable();
         await AugmentSeedAsync();
 
         var service = BuildService(withSystemScope: true, out var contexts);

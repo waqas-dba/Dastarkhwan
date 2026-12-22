@@ -356,7 +356,7 @@ provision-once decision in §1.5. State this in the release notes the implemente
 Problem: `AuthService.RefreshAsync` checks `token.RevokedAt is not null` first and revokes
 the whole family as replay, before rotation is ever attempted. But
 `RefreshTokenRepository.TryRotateAsync` already implements the correct semantics: if the
-old token was revoked with reason `Rotated` within `RefreshReuseGraceSeconds` (10s, from
+old token was revoked with reason `Rotated` within `RefreshReuseGraceSeconds` (30s since B-6, from
 `JwtOptions`) it returns `ConcurrentRotation` and leaves the family alone; only other
 revocations / out-of-grace reuse become `ReplayDetected`. The service-level pre-check makes
 that grace unreachable from HTTP.

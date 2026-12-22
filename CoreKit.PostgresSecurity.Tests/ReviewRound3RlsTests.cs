@@ -16,7 +16,7 @@ public sealed class ReviewRound3RlsTests : PgSecurityTestBase
     [Fact]
     public async Task RevokedTokens_SystemScopeOnly()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // Insert under system scope (the logout write path).
         await AsAppCommittedAsync(async (c, t) =>
@@ -56,7 +56,7 @@ public sealed class ReviewRound3RlsTests : PgSecurityTestBase
     [Fact]
     public async Task HistoryTables_TenantCannotDeleteOrUpdate_SystemCanDelete()
     {
-        if (!Available) return;
+        RequireAvailable();
         var tenant = SeedData.TenantA;
         var orderId = Guid.NewGuid();
         var branchId = Guid.NewGuid();

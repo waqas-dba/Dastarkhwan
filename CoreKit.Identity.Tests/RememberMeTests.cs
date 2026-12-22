@@ -215,7 +215,7 @@ public sealed class RememberMeTests : IDisposable
         var rotated = ResultAssert.Ok(await CreateAuthService().RefreshAsync(
             new RefreshTokenRequest { RefreshToken = login.RefreshToken }));
 
-        _env.Time.Advance(TimeSpan.FromSeconds(11)); // beyond the 10s grace
+        _env.Time.Advance(TimeSpan.FromSeconds(31)); // beyond the 30s grace (B-6)
         ResultAssert.Fails(await CreateAuthService().RefreshAsync(
                 new RefreshTokenRequest { RefreshToken = login.RefreshToken }),
             IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");

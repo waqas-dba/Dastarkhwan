@@ -643,7 +643,10 @@ namespace CoreKit.Identity.Migrations
                         .HasDatabaseName("UX_Identity_Users_NormalizedMobile")
                         .HasFilter("\"NormalizedMobile\" IS NOT NULL");
 
-                    b.ToTable("Identity_Users", "identity");
+                    b.ToTable("Identity_Users", "identity", t =>
+                        {
+                            t.HasCheckConstraint("CK_Identity_Users_NormalizedEmailCanonical", "octet_length(\"Email\") <> length(\"Email\") OR \"NormalizedEmail\" = upper(trim(\"Email\"))");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Identity.Entities.UserTutorialProgress", b =>

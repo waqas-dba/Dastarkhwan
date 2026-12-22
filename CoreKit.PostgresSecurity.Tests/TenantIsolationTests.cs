@@ -11,7 +11,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
     [Fact]
     public async Task TenantContext_SeesOnlyOwnRows_OnDirectTables()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         await AsAppAsync(async (c, t) =>
         {
@@ -24,7 +24,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
     [Fact]
     public async Task TenantContext_SeesOnlyOwnRows_AcrossSchemas()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         foreach (var (sql, label) in new[]
         {
@@ -71,7 +71,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
     [Fact]
     public async Task NoContext_EveryPolicyTable_ReturnsZeroRows()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
         // fact covers every policy the migrations created — all 88 — not a curated subset.
@@ -117,7 +117,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
     [Fact]
     public async Task EveryPolicyTable_PolicyContentIsGucBoundAndCoversAllCommands()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // FA-DB-03: the zero-row fact above is vacuous for tables the
         // fixture does not seed (~half). This fact makes it non-vacuous
@@ -206,7 +206,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
     [Fact]
     public async Task CrossTenantInsert_IsRejectedByWithCheck()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var ex = await Assert.ThrowsAsync<PostgresException>(() => AsAppAsync(async (c, t) =>
         {
@@ -223,7 +223,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
     [Fact]
     public async Task OwnTenantInsert_Succeeds()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         await AsAppCommittedAsync(async (c, t) =>
         {
@@ -243,7 +243,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
     [Fact]
     public async Task Update_CannotMoveRowToAnotherTenant_AndCannotTouchOtherTenantsRows()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // Moving own row to tenant B violates WITH CHECK.
         var ex = await Assert.ThrowsAsync<PostgresException>(() => AsAppAsync(async (c, t) =>
@@ -265,7 +265,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
     [Fact]
     public async Task Delete_RemovesOnlyOwnTenantsRows()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // A throwaway product for tenant A, seeded as the owner inside this test.
         await using (var owner = await Db!.OpenOwnerAsync())

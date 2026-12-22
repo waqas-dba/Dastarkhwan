@@ -26,7 +26,7 @@ public sealed class JwtOptions
     /// (two tabs, a retried request). The late caller gets a retryable 409
     /// (auth.refresh_concurrent, AUTH-BE-01) and the family stays alive.
     /// </summary>
-    public int RefreshReuseGraceSeconds { get; set; } = 10;
+    public int RefreshReuseGraceSeconds { get; set; } = 30;
 
     /// <summary>How long a user's security version is cached for JWT validation (0 = look up every request).</summary>
     public int SecurityVersionCacheSeconds { get; set; } = 30;

@@ -33,7 +33,7 @@ public sealed class SessionHygieneTests : PgSecurityTestBase
     [Fact]
     public async Task Commit_KeepsTheContextBoundToItsScope()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var rls = new RlsContext();
         await using var connection = new NpgsqlConnection(Db!.AppConnectionString);
@@ -70,7 +70,7 @@ public sealed class SessionHygieneTests : PgSecurityTestBase
     [Fact]
     public async Task ReturnedPooledConnection_WithNoContext_SeesNothing()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // Scenario 14: serve tenant A on a pooled connection, return it to the pool,
         // check a connection out again with NO scope — the previous tenant's context
@@ -94,7 +94,7 @@ public sealed class SessionHygieneTests : PgSecurityTestBase
     [Fact]
     public async Task Rollback_LeavesNoStaleContextBehind()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var rls = new RlsContext();
         await using var connection = new NpgsqlConnection(Db!.AppConnectionString);
@@ -120,7 +120,7 @@ public sealed class SessionHygieneTests : PgSecurityTestBase
     [Fact]
     public async Task ReusedConnection_DoesNotLeakOneTenantsContextIntoAnother()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var rls = new RlsContext();
         await using var connection = new NpgsqlConnection(Db!.AppConnectionString);
@@ -147,7 +147,7 @@ public sealed class SessionHygieneTests : PgSecurityTestBase
     [Fact]
     public async Task SavepointRollback_ReSyncsTheContextBeforeTheNextCommand()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // The F-09 scenario: inside one transaction the ambient scope changes from A to
         // B, B's context is applied, then a savepoint rollback undoes B's transaction-local

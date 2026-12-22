@@ -1,30 +1,28 @@
-using CoreKit.Access.Persistence;
 using CoreKit.Access.Rls;
 using CoreKit.Catalog.Persistence;
-using CoreKit.Delivery.Persistence;
-using CoreKit.Identity.Persistence;
 using CoreKit.Orders.Persistence;
 using CoreKit.PostgresSecurity.Tests.Support;
-using CoreKit.Store.Persistence;
-using CoreKit.Subscription.Persistence;
-using CoreKit.Tenant.Persistence;
+using Dastarkhwan.Web.Composition;
+using Dastarkhwan.Web.Configuration;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace CoreKit.PostgresSecurity.Tests;
 
 /// <summary>
 /// Audit §K scenarios 12, 17 and 18: the policy inventory matches the classification,
 /// the runtime role cannot bypass RLS or run DDL and holds exactly the least-privilege
-/// grants, and the composed application starts cleanly with the gate enabled under the
-/// runtime role — including a Catalog flow.
+/// grants, and the production startup gate (<c>ValidateDatabaseAsync</c>, twelve
+/// contexts + the armed RLS activation probe) passes as the runtime role.
 /// </summary>
 public sealed class RoleAndStartupTests : PgSecurityTestBase
 {
     [Fact]
     public async Task PolicyInventory_MatchesTheClassification_AndEveryPolicyTableIsForced()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         await using var owner = await Db!.OpenOwnerAsync();
 
@@ -129,7 +127,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
     [Fact]
     public async Task AppRole_IsNotSuperuser_CannotBypassRls_AndCannotRunDdl()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         await using var owner = await Db!.OpenOwnerAsync();
         await using (var roles = new NpgsqlCommand(
@@ -155,7 +153,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
     [Fact]
     public async Task AppRole_GrantsMatchTheLeastPrivilegeMatrix()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         await using var owner = await Db!.OpenOwnerAsync();
 
@@ -215,97 +213,117 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
     }
 
     [Fact]
-    public async Task Startup_WithRlsEnabled_AsAppRole_AllContextsReady_AndCatalogFlows()
+    public async Task Startup_ProductionValidateDatabaseAsync_TwelveContexts_AsAppRole_ProbeArmed()
     {
-        if (!Available) return;
+        RequireAvailable();
 
-        // The Web host's composition shape (ServiceComposition): the eight contexts over
-        // the runtime role's connection, AddAccessRls enabled, interceptors attached
-        // to every context through the builder. Each context is registered through its
-        // own module's production options wiring (configurator for Identity/Tenant/
-        // Access, the DI lambda for Subscription/Store/Catalog/Orders) — bare UseNpgsql
-        // registrations would make the pending-migration gate below read EF's default
-        // history table, which a production-shaped database does not have, and report
-        // every migration as pending (D-084).
-        var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
+        // The REAL production startup gate, not a hand-rolled subset:
+        // Program.cs's own composition sequence (AddWebPlatformServices ->
+        // AddCoreKitModules -> AddRateLimiting -> AddHostInfrastructure ->
+        // AddProductPermissions) in the Production environment, connecting
+        // as the restricted runtime role dastarkhwan_app to the scratch
+        // database (real migrations of all twelve modules + the role
+        // script + the two-tenant seed), with Access:Rls:Enabled=true so
+        // ValidateDatabaseAsync runs its full non-Development path:
+        // startup validators, platform posture, CanConnect + zero pending
+        // migrations for EACH of the twelve contexts, the TOTP/MFA gates,
+        // the RLS activation probe (runtime role not superuser/BYPASSRLS;
+        // 90 policied tables ENABLE+FORCE+policy with GUC-bound legs and
+        // full command coverage; named unpolicied-by-design exclusions;
+        // branch legs), and finally feature-flag registry synchronization
+        // under system scope. Any shortfall throws and fails this fact.
+        // The previous shape hand-registered eight contexts and checked
+        // pending migrations only — Delivery/Printing/Payments/
+        // FeatureFlags/Notifications and the probe itself were unproven.
+        var mediaDir = Path.Combine(Path.GetTempPath(),
+            "dastarkhwan-pgsec-startup-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(mediaDir);
+        try
+        {
+            var builder = WebApplication.CreateBuilder(new WebApplicationOptions
             {
+                EnvironmentName = Environments.Production,
+                ContentRootPath = FindWebProjectDirectory(),
+                ApplicationName = "Dastarkhwan.Web",
+            });
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Default"] = Db!.AppConnectionString,
                 ["Access:Rls:Enabled"] = "true",
-            })
-            .Build();
+                ["Access:Rls:RequireInProduction"] = "true",
+                // Throwaway test-only secrets satisfying the startup
+                // validators' strength/placeholder rules (WebHttp precedent).
+                ["Identity:Jwt:SigningKey"] = "pgsec-startup-jwt-key-9f2c7a41e5b83d06a1f4c7e902b5d8a3f6c1e4",
+                ["Identity:PlatformTotp:EncryptionKey"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                ["Identity:PlatformTotp:RequireMfa"] = "true",
+                ["Identity:Seed:Enabled"] = "false",
+                ["Identity:CookieSession:CrossSite"] = "false",
+                ["Identity:CookieSession:RequireSecure"] = "true",
+                // Production email posture with throwaway values: the
+                // validators require a real provider + credentials +
+                // BaseUrl outside Development; nothing is ever sent.
+                ["Email:Provider"] = "Smtp",
+                ["Email:BaseUrl"] = "https://app.dastarkhwan.pk",
+                ["Email:Smtp:Host"] = "smtp.dastarkhwan.pk",
+                ["Email:Smtp:Username"] = "pgsec-startup",
+                ["Email:Smtp:Password"] = "pgsec-startup-throwaway",
+                ["Email:Smtp:FromEmail"] = "no-reply@dastarkhwan.pk",
+                ["Media:StoragePath"] = mediaDir,
+                ["Logging:LogLevel:Default"] = "Warning",
+                ["Logging:LogLevel:Microsoft.EntityFrameworkCore.Database.Command"] = "Warning",
+            });
+            builder.AddCentralizedConfiguration();
 
-        var appConnectionString = Db!.AppConnectionString;
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddDbContext<IdentityDbContext>(o => IdentityDbContextConfigurator.Configure(o, appConnectionString));
-        services.AddDbContext<TenantDbContext>(o => TenantDbContextConfigurator.Configure(o, appConnectionString));
-        services.AddDbContext<AccessDbContext>(o => AccessDbContextConfigurator.Configure(o, appConnectionString));
-        services.AddDbContext<SubscriptionDbContext>(o => o.UseNpgsql(appConnectionString,
-            npgsql => npgsql.MigrationsHistoryTable(SubscriptionDbContext.MigrationsHistoryTable, SubscriptionDbContext.Schema)));
-        services.AddDbContext<DeliveryDbContext>(o => o.UseNpgsql(appConnectionString,
-            npgsql => npgsql.MigrationsHistoryTable(DeliveryDbContext.MigrationsHistoryTable, DeliveryDbContext.Schema)));
-        services.AddDbContext<StoreDbContext>(o => o.UseNpgsql(appConnectionString,
-            npgsql => npgsql.MigrationsHistoryTable(StoreDbContext.MigrationsHistoryTable, StoreDbContext.Schema)));
-        services.AddDbContext<CatalogDbContext>(o => o.UseNpgsql(appConnectionString,
-            npgsql => npgsql.MigrationsHistoryTable(CatalogDbContext.MigrationsHistoryTable, CatalogDbContext.Schema)));
-        services.AddDbContext<OrdersDbContext>(o => o.UseNpgsql(appConnectionString,
-            npgsql => npgsql.MigrationsHistoryTable(OrdersDbContext.MigrationsHistoryTable, OrdersDbContext.Schema)));
-        services.AddAccessRls(configuration, rls => rls
-            .On<IdentityDbContext>()
-            .On<TenantDbContext>()
-            .On<AccessDbContext>()
-            .On<SubscriptionDbContext>()
-            .On<DeliveryDbContext>()
-            .On<StoreDbContext>()
-            .On<CatalogDbContext>()
-            .On<OrdersDbContext>());
+            // Program.cs's registration sequence, verbatim.
+            _ = builder.AddWebPlatformServices();
+            builder.AddCoreKitModules();
+            builder.AddRateLimiting();
+            builder.AddHostInfrastructure();
+            builder.Services.AddProductPermissions();
 
-        await using var provider = services.BuildServiceProvider();
-        await using var scope = provider.CreateAsyncScope();
-        var sp = scope.ServiceProvider;
+            await using var app = builder.Build();
+            await app.ValidateDatabaseAsync();
 
-        // The startup pending-migration gate, per context, as the runtime role: the
-        // history tables are readable (SELECT grant) and nothing is pending.
-        Assert.Empty(await sp.GetRequiredService<IdentityDbContext>().Database.GetPendingMigrationsAsync());
-        Assert.Empty(await sp.GetRequiredService<TenantDbContext>().Database.GetPendingMigrationsAsync());
-        Assert.Empty(await sp.GetRequiredService<AccessDbContext>().Database.GetPendingMigrationsAsync());
-        Assert.Empty(await sp.GetRequiredService<SubscriptionDbContext>().Database.GetPendingMigrationsAsync());
-        Assert.Empty(await sp.GetRequiredService<DeliveryDbContext>().Database.GetPendingMigrationsAsync());
-        Assert.Empty(await sp.GetRequiredService<StoreDbContext>().Database.GetPendingMigrationsAsync());
-        Assert.Empty(await sp.GetRequiredService<CatalogDbContext>().Database.GetPendingMigrationsAsync());
-        Assert.Empty(await sp.GetRequiredService<OrdersDbContext>().Database.GetPendingMigrationsAsync());
+            // The composed container really carries all twelve contexts
+            // (the gate above resolved each one), and a tenant flow under
+            // the unconditional interceptors is RLS-bounded as the
+            // runtime role: tenant A sees only A's product/order with EF
+            // filters bypassed, tenant B only B's.
+            using var scope = app.Services.CreateScope();
+            var sp = scope.ServiceProvider;
+            var rls = sp.GetRequiredService<RlsContext>();
+            var catalog = sp.GetRequiredService<CatalogDbContext>();
+            var orders = sp.GetRequiredService<OrdersDbContext>();
 
-        // A Catalog flow under the gate: tenant A's product is visible in A's scope and
-        // invisible in B's, with EF filters bypassed so RLS alone draws the line.
-        var rls = sp.GetRequiredService<RlsContext>();
-        var catalog = sp.GetRequiredService<CatalogDbContext>();
-
-        using (rls.Enter(null, SeedData.TenantA, isPlatformAdmin: false))
-        {
-            var products = await catalog.Products.IgnoreQueryFilters().AsNoTracking().ToListAsync();
-            Assert.Equal(new[] { SeedData.ProductA }, products.Select(p => p.Id));
+            using (rls.Enter(null, SeedData.TenantA, isPlatformAdmin: false))
+            {
+                var products = await catalog.Products.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+                Assert.Equal(new[] { SeedData.ProductA }, products.Select(p => p.Id));
+                var visible = await orders.Orders.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+                Assert.Equal(new[] { SeedData.OrderA }, visible.Select(o => o.Id));
+            }
+            using (rls.Enter(null, SeedData.TenantB, isPlatformAdmin: false))
+            {
+                var products = await catalog.Products.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+                Assert.Equal(new[] { SeedData.ProductB }, products.Select(p => p.Id));
+                var visible = await orders.Orders.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+                Assert.Equal(new[] { SeedData.OrderB }, visible.Select(o => o.Id));
+            }
         }
-
-        using (rls.Enter(null, SeedData.TenantB, isPlatformAdmin: false))
+        finally
         {
-            var products = await catalog.Products.IgnoreQueryFilters().AsNoTracking().ToListAsync();
-            Assert.Equal(new[] { SeedData.ProductB }, products.Select(p => p.Id));
+            try { Directory.Delete(mediaDir, recursive: true); } catch { /* throwaway */ }
         }
+    }
 
-        // The same line for Orders: tenant A's order is visible in A's scope and
-        // invisible in B's, with EF filters bypassed so RLS alone draws the line.
-        var orders = sp.GetRequiredService<OrdersDbContext>();
-
-        using (rls.Enter(null, SeedData.TenantA, isPlatformAdmin: false))
-        {
-            var visible = await orders.Orders.IgnoreQueryFilters().AsNoTracking().ToListAsync();
-            Assert.Equal(new[] { SeedData.OrderA }, visible.Select(o => o.Id));
-        }
-
-        using (rls.Enter(null, SeedData.TenantB, isPlatformAdmin: false))
-        {
-            var visible = await orders.Orders.IgnoreQueryFilters().AsNoTracking().ToListAsync();
-            Assert.Equal(new[] { SeedData.OrderB }, visible.Select(o => o.Id));
-        }
+    private static string FindWebProjectDirectory()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "Dastarkhwan.Web", "Dastarkhwan.Web.csproj")))
+            dir = dir.Parent;
+        if (dir is null)
+            throw new InvalidOperationException(
+                $"Could not locate the repository root above '{AppContext.BaseDirectory}'.");
+        return Path.Combine(dir.FullName, "Dastarkhwan.Web");
     }
 }

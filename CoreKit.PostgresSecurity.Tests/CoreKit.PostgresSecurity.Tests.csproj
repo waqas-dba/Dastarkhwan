@@ -29,5 +29,9 @@
     <ProjectReference Include="..\CoreKit.Printing\CoreKit.Printing.csproj" />
     <ProjectReference Include="..\CoreKit.FeatureFlags\CoreKit.FeatureFlags.csproj" />
     <ProjectReference Include="..\CoreKit.Notifications\CoreKit.Notifications.csproj" />
+    <!-- Production composition root: the startup fact drives the real
+         ValidateDatabaseAsync (twelve contexts + RLS activation probe)
+         through Program.cs's own composition methods, as WebHttp does. -->
+    <ProjectReference Include="..\Dastarkhwan.Web\Dastarkhwan.Web.csproj" />
   </ItemGroup>
 </Project>

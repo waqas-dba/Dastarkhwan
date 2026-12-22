@@ -702,8 +702,8 @@ public sealed class CredentialVersionTests : IDisposable
         ResultAssert.Ok(await CreateLoginServiceWithRealSessions().RefreshAsync(
             new RefreshTokenRequest { RefreshToken = "raw-token-1" }));
 
-        // JwtOptions.RefreshReuseGraceSeconds defaults to 10s; past it, reuse is replay.
-        _env.Time.Advance(TimeSpan.FromSeconds(11));
+        // JwtOptions.RefreshReuseGraceSeconds defaults to 30s (B-6); past it, reuse is replay.
+        _env.Time.Advance(TimeSpan.FromSeconds(31));
 
         ResultAssert.Fails(
             await CreateLoginServiceWithRealSessions().RefreshAsync(new RefreshTokenRequest { RefreshToken = "raw-token-1" }),

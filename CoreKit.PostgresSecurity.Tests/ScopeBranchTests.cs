@@ -15,7 +15,7 @@ public sealed class ScopeBranchTests : PgSecurityTestBase
     [Fact]
     public async Task RawSql_IsBoundedByThePolicy()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // No EF anywhere in this scenario: a hand-written query over a raw connection.
         var tenants = await AsAppAsync((c, t) => GuidsAsync(c, t,
@@ -27,7 +27,7 @@ public sealed class ScopeBranchTests : PgSecurityTestBase
     [Fact]
     public async Task IgnoreQueryFilters_DoesNotBypassRowLevelSecurity()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // The EF filter is removed entirely; only RLS (fed by the real interceptor stack
         // from the ambient RlsContext) can bound this query — and it bounds it to A.
@@ -51,7 +51,7 @@ public sealed class ScopeBranchTests : PgSecurityTestBase
     [Fact]
     public async Task PlatformMembers_AnswerOnlyToPlatformOrSystemScope()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var asTenant = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM access."ACCESS_PlatformMembers" """), tenant: SeedData.TenantA);
@@ -71,7 +71,7 @@ public sealed class ScopeBranchTests : PgSecurityTestBase
     [Fact]
     public async Task AccessScopeTables_FollowTheScopePredicate()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // Tenant A sees its own tenant-scope role AND its branch-scope
         // role (Phase 2 Lane B branch leg: BranchA belongs to tenant A)
@@ -105,7 +105,7 @@ public sealed class ScopeBranchTests : PgSecurityTestBase
     [Fact]
     public async Task SystemScope_SeesAcrossTenants_TenantScopeDoesNot()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         var outboxAsSystem = await AsAppAsync((c, t) => CountAsync(c, t,
             """SELECT count(*) FROM tenant."TENANT_OutboxMessages" """), system: true);
@@ -122,7 +122,7 @@ public sealed class ScopeBranchTests : PgSecurityTestBase
     [Fact]
     public async Task SystemScope_CanClaimOutboxAcrossTenants_LikeTheWorker()
     {
-        if (!Available) return;
+        RequireAvailable();
 
         // Scenario 11's write shape: the Tenant outbox dispatcher's claim is a
         // cross-tenant UPDATE that only the system branch permits. Under a tenant

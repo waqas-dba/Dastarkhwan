@@ -80,30 +80,77 @@ public sealed class RefreshTokenRepository : IRefreshTokenRepository
                 .SetProperty(t => t.RevokedReason, reason), ct);
     }
 
-    public Task<int> RevokeAllForUserAsync(Guid userId, string reason, DateTime now, CancellationToken ct = default)
-        => _db.RefreshTokens
-            .Where(t => t.UserId == userId && t.RevokedAt == null)
+    // B-1 (auth audit 2026-12-22): every bulk revocation takes the
+    // user-row lock first, in one transaction — the same no-op guard
+    // update rotation (TryRotateAsync) and guarded issuance use.
+    // Without it, a revocation UPDATE that starts while a refresh is
+    // rotating blocks on the old token row, then runs under READ
+    // COMMITTED with a snapshot that excludes the successor the
+    // refresh just inserted: the family survives logout / MFA
+    // enrollment revocation. Locking the user row serializes the
+    // revocation after any in-flight rotation commits, so the
+    // successor row is visible to the revocation statement.
+    private Task LockUserRowAsync(Guid userId, CancellationToken ct)
+        => _db.Users
+            .Where(u => u.Id == userId)
             .ExecuteUpdateAsync(s => s
-                .SetProperty(t => t.RevokedAt, (DateTime?)now)
-                .SetProperty(t => t.RevokedReason, reason), ct);
+                .SetProperty(u => u.SecurityVersion, u => u.SecurityVersion), ct);
+
+    public Task<int> RevokeAllForUserAsync(Guid userId, string reason, DateTime now, CancellationToken ct = default)
+        => IdentityDbExecution.RunInTransactionAsync(_db, async (transaction, innerCt) =>
+        {
+            await LockUserRowAsync(userId, innerCt);
+            var revoked = await _db.RefreshTokens
+                .Where(t => t.UserId == userId && t.RevokedAt == null)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(t => t.RevokedAt, (DateTime?)now)
+                    .SetProperty(t => t.RevokedReason, reason), innerCt);
+            await transaction.CommitAsync(innerCt);
+            return revoked;
+        }, ct);
 
     public Task<int> RevokeAllForUserByPurposeAsync(Guid userId, string purpose, string reason, DateTime now, CancellationToken ct = default)
-        => _db.RefreshTokens
-            .Where(t => t.UserId == userId && t.Purpose == purpose && t.RevokedAt == null)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(t => t.RevokedAt, (DateTime?)now)
-                .SetProperty(t => t.RevokedReason, reason), ct);
+        => IdentityDbExecution.RunInTransactionAsync(_db, async (transaction, innerCt) =>
+        {
+            await LockUserRowAsync(userId, innerCt);
+            var revoked = await _db.RefreshTokens
+                .Where(t => t.UserId == userId && t.Purpose == purpose && t.RevokedAt == null)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(t => t.RevokedAt, (DateTime?)now)
+                    .SetProperty(t => t.RevokedReason, reason), innerCt);
+            await transaction.CommitAsync(innerCt);
+            return revoked;
+        }, ct);
 
     public async Task<bool> HasActiveTokenInFamilyAsync(Guid familyId, DateTime now, CancellationToken ct = default)
         => await _db.RefreshTokens
             .AnyAsync(t => t.FamilyId == familyId && t.RevokedAt == null && t.ExpiresAt > now, ct);
 
     public Task<int> RevokeAllInFamilyAsync(Guid familyId, string reason, DateTime now, CancellationToken ct = default)
-        => _db.RefreshTokens
-            .Where(t => t.FamilyId == familyId && t.RevokedAt == null)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(t => t.RevokedAt, (DateTime?)now)
-                .SetProperty(t => t.RevokedReason, reason), ct);
+        => IdentityDbExecution.RunInTransactionAsync(_db, async (transaction, innerCt) =>
+        {
+            // B-1: resolve the family's owner (immutable for a family),
+            // lock that user row, then revoke — see LockUserRowAsync.
+            // An unknown family revokes nothing and is not an error.
+            var ownerId = await _db.RefreshTokens
+                .Where(t => t.FamilyId == familyId)
+                .Select(t => (Guid?)t.UserId)
+                .FirstOrDefaultAsync(innerCt);
+            if (ownerId is not { } userId)
+            {
+                await transaction.CommitAsync(innerCt);
+                return 0;
+            }
+
+            await LockUserRowAsync(userId, innerCt);
+            var revoked = await _db.RefreshTokens
+                .Where(t => t.FamilyId == familyId && t.RevokedAt == null)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(t => t.RevokedAt, (DateTime?)now)
+                    .SetProperty(t => t.RevokedReason, reason), innerCt);
+            await transaction.CommitAsync(innerCt);
+            return revoked;
+        }, ct);
 
     public Task<RotationResult> TryRotateAsync(
         Guid userId,

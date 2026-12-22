@@ -21,6 +21,10 @@ namespace Dastarkhwan.Web.Composition;
 /// REV-C-06: seeding enabled with Identity:Seed:MustChangePassword=false
 /// outside Development is a shortfall too — the bootstrap password must
 /// be rotated on first use.
+/// B-5 (auth audit 2026-12-22): Identity:CookieSession:CrossSite=true
+/// outside Development is a shortfall too — it downgrades both refresh
+/// cookies to SameSite=None (split-origin dev shape); copied into
+/// production it must need the same explicit owner acknowledgement.
 /// </summary>
 public static class PlatformSecurityPosture
 {
@@ -38,7 +42,8 @@ public static class PlatformSecurityPosture
         bool requireSecureCookie,
         bool ownerAcknowledgedInsecurePosture,
         bool seedEnabled = false,
-        bool seedMustChangePassword = true)
+        bool seedMustChangePassword = true,
+        bool crossSiteCookie = false)
     {
         var lines = new List<string>
         {
@@ -46,6 +51,7 @@ public static class PlatformSecurityPosture
             + $"CookieRequireSecure={requireSecureCookie}, "
             + $"OwnerAcknowledgedInsecurePosture={ownerAcknowledgedInsecurePosture}, "
             + $"SeedEnabled={seedEnabled}, SeedMustChangePassword={seedMustChangePassword}, "
+            + $"CookieCrossSite={crossSiteCookie}, "
             + $"Development={isDevelopment}.",
         };
 
@@ -56,6 +62,8 @@ public static class PlatformSecurityPosture
             shortfalls.Add("Identity:CookieSession:RequireSecure is false");
         if (seedEnabled && !seedMustChangePassword)
             shortfalls.Add("Identity:Seed:MustChangePassword is false while Identity:Seed:Enabled is true");
+        if (crossSiteCookie)
+            shortfalls.Add("Identity:CookieSession:CrossSite is true (refresh cookies are SameSite=None)");
 
         // REV-C-04: ack=true is ALWAYS loud, strong posture included.
         if (ownerAcknowledgedInsecurePosture && (shortfalls.Count == 0 || isDevelopment))
@@ -83,7 +91,8 @@ public static class PlatformSecurityPosture
                 "Refusing to start outside Development with a weakened platform security posture: "
                 + string.Join("; ", shortfalls)
                 + ". Set Identity:PlatformTotp:RequireMfa=true, "
-                + "Identity:CookieSession:RequireSecure=true and "
+                + "Identity:CookieSession:RequireSecure=true, "
+                + "Identity:CookieSession:CrossSite=false and "
                 + "Identity:Seed:MustChangePassword=true (or disable seeding), "
                 + "or — only by explicit owner decision — "
                 + $"set {AcknowledgementKey}=true to acknowledge the weaker posture.");

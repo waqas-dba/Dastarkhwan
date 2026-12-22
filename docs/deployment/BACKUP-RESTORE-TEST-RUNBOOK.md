@@ -83,7 +83,7 @@ newest set (or the path given) → decrypt if `.enc` → SHA-256
 checksums → `pg_restore --list` has table data → media archive
 extracts to scratch with the manifest's file count → restore into
 scratch DB `dastarkhwan_restore_test` (any other name, above all
-`dastarkhwan_db`, is refused by construction) → all ten module
+`dastarkhwan_db`, is refused by construction) → all twelve module
 schemas present with tables → every module's
 `__<Module>MigrationsHistory` has ≥1 applied migration → exact
 per-schema row counts recorded (`RESTORE_TEST_MIN_TOTAL_ROWS` can

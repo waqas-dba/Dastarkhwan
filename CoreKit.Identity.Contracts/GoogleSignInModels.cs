@@ -94,10 +94,11 @@ public sealed class GoogleUnlinkRequest
 
 /// <summary>
 /// Account-settings Google row (GET /identity/auth/google/status).
-/// Enabled is the server truth (config AND born-dark flag); when
-/// false the client still shows Disconnect for a linked account
-/// (removing a credential stays possible while Google sign-in is
-/// off) but offers no Connect. Email is the
+/// Enabled is the server truth (config AND born-dark flag) ON the
+/// central host; off that host the endpoint masks it false (C-1).
+/// When false the client still shows Disconnect for a linked
+/// account (removing a credential stays possible while Google
+/// sign-in is off, on any host) but offers no Connect. Email is the
 /// provider snapshot at link/last login, display only.
 /// </summary>
 public sealed record GoogleStatusDto(

@@ -21,11 +21,13 @@ public sealed class IdentityCookieSessionOptions
     public bool Enabled { get; set; } = true;
 
     /// <summary>
-    /// Whether the cookie carries the Secure flag. Default true; a host may
-    /// set it false ONLY in Development so local http testing works
-    /// (appsettings.Development.json does exactly that). Browsers refuse a
-    /// Secure cookie over plain http, so without the dev override the flow
-    /// would silently never persist locally.
+    /// Whether the cookie carries the Secure flag. Default true, including
+    /// Development: localhost is a potentially trustworthy origin, so
+    /// browsers accept and send Secure cookies over http://localhost (the
+    /// normal Vite-proxy setup). It breaks only on a LAN IP over plain
+    /// HTTP, which is not trustworthy — the Secure cookie is dropped and
+    /// remember-me dies; test via localhost or HTTPS instead. Setting it
+    /// false is a Development-only escape hatch, never production.
     /// </summary>
     public bool RequireSecure { get; set; } = true;
 
@@ -37,7 +39,8 @@ public sealed class IdentityCookieSessionOptions
     /// refresh POST and remember-me dies with 401. When true the cookie
     /// is SameSite=None + Secure (browsers require Secure with None;
     /// localhost is a trustworthy origin so it persists locally).
-    /// Default false; only appsettings.Development.json enables it.
+    /// Default false (normal Vite-proxy dev is same-origin and stays Lax);
+    /// enable only in a local Development file for direct split-origin dev.
     /// Production stays Lax — the CSRF custom-header rule and the CORS
     /// origin allowlist guard the cookie in both modes.
     /// </summary>

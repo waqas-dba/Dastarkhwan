@@ -4,7 +4,18 @@ using Microsoft.Extensions.Options;
 
 namespace Dastarkhwan.Web.Email;
 
-/// <summary>DEVELOPMENT ONLY. Prints the full action links instead of mailing them. Never log tokens in production.</summary>
+/// <summary>
+/// DEVELOPMENT ONLY. Prints the full action links instead of mailing them.
+/// Never log tokens in production: EmailSenderRegistration only ever
+/// constructs this sender when the host environment IsDevelopment()
+/// (ValidateOnStart refuses Email:Provider=Console outside Development,
+/// and the factory throws as defence in depth), so the prominent block
+/// below — token-bearing link included — cannot reach a production log.
+/// The block mirrors the real email (same subject strings as the
+/// SMTP/SendGrid/Mailgun senders, same link via EmailTemplateModelFactory)
+/// so what the developer reads in the API console is what a user would
+/// have received in their mailbox.
+/// </summary>
 public sealed class ConsoleEmailSender : IIdentityEmailSender
 {
     private readonly ILogger<ConsoleEmailSender> _logger;
@@ -23,12 +34,15 @@ public sealed class ConsoleEmailSender : IIdentityEmailSender
         _inbox.Store(message.Email, message.Token);
 
         // Build the link through the same factory the production senders use,
-        // so the dev log line and the real email can never drift apart.
+        // so the dev log block and the real email can never drift apart.
         var link = EmailTemplateModelFactory.ForVerification(_baseUrl, message).VerificationUrl;
 
-        _logger.LogWarning(
-            "DEV ONLY: verify {Email} by opening {Link} (expires {ExpiresAt:u})",
-            message.Email, link, message.ExpiresAt);
+        LogDevEmail(
+            purpose: "Email verification",
+            to: message.Email,
+            subject: "Verify your email address",
+            link: link,
+            expiresAt: message.ExpiresAt);
 
         return Task.CompletedTask;
     }
@@ -39,9 +53,12 @@ public sealed class ConsoleEmailSender : IIdentityEmailSender
 
         var link = EmailTemplateModelFactory.ForPasswordReset(_baseUrl, message).ResetUrl;
 
-        _logger.LogWarning(
-            "DEV ONLY: reset the password for {Email} by opening {Link} (expires {ExpiresAt:u})",
-            message.Email, link, message.ExpiresAt);
+        LogDevEmail(
+            purpose: "Password reset",
+            to: message.Email,
+            subject: "Reset your password",
+            link: link,
+            expiresAt: message.ExpiresAt);
 
         return Task.CompletedTask;
     }
@@ -49,7 +66,35 @@ public sealed class ConsoleEmailSender : IIdentityEmailSender
     public Task SendRegistrationAttemptNoticeAsync(Guid userId, string email, string? displayName,
         CancellationToken ct = default)
     {
-        _logger.LogWarning("DEV ONLY: registration attempt notice for {Email}", email);
+        // No link by design: registration was refused because an account
+        // with this email/mobile already exists, so no verification token
+        // was created. Say so plainly — otherwise the developer waits for
+        // a verify link that will never appear in this log.
+        LogDevEmail(
+            purpose: "Registration attempt notice",
+            to: email,
+            subject: "Registration attempt with your details",
+            link: "(none — no verification link was created because an account "
+                  + "with this email/mobile already exists; sign in with the "
+                  + "existing account instead, or use Forgot password)",
+            expiresAt: null);
+
         return Task.CompletedTask;
+    }
+
+    private void LogDevEmail(string purpose, string to, string subject, string link, DateTime? expiresAt)
+    {
+        _logger.LogWarning(
+            """
+            ==================== DEV ONLY EMAIL (not sent) ====================
+              Purpose : {Purpose}
+              To      : {To}
+              Subject : {Subject}
+              Link    : {Link}
+              Expires : {Expires}
+            ===================================================================
+            """,
+            purpose, to, subject, link,
+            expiresAt?.ToString("u") ?? "(n/a)");
     }
 }

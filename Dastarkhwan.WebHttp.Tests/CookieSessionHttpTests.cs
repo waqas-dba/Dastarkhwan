@@ -22,9 +22,9 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// otherwise merge its own cookie container into the requests and the
 /// presented cookie would no longer be the one under test. The harness
 /// pins Identity:CookieSession CrossSite/RequireSecure OFF (WebHttpHost
-/// TestConfiguration): the shipped appsettings.Development.json enables
-/// CrossSite (SameSite=None + Secure) for split-origin local dev, and
-/// inheriting it made these production-contract (SameSite=Lax) assertions
+/// TestConfiguration): a local Development file may enable CrossSite
+/// (SameSite=None + Secure) for opt-in split-origin dev, and inheriting
+/// it made these production-contract (SameSite=Lax) assertions
 /// fail in CI #521/#527. CrossSite mode is pinned separately by
 /// CrossSiteCookieSessionHttpTests below; the production default
 /// (RequireSecure = true, Lax) is the options class default and the
@@ -502,9 +502,10 @@ public sealed class CookieSessionHttpTests : IAsyncLifetime
 /// split-origin development (SPA http://localhost:5173 calling the API
 /// cross-site) needs SameSite=None + Secure or the browser withholds the
 /// refresh cookie on the refresh POST and remember-me dies with 401.
-/// The shipped appsettings.Development.json enables it; the harness pins
-/// it OFF by default (see WebHttpHost.TestConfiguration), so this suite
-/// restores the shipped Development values on its OWN host and pins the
+/// It is opt-in via a local Development file (the shipped example now
+/// defaults CrossSite false for the normal Vite-proxy setup); the harness
+/// pins it OFF by default (see WebHttpHost.TestConfiguration), so this
+/// suite sets the split-origin values on its OWN host and pins the
 /// resulting cookie shape — the exact posture whose silent inheritance
 /// broke the Lax contract tests in CI #521/#527.
 /// </summary>

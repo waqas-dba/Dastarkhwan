@@ -7,11 +7,15 @@ using Xunit;
 namespace Dastarkhwan.WebHttp.Tests;
 
 /// <summary>
-/// Development console sender: the log line is the developer's "email", so it
-/// must carry the FULL clickable link built on Email:BaseUrl — the same link
-/// the production senders put in the real message (via
-/// EmailTemplateModelFactory) — not a bare token the developer has to
-/// assemble into a URL by hand.
+/// Development console sender: the log block is the developer's "email", so
+/// it must be prominent and self-explaining — purpose, recipient, the real
+/// subject, the FULL clickable link built on Email:BaseUrl (the same link
+/// the production senders put in the real message, via
+/// EmailTemplateModelFactory — not a bare token to assemble by hand) and
+/// the expiry. The registration-attempt notice must explain why there is
+/// NO link, so nobody waits for a verification email that never comes.
+/// Safe to log token-bearing links here only because registration
+/// constructs this sender exclusively in Development.
 /// </summary>
 public sealed class ConsoleEmailSenderTests
 {
@@ -36,7 +40,7 @@ public sealed class ConsoleEmailSenderTests
     }
 
     [Fact]
-    public async Task Verification_log_line_contains_the_full_clickable_link()
+    public async Task Verification_log_block_contains_the_full_clickable_link()
     {
         var (sender, logger, inbox) = CreateSender();
         var expires = new DateTime(2026, 12, 11, 7, 46, 36, DateTimeKind.Utc);
@@ -44,13 +48,18 @@ public sealed class ConsoleEmailSenderTests
         await sender.SendEmailVerificationAsync(
             new EmailVerificationMessage(Guid.NewGuid(), "owner@example.com", null, "tok-123", expires));
 
-        var line = Assert.Single(logger.Messages);
-        Assert.Contains("http://localhost:5173/verify-email?token=tok-123", line);
+        var block = Assert.Single(logger.Messages);
+        Assert.Contains("DEV ONLY EMAIL (not sent)", block);
+        Assert.Contains("Purpose : Email verification", block);
+        Assert.Contains("To      : owner@example.com", block);
+        Assert.Contains("Subject : Verify your email address", block);
+        Assert.Contains("Link    : http://localhost:5173/verify-email?token=tok-123", block);
+        Assert.Contains("Expires : 2026-12-11 07:46:36Z", block);
         Assert.Equal("tok-123", inbox.Get("owner@example.com"));
     }
 
     [Fact]
-    public async Task Password_reset_log_line_contains_the_full_clickable_link()
+    public async Task Password_reset_log_block_contains_the_full_clickable_link()
     {
         var (sender, logger, inbox) = CreateSender();
         var expires = new DateTime(2026, 12, 11, 7, 46, 36, DateTimeKind.Utc);
@@ -58,8 +67,32 @@ public sealed class ConsoleEmailSenderTests
         await sender.SendPasswordResetAsync(
             new PasswordResetMessage(Guid.NewGuid(), "owner@example.com", null, "rst-456", expires));
 
-        var line = Assert.Single(logger.Messages);
-        Assert.Contains("http://localhost:5173/reset-password?token=rst-456", line);
+        var block = Assert.Single(logger.Messages);
+        Assert.Contains("DEV ONLY EMAIL (not sent)", block);
+        Assert.Contains("Purpose : Password reset", block);
+        Assert.Contains("To      : owner@example.com", block);
+        Assert.Contains("Subject : Reset your password", block);
+        Assert.Contains("Link    : http://localhost:5173/reset-password?token=rst-456", block);
+        Assert.Contains("Expires : 2026-12-11 07:46:36Z", block);
         Assert.Equal("rst-456", inbox.GetReset("owner@example.com"));
+    }
+
+    [Fact]
+    public async Task Registration_attempt_notice_explains_why_there_is_no_link()
+    {
+        var (sender, logger, inbox) = CreateSender();
+
+        await sender.SendRegistrationAttemptNoticeAsync(Guid.NewGuid(), "owner@example.com", null);
+
+        var block = Assert.Single(logger.Messages);
+        Assert.Contains("DEV ONLY EMAIL (not sent)", block);
+        Assert.Contains("Purpose : Registration attempt notice", block);
+        Assert.Contains("To      : owner@example.com", block);
+        Assert.Contains("Subject : Registration attempt with your details", block);
+        Assert.Contains("no verification link was created because an account", block);
+        Assert.Contains("already exists", block);
+        Assert.DoesNotContain("token=", block);
+        Assert.Null(inbox.Get("owner@example.com"));
+        Assert.Null(inbox.GetReset("owner@example.com"));
     }
 }

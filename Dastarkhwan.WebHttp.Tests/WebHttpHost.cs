@@ -185,10 +185,11 @@ public sealed class WebHttpHost : IAsyncDisposable
     ///
     /// Two further pins keep the suite independent of shipped Development
     /// posture (CI #521/#527 webhttp red, root-caused 2026-12-16):
-    ///  • CookieSession CrossSite/RequireSecure are pinned OFF. The shipped
-    ///    appsettings.Development.json enables CrossSite (SameSite=None +
-    ///    Secure) for split-origin local dev (e2b65d8, owner live failure
-    ///    2026-12-15); this harness boots Development from the Web content
+    ///  • CookieSession CrossSite/RequireSecure are pinned OFF. A local
+    ///    Development file may enable CrossSite (SameSite=None + Secure)
+    ///    for opt-in split-origin dev (e2b65d8, owner live failure
+    ///    2026-12-15; shipped example defaults it false for the Vite
+    ///    proxy); this harness boots Development from the Web content
     ///    root, so it silently inherited that posture and the cookie-contract
     ///    tests asserting the production SameSite=Lax shape failed. The
     ///    harness asserts the production contract over plain-http loopback;

@@ -33,8 +33,10 @@ public static class TenantServiceCollectionExtensions
 
         services.AddOptions<CoreKit.Shared.DatabaseOptions>()
             .Bind(configuration.GetSection(CoreKit.Shared.DatabaseOptions.SectionName))
-            .Validate(o => o.MaxPoolSize is null or > 0, "Database:MaxPoolSize must be positive when set.")
-            .Validate(o => o.CommandTimeoutSeconds is null or > 0, "Database:CommandTimeoutSeconds must be positive when set.")
+            .Validate(o => o.MaxPoolSize is null or (> 0 and <= CoreKit.Shared.DatabasePoolPolicy.MaxPoolSizeCeiling),
+                $"Database:MaxPoolSize must be between 1 and {CoreKit.Shared.DatabasePoolPolicy.MaxPoolSizeCeiling} when set.")
+            .Validate(o => o.CommandTimeoutSeconds is null or (> 0 and <= CoreKit.Shared.DatabasePoolPolicy.CommandTimeoutSecondsCeiling),
+                $"Database:CommandTimeoutSeconds must be between 1 and {CoreKit.Shared.DatabasePoolPolicy.CommandTimeoutSecondsCeiling} when set.")
             .Validate(o => o.MaxRetryAttempts >= 1, "Database:MaxRetryAttempts must be at least 1.")
             .ValidateOnStart();
 

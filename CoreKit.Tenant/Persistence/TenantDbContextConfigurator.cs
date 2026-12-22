@@ -18,6 +18,10 @@ public static class TenantDbContextConfigurator
         CoreKit.Shared.DatabaseOptions? database = null)
     {
         var builder = new NpgsqlConnectionStringBuilder(connectionString);
+        // Refuse Pooling=false / Multiplexing=true / unlimited timeouts
+        // smuggled in the connection string (DB lifecycle audit A-2/C-2).
+        CoreKit.Shared.DatabasePoolPolicy.ValidateConnectionStringParameters(
+            builder.Pooling, builder.Multiplexing, builder.Timeout, builder.CommandTimeout);
 
         // FA-DB-08 single-owner decision (CoreKit.Shared).
         var (pool, timeout, _, _) = CoreKit.Shared.DatabasePoolPolicy.Resolve(

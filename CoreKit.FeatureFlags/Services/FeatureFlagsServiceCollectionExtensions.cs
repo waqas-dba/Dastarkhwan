@@ -72,6 +72,10 @@ public static class FeatureFlagsServiceCollectionExtensions
         // Single-owner decision: CoreKit.Shared.DatabasePoolPolicy.
         var section = configuration.GetSection(CoreKit.Shared.DatabaseOptions.SectionName);
         var builder = new Npgsql.NpgsqlConnectionStringBuilder(connection);
+        // Refuse Pooling=false / Multiplexing=true / unlimited timeouts
+        // smuggled in the connection string (DB lifecycle audit A-2/C-2).
+        CoreKit.Shared.DatabasePoolPolicy.ValidateConnectionStringParameters(
+            builder.Pooling, builder.Multiplexing, builder.Timeout, builder.CommandTimeout);
         var (pool, timeout, retryOnFailure, attempts) = CoreKit.Shared.DatabasePoolPolicy.Resolve(
             CoreKit.Shared.DatabasePoolPolicy.FromValues(
                 section.GetValue<int?>("MaxPoolSize"),

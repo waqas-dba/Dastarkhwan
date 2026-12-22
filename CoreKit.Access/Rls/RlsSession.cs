@@ -123,14 +123,21 @@ internal static class RlsSession
         applied.Local = transaction is not null;
     }
 
-    /// <summary>Clears the variables before the connection returns to the pool (matters behind PgBouncer).</summary>
+    /// <summary>Clears the variables before the connection returns to the pool (matters behind PgBouncer).
+    /// Bounded like <see cref="SyncAsync"/> (DB lifecycle audit B-02):
+    /// the closing interceptor passes CancellationToken.None, so without
+    /// the bound a hung database could delay connection return to the
+    /// pool for the full command timeout. Decoupled from the caller's
+    /// token for the same hygiene reason as sync; failure is swallowed
+    /// below and the pool reset remains the backstop.</summary>
     public static async Task ResetAsync(DbConnection c, CancellationToken ct)
     {
         if (!IsNpgsql(c) || c.State != ConnectionState.Open) return;
+        _ = ct;
         try
         {
             await using var cmd = Build(c, RlsState.Empty);
-            await cmd.ExecuteNonQueryAsync(ct);
+            await ExecuteBoundedAsync(token => cmd.ExecuteNonQueryAsync(token), SyncTimeout);
         }
         catch
         {
@@ -163,6 +170,11 @@ internal static class RlsSession
     {
         var cmd = c.CreateCommand();
         cmd.Transaction = transaction;
+        // Driver-level bound for every sync/reset command (B-02): the
+        // synchronous Sync/Reset paths have no cancellation token, so
+        // this is what stops them pinning a thread on a hung database;
+        // the async paths also carry the ExecuteBoundedAsync bound.
+        cmd.CommandTimeout = (int)SyncTimeout.TotalSeconds;
         cmd.CommandText = SqlFor(transaction is not null);
         Add(cmd, "u", state.UserId?.ToString("D") ?? string.Empty);
         Add(cmd, "t", state.TenantId?.ToString("D") ?? string.Empty);

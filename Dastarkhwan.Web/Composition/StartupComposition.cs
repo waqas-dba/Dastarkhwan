@@ -218,9 +218,15 @@ public static class StartupComposition
                 var accessDb = sp.GetRequiredService<AccessDbContext>();
                 if (accessDb.Database.IsNpgsql())
                 {
-                    await using var conn = accessDb.Database.GetDbConnection();
-                    if (conn.State != System.Data.ConnectionState.Open)
-                        await conn.OpenAsync();
+                    // B-01 (DB lifecycle audit): GetDbConnection returns
+                    // the EF-owned connection — disposing it bypasses
+                    // EF's open-count and the RLS closing reset. Open
+                    // through EF and close through EF (lease below);
+                    // only the commands/readers are ours to dispose.
+                    // The FeatureFlagRegistrySynchronizer pattern.
+                    await accessDb.Database.OpenConnectionAsync();
+                    await using var connectionLease = new EfConnectionLease(accessDb);
+                    var conn = accessDb.Database.GetDbConnection();
                     await using var cmd = conn.CreateCommand();
                     cmd.CommandText = "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user";
                     await using var reader = await cmd.ExecuteReaderAsync();
@@ -539,5 +545,16 @@ public static class StartupComposition
                     "variables from the environment and restart.");
             }
         }
+    }
+
+    /// <summary>Pairs one EF <c>OpenConnectionAsync</c> with its
+    /// <c>CloseConnectionAsync</c> so the startup RLS probe returns the
+    /// EF-owned connection through EF (open-count + RLS closing reset)
+    /// instead of disposing it (B-01). Disposal order in the probe
+    /// scope disposes commands/readers before this lease.</summary>
+    private sealed class EfConnectionLease(AccessDbContext db) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+            => await db.Database.CloseConnectionAsync();
     }
 }

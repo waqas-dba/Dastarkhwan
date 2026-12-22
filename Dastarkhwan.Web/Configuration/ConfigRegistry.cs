@@ -57,8 +57,8 @@ public static class ConfigRegistry
         S("ConnectionStrings:DefaultFile", "alternative to env credential", "CONNECTION_STRING_FILE", "ConnectionStrings__DefaultFile"),
         P("Database:MaxPoolSize", "optional", "DATABASE_MAX_POOL_SIZE", "Database__MaxPoolSize"),
         P("Database:CommandTimeoutSeconds", "optional", "DATABASE_COMMAND_TIMEOUT_SECONDS", "Database__CommandTimeoutSeconds"),
-        P("Database:EnableRetryOnFailure", "optional"),
-        P("Database:MaxRetryAttempts", "optional"),
+        P("Database:EnableRetryOnFailure", "optional", "DATABASE_ENABLE_RETRY_ON_FAILURE", "Database__EnableRetryOnFailure"),
+        P("Database:MaxRetryAttempts", "optional", "DATABASE_MAX_RETRY_ATTEMPTS", "Database__MaxRetryAttempts"),
 
         // Identity secrets (crown jewels support <Key>File companions).
         S("Identity:Jwt:SigningKey", "required always", "JWT_SIGNING_KEY", "Identity__Jwt__SigningKey"),

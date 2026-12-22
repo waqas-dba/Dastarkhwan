@@ -42,6 +42,14 @@ public sealed class DatabasePoolingPinTests
         // DatabasePoolPolicy, which owns the cap-50 rule itself.
         Assert.Contains("DatabasePoolPolicy.Resolve", text, StringComparison.Ordinal);
         Assert.Contains("builder.MaxPoolSize = pool", text, StringComparison.Ordinal);
+        // DB lifecycle audit A-2/C-2: every one of the 12 paths refuses
+        // Pooling=false / Multiplexing=true / Timeout=0 / Command
+        // Timeout=0 from the connection string via the central helper.
+        Assert.Contains("DatabasePoolPolicy.ValidateConnectionStringParameters(",
+            text, StringComparison.Ordinal);
+        Assert.Contains(
+            "builder.Pooling, builder.Multiplexing, builder.Timeout, builder.CommandTimeout",
+            text, StringComparison.Ordinal);
     }
 
     [Fact]

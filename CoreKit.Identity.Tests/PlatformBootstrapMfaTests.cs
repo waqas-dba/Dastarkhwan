@@ -140,6 +140,10 @@ public sealed class PlatformBootstrapMfaTests : IDisposable
         var begun = ResultAssert.Ok(
             await CreateService().BeginMfaEnrollmentWithTokenAsync(request, BootstrapToken));
         Assert.False(string.IsNullOrWhiteSpace(begun.EnrollmentUri));
+        // Defect D: the manual-entry key is the same secret the QR URI
+        // carries, disclosed explicitly so the setup screen never has
+        // to parse it back out of the URI.
+        Assert.Equal(SecretFromUri(begun.EnrollmentUri!), begun.ManualEntryKey);
         var afterBegin = await ReadUserAsync(adminId);
         Assert.Null(afterBegin.EnrollmentToken); // single-use: consumed
         Assert.False(afterBegin.PlatformTotpEnabled); // enabled only at confirmation

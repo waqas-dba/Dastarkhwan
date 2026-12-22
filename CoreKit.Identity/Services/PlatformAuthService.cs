@@ -236,7 +236,7 @@ internal sealed class PlatformAuthService : IPlatformAuthService
         var label = Uri.EscapeDataString($"Dastarkhwan:{user.Email}");
         var issuer = Uri.EscapeDataString("Dastarkhwan");
         return CoreKit.Identity.Common.IdentityResult.Success(new PlatformAuthResponse(null, null,
-            $"otpauth://totp/{label}?secret={secret}&issuer={issuer}&digits=6&period=30"));
+            $"otpauth://totp/{label}?secret={secret}&issuer={issuer}&digits=6&period=30") { ManualEntryKey = secret });
     }
 
     /// <summary>Constant-time token comparison (the token is a bearer secret).</summary>

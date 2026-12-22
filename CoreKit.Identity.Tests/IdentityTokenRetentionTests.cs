@@ -124,4 +124,76 @@ public sealed class IdentityTokenRetentionTests
             try { File.Delete(path); } catch { /* best effort */ }
         }
     }
+
+    [Fact]
+    public async Task Retention_PurgesGooglePendingAtExpiry_NotAfterGrace()
+    {
+        // Master auth 2026-12-22: pending Google rows hold a provider
+        // subject/email snapshot and carry no replay signal, so they
+        // purge at expiry — not expiry + 1d grace like token rows.
+        var now = new DateTime(2026, 10, 9, 12, 0, 0, DateTimeKind.Utc);
+        var time = new FixedTimeProvider(new DateTimeOffset(now));
+        var path = Path.Combine(Path.GetTempPath(),
+            $"corekit_retention_pending_{Guid.NewGuid():N}.db");
+        var expiredId = Guid.NewGuid();   // expired 1h ago: purged now
+        var liveId = Guid.NewGuid();      // expires in 5m: kept
+
+        PendingExternalRegistration Pending(Guid id, DateTime expires) => new()
+        {
+            Id = id,
+            Kind = PendingExternalKinds.Complete,
+            Provider = "google",
+            Intent = "register",
+            ProviderSubject = "sub-" + id.ToString("N"),
+            Email = "pending@example.com",
+            NormalizedEmail = IdentityNormalizer.NormalizeEmail("pending@example.com"),
+            CreatedAtUtc = expires.AddMinutes(-15),
+            ExpiresAtUtc = expires
+        };
+
+        var services = new ServiceCollection();
+        services.AddDbContext<IdentityDbContext>(o =>
+            o.UseSqlite($"Data Source={path};Foreign Keys=True"));
+        await using var provider = services.BuildServiceProvider();
+        var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+
+        using (var scope = scopes.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.PendingExternalRegistrations.AddRange(
+                Pending(expiredId, now.AddHours(-1)),
+                Pending(liveId, now.AddMinutes(5)));
+            await db.SaveChangesAsync();
+        }
+
+        var retention = new IdentityTokenRetentionService(
+            scopes, time, NullLogger<IdentityTokenRetentionService>.Instance,
+            Options.Create(new JwtOptions { RefreshTokenAbsoluteDays = 90 }));
+        await retention.StartAsync(CancellationToken.None);
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            List<Guid> remaining = new();
+            while (DateTime.UtcNow < deadline)
+            {
+                using var scope = scopes.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
+                remaining = await db.PendingExternalRegistrations.AsNoTracking()
+                    .Select(t => t.Id).ToListAsync();
+                if (!remaining.Contains(expiredId))
+                    break;
+                await Task.Delay(100);
+            }
+            Assert.DoesNotContain(expiredId, remaining);
+            Assert.Contains(liveId, remaining);
+        }
+        finally
+        {
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await retention.StopAsync(stop.Token);
+            retention.Dispose();
+            try { File.Delete(path); } catch { /* best effort */ }
+        }
+    }
 }

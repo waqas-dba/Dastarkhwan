@@ -30,6 +30,14 @@ public sealed record PlatformAuthResponse(string? AccessToken, DateTime? Expires
     /// persistence mode, for the cookie layer. Never serialized.</summary>
     [JsonIgnore]
     public bool RefreshPersistent { get; init; } = true;
+
+    /// <summary>MFA enrollment only (defect D, master auth 2026-12-22):
+    /// the base32 TOTP secret as an explicit manual-entry key, so the
+    /// setup screen can show/copy it for authenticator apps that cannot
+    /// scan the QR (EnrollmentUri) without parsing the secret back out
+    /// of the URI. Same secret, same one-time disclosure moment as
+    /// EnrollmentUri; null on every other response. Never logged.</summary>
+    public string? ManualEntryKey { get; init; }
 }
 
 /// <summary>

@@ -109,11 +109,16 @@ public sealed class IdentityTokenRetentionService : BackgroundService
                 .Where(t => (t.UsedAt != null || t.RevokedAt != null)
                     && t.ExpiresAt < cutoff)
                 .ExecuteDeleteAsync(ct);
-            // Google sign-in pending state: minutes-lived, single-use;
-            // expired/consumed rows past the grace are purged so no
-            // provider subject/email snapshot lingers.
+            // Google sign-in pending state: minutes-lived, single-use.
+            // Purged at expiry, NOT expiry + grace (master auth
+            // 2026-12-22): unlike revoked refresh rows these carry no
+            // replay signal worth keeping — a consumed/expired state
+            // simply fails lookup — while the complete kind holds a
+            // provider subject/email/name snapshot that must not linger
+            // an extra day.
+            var nowUtc = _time.GetUtcNow().UtcDateTime;
             await db.PendingExternalRegistrations
-                .Where(t => t.ExpiresAtUtc < cutoff)
+                .Where(t => t.ExpiresAtUtc < nowUtc)
                 .ExecuteDeleteAsync(ct);
         }
 

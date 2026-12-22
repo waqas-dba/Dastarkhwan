@@ -246,7 +246,7 @@ public sealed class RememberMeTests : IDisposable
             new PlatformAuthRequest(StaffEmail, StaffPassword, RememberMe: true)));
         var rotated = ResultAssert.Ok(await CreatePlatformAuthService().RefreshAsync(login.RefreshToken));
 
-        _env.Time.Advance(TimeSpan.FromSeconds(11));
+        _env.Time.Advance(TimeSpan.FromSeconds(31)); // beyond the 30s grace (B-6)
         ResultAssert.Fails(await CreatePlatformAuthService().RefreshAsync(login.RefreshToken),
             IdentityErrorKind.Unauthorized, "auth.invalid_refresh_token");
         ResultAssert.Fails(await CreatePlatformAuthService().RefreshAsync(rotated.RefreshToken),

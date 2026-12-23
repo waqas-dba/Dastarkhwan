@@ -872,6 +872,67 @@ public sealed class CredentialVersionTests : IDisposable
     }
 
     [Fact]
+    public async Task ConfirmEmail_ExpiredToken_IsRejectedWithoutConfirming()
+    {
+        using var seed = _env.NewContext();
+        var rawToken = "raw-expired-verify-token";
+
+        await seed.Users
+            .Where(u => u.Id == _env.StaffUserId)
+            .ExecuteUpdateAsync(s => s.SetProperty(u => u.EmailConfirmed, false));
+
+        seed.EmailVerificationTokens.Add(new EmailVerificationToken
+        {
+            Id = Guid.NewGuid(),
+            UserId = _env.StaffUserId,
+            TokenHash = OpaqueToken.Hash(rawToken),
+            NormalizedEmail = IdentityNormalizer.NormalizeEmail(StaffEmail),
+            CreatedAt = _env.Time.GetUtcNow().UtcDateTime.AddHours(-25),
+            ExpiresAt = _env.Time.GetUtcNow().UtcDateTime.AddMinutes(-1)
+        });
+        await seed.SaveChangesAsync();
+
+        var result = await CreateEmailVerificationService().VerifyAsync(new VerifyEmailRequest { Token = rawToken });
+
+        ResultAssert.Fails(result, IdentityErrorKind.Validation, "email.invalid_verification_token");
+        var user = await ReadUserAsync();
+        Assert.False(user.EmailConfirmed);
+        var token = await _env.NewContext().EmailVerificationTokens.AsNoTracking()
+            .SingleAsync(t => t.TokenHash == OpaqueToken.Hash(rawToken));
+        Assert.Null(token.UsedAt);
+    }
+
+    [Fact]
+    public async Task ConfirmEmail_UsedToken_CannotBeReused()
+    {
+        using var seed = _env.NewContext();
+        var rawToken = "raw-single-use-verify-token";
+
+        await seed.Users
+            .Where(u => u.Id == _env.StaffUserId)
+            .ExecuteUpdateAsync(s => s.SetProperty(u => u.EmailConfirmed, false));
+
+        seed.EmailVerificationTokens.Add(new EmailVerificationToken
+        {
+            Id = Guid.NewGuid(),
+            UserId = _env.StaffUserId,
+            TokenHash = OpaqueToken.Hash(rawToken),
+            NormalizedEmail = IdentityNormalizer.NormalizeEmail(StaffEmail),
+            CreatedAt = _env.Time.GetUtcNow().UtcDateTime,
+            ExpiresAt = _env.Time.GetUtcNow().UtcDateTime.AddHours(24)
+        });
+        await seed.SaveChangesAsync();
+
+        ResultAssert.Ok(await CreateEmailVerificationService().VerifyAsync(new VerifyEmailRequest { Token = rawToken }));
+        var replay = await CreateEmailVerificationService().VerifyAsync(new VerifyEmailRequest { Token = rawToken });
+
+        ResultAssert.Fails(replay, IdentityErrorKind.Validation, "email.invalid_verification_token");
+        var token = await _env.NewContext().EmailVerificationTokens.AsNoTracking()
+            .SingleAsync(t => t.TokenHash == OpaqueToken.Hash(rawToken));
+        Assert.NotNull(token.UsedAt);
+    }
+
+    [Fact]
     public async Task ConfirmEmail_MatchingToken_ConfirmsWithoutVersionBumpOrSessionRevocation()
     {
         using var seed = _env.NewContext();

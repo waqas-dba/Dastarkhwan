@@ -53,9 +53,17 @@ public sealed class SmtpEmailSender : IIdentityEmailSender
 
         using var client = new SmtpClient(_options.Host, _options.Port)
         {
-            Credentials = new NetworkCredential(_options.Username, _options.Password),
             EnableSsl = _options.EnableSsl
         };
+
+        // Local development sinks (Mailpit) accept unauthenticated mail.
+        // An empty NetworkCredential would make SmtpClient attempt an AUTH
+        // exchange, so only set credentials when one is configured (the
+        // production SMTP path always supplies both).
+        if (!string.IsNullOrEmpty(_options.Username) || !string.IsNullOrEmpty(_options.Password))
+        {
+            client.Credentials = new NetworkCredential(_options.Username, _options.Password);
+        }
 
         try
         {

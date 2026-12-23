@@ -185,4 +185,27 @@ public sealed class CentralizedConfigurationTests
             ("Email:Provider", "Console"),
             ("Email:BaseUrl", "http://localhost:5000"));
     }
+
+    [Fact]
+    public void Email_mailpit_values_pass_in_development_but_never_outside_development()
+    {
+        // The Mailpit sink is credential-less and TLS-less. Development
+        // accepts it; the very same values must never satisfy the
+        // production SMTP posture (provider-conditional credentials).
+        ValidateEmail(true,
+            ("Email:Provider", "Smtp"),
+            ("Email:BaseUrl", "http://localhost:5173"),
+            ("Email:Smtp:Host", "127.0.0.1"),
+            ("Email:Smtp:Port", "1025"),
+            ("Email:Smtp:EnableSsl", "false"),
+            ("Email:Smtp:FromEmail", "noreply@dastarkhwan.local"));
+
+        Assert.Throws<OptionsValidationException>(() => ValidateEmail(false,
+            ("Email:Provider", "Smtp"),
+            ("Email:BaseUrl", "https://app.dastarkhwan.pk"),
+            ("Email:Smtp:Host", "127.0.0.1"),
+            ("Email:Smtp:Port", "1025"),
+            ("Email:Smtp:EnableSsl", "false"),
+            ("Email:Smtp:FromEmail", "noreply@dastarkhwan.local")));
+    }
 }

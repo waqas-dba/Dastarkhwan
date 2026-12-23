@@ -120,11 +120,8 @@ public sealed class AuthAuditTrailTests : IDisposable
         Assert.Null(row.AttemptedIdentifier);
     }
 
-    [Fact]
-    public async Task PasswordResetCompletion_PersistsPasswordResetCompleted()
-    {
-        var protector = new PasswordResetTokenProtector("audit-trail-test-signing-key-0123456789abcdef");
-        var service = new PasswordResetService(
+    private PasswordResetService NewPasswordResetService(PasswordResetTokenProtector protector) =>
+        new(
             _env.UserRepository,
             new UserLockoutRepository(_env.Db),
             _env.Hasher,
@@ -137,6 +134,12 @@ public sealed class AuthAuditTrailTests : IDisposable
             audit: _env.AuditRecorder,
             forgotValidator: new ForgotPasswordRequestValidator(),
             resetValidator: new ResetPasswordRequestValidator());
+
+    [Fact]
+    public async Task PasswordResetCompletion_PersistsPasswordResetCompleted()
+    {
+        var protector = new PasswordResetTokenProtector("audit-trail-test-signing-key-0123456789abcdef");
+        var service = NewPasswordResetService(protector);
 
         var owner = await _env.UserRepository.FindByIdAsync(_env.OwnerUserId);
         Assert.NotNull(owner);
@@ -153,6 +156,58 @@ public sealed class AuthAuditTrailTests : IDisposable
         Assert.Equal(IdentityAuditEventTypes.PasswordResetCompleted, row.EventType);
         Assert.Equal(_env.OwnerUserId, row.UserId);
         Assert.Null(row.AttemptedIdentifier);
+    }
+
+    [Fact]
+    public async Task PasswordResetExpiredToken_IsRejected()
+    {
+        var protector = new PasswordResetTokenProtector("audit-trail-test-signing-key-0123456789abcdef");
+        var service = NewPasswordResetService(protector);
+
+        var owner = await _env.UserRepository.FindByIdAsync(_env.OwnerUserId);
+        Assert.NotNull(owner);
+        var token = protector.Create(owner!, _env.Time.GetUtcNow().UtcDateTime.AddMinutes(-1));
+
+        var result = await service.ResetAsync(new ResetPasswordRequest
+        {
+            Token = token,
+            NewPassword = "ResetNewPass123!"
+        });
+
+        Assert.True(result.IsFailure);
+        Assert.Equal("auth.invalid_reset_token", result.Error!.Code);
+        Assert.Empty(await AuditRowsAsync());
+    }
+
+    [Fact]
+    public async Task PasswordResetToken_CannotBeReusedAfterASuccessfulReset()
+    {
+        var protector = new PasswordResetTokenProtector("audit-trail-test-signing-key-0123456789abcdef");
+        var service = NewPasswordResetService(protector);
+
+        var owner = await _env.UserRepository.FindByIdAsync(_env.OwnerUserId);
+        Assert.NotNull(owner);
+        var token = protector.Create(owner!, _env.Time.GetUtcNow().UtcDateTime.AddMinutes(30));
+
+        var first = await service.ResetAsync(new ResetPasswordRequest
+        {
+            Token = token,
+            NewPassword = "ResetNewPass123!"
+        });
+        Assert.True(first.IsSuccess, first.Error?.Message);
+
+        // The protector's MAC covers the security version and password
+        // hash, so the same link is dead once the reset has committed.
+        var replay = await service.ResetAsync(new ResetPasswordRequest
+        {
+            Token = token,
+            NewPassword = "AnotherReset456!"
+        });
+
+        Assert.True(replay.IsFailure);
+        Assert.Equal("auth.invalid_reset_token", replay.Error!.Code);
+        var row = Assert.Single(await AuditRowsAsync());
+        Assert.Equal(IdentityAuditEventTypes.PasswordResetCompleted, row.EventType);
     }
 
     [Fact]

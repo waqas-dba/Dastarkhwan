@@ -229,6 +229,11 @@ public sealed class WebHttpHost : IAsyncDisposable
         ["Identity:RateLimit:PermitLimit"] = "100",
         ["Identity:CookieSession:CrossSite"] = "false",
         ["Identity:CookieSession:RequireSecure"] = "false",
+        // Mailpit is the developer's Development email sink
+        // (appsettings.Development.example.json). The harness asserts the
+        // Console posture (tokens land in DevEmailInbox), so it pins the
+        // provider instead of inheriting a local Mailpit setting.
+        ["Email:Provider"] = "Console",
         ["RateLimiting:TenantWritePermitLimit"] = "1000",
         ["Media:StoragePath"] = Path.Combine(directory, "media"),
         ["Logging:LogLevel:Default"] = "Warning",

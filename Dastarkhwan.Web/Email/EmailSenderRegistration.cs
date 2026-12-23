@@ -50,7 +50,11 @@ public static class EmailSenderRegistration
 
             return (env.IsDevelopment(), options.Provider.ToLowerInvariant()) switch
             {
-                // Development: always use Console (logs tokens for easy testing)
+                // Development: an explicit Smtp provider is the local Mailpit
+                // sink (127.0.0.1:1025, no auth, no TLS) so real emails can be
+                // inspected in the Mailpit web inbox. Anything else keeps the
+                // Console sender (logs tokens for easy testing) as the default.
+                (true, "smtp") => CreateDevelopmentSmtpSender(sp),
                 (true, _) => new ConsoleEmailSender(
                     loggerFactory.CreateLogger<ConsoleEmailSender>(),
                     sp.GetRequiredService<DevEmailInbox>(),
@@ -70,6 +74,25 @@ public static class EmailSenderRegistration
         });
 
         return services;
+    }
+
+    /// <summary>
+    /// Development-only SMTP transport for the local Mailpit sink.
+    /// Unlike production SMTP it needs no credentials: Mailpit accepts
+    /// unauthenticated mail on loopback. Reachable only from the
+    /// Development branch above, so production credential requirements
+    /// (<see cref="CreateSmtpSender"/>) are unchanged.
+    /// </summary>
+    private static IIdentityEmailSender CreateDevelopmentSmtpSender(IServiceProvider sp)
+    {
+        var options = sp.GetRequiredService<IOptions<EmailOptions>>().Value;
+        if (string.IsNullOrWhiteSpace(options.Smtp.Host) ||
+            string.IsNullOrWhiteSpace(options.Smtp.FromEmail))
+        {
+            throw new InvalidOperationException(
+                "Email:Smtp in Development requires Host and FromEmail (the local Mailpit sink needs no credentials).");
+        }
+        return ActivatorUtilities.CreateInstance<SmtpEmailSender>(sp);
     }
 
     private static IIdentityEmailSender CreateSmtpSender(IServiceProvider sp)

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using CoreKit.Identity.Interfaces;
 using Dastarkhwan.EmailTemplates;
 using Dastarkhwan.Web.Email;
@@ -81,20 +82,15 @@ public sealed class EmailSenderPostureTests
 
     [Theory]
     [InlineData("Console")]
-    // Development always uses the Console sender, whatever provider is
-    // configured — a real provider can only be exercised outside
-    // Development (DEVELOPMENT_SETUP.md says the same).
-    [InlineData("Smtp")]
+    // Development without an explicit Smtp provider keeps the Console
+    // sender. An explicit Smtp provider in Development is the Mailpit
+    // sink instead (see Development_smtp_provider_resolves_the_smtp_sender).
     public async Task Development_registration_logs_the_full_clickable_links(string provider)
     {
         var logs = new CapturingLoggerProvider();
         using var services = BuildProvider(Environments.Development, logs,
             ("Email:Provider", provider),
-            ("Email:BaseUrl", "http://localhost:5173"),
-            // Non-placeholder, so options validation passes for the Smtp
-            // case; Development still resolves the Console sender.
-            ("Email:Smtp:Host", "smtp.dastarkhwan.pk"),
-            ("Email:Smtp:FromEmail", "no-reply@dastarkhwan.pk"));
+            ("Email:BaseUrl", "http://localhost:5173"));
         using var scope = services.CreateScope();
         var sender = scope.ServiceProvider.GetRequiredService<IIdentityEmailSender>();
         Assert.IsType<ConsoleEmailSender>(sender);
@@ -109,6 +105,207 @@ public sealed class EmailSenderPostureTests
             m.Contains("Link    : http://localhost:5173/verify-email?token=dev-verify-token"));
         Assert.Contains(logs.Messages, m =>
             m.Contains("Link    : http://localhost:5173/reset-password?token=dev-reset-token"));
+    }
+
+    [Fact]
+    public void Development_smtp_provider_resolves_the_smtp_sender()
+    {
+        var logs = new CapturingLoggerProvider();
+        using var services = BuildProvider(Environments.Development, logs,
+            ("Email:Provider", "Smtp"),
+            ("Email:BaseUrl", "http://localhost:5173"),
+            ("Email:Smtp:Host", "127.0.0.1"),
+            ("Email:Smtp:Port", "1025"),
+            ("Email:Smtp:EnableSsl", "false"),
+            ("Email:Smtp:FromEmail", "noreply@dastarkhwan.local"));
+        using var scope = services.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<IIdentityEmailSender>();
+        Assert.IsType<SmtpEmailSender>(sender);
+        Assert.IsNotType<ConsoleEmailSender>(sender);
+    }
+
+    [Fact]
+    public void Development_smtp_provider_without_host_or_from_refuses()
+    {
+        // Mailpit needs no credentials, but Host and FromEmail are still
+        // required; a half-configured dev SMTP posture fails fast instead
+        // of silently dropping mail. (The default Smtp FromEmail is the
+        // placeholder noreply@example.com, which options validation
+        // already refuses.)
+        var logs = new CapturingLoggerProvider();
+        using var services = BuildProvider(Environments.Development, logs,
+            ("Email:Provider", "Smtp"),
+            ("Email:BaseUrl", "http://localhost:5173"));
+        using var scope = services.CreateScope();
+        Assert.Throws<OptionsValidationException>(() =>
+            scope.ServiceProvider.GetRequiredService<IIdentityEmailSender>());
+    }
+
+    [Fact]
+    public void Production_smtp_provider_still_resolves_the_smtp_sender_with_credentials()
+    {
+        var logs = new CapturingLoggerProvider();
+        using var services = BuildProvider(Environments.Production, logs,
+            ("Email:Provider", "Smtp"),
+            ("Email:BaseUrl", "https://app.dastarkhwan.pk"),
+            ("Email:Smtp:Host", "smtp.dastarkhwan.pk"),
+            ("Email:Smtp:Port", "587"),
+            ("Email:Smtp:Username", "smtp-user"),
+            ("Email:Smtp:Password", "smtp-password"),
+            ("Email:Smtp:FromEmail", "noreply@dastarkhwan.pk"));
+        using var scope = services.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<IIdentityEmailSender>();
+        Assert.IsType<SmtpEmailSender>(sender);
+    }
+
+    [Fact]
+    public void Mailpit_smtp_configuration_binds_to_the_existing_options()
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Email:Provider"] = "Smtp",
+                ["Email:BaseUrl"] = "http://localhost:5173",
+                ["Email:Smtp:Host"] = "127.0.0.1",
+                ["Email:Smtp:Port"] = "1025",
+                ["Email:Smtp:Username"] = "",
+                ["Email:Smtp:Password"] = "",
+                ["Email:Smtp:EnableSsl"] = "false",
+                ["Email:Smtp:FromEmail"] = "noreply@dastarkhwan.local",
+                ["Email:Smtp:FromName"] = "Dastarkhwan (dev)",
+            })
+            .Build();
+
+        var options = config.GetSection(EmailOptions.SectionName).Get<EmailOptions>();
+
+        Assert.NotNull(options);
+        Assert.Equal("Smtp", options.Provider);
+        Assert.Equal("127.0.0.1", options.Smtp.Host);
+        Assert.Equal(1025, options.Smtp.Port);
+        Assert.False(options.Smtp.EnableSsl);
+        Assert.Equal("noreply@dastarkhwan.local", options.Smtp.FromEmail);
+    }
+
+    /// <summary>
+    /// Opt-in integration check against a REAL Mailpit instance (not a
+    /// mock): run with <c>$env:MAILPIT_INTEGRATION=1</c> while
+    /// <c>dastarkhwan-mailpit</c> is up. Without the variable it is a
+    /// no-op so the normal test run has no external dependency.
+    /// </summary>
+    [Fact]
+    [Trait("Category", "MailpitIntegration")]
+    public async Task Mailpit_receives_verification_and_reset_mail_through_the_development_sender()
+    {
+        if (Environment.GetEnvironmentVariable("MAILPIT_INTEGRATION") != "1")
+            return;
+
+        var logs = new CapturingLoggerProvider();
+        using var services = BuildProvider(Environments.Development, logs,
+            ("Email:Provider", "Smtp"),
+            ("Email:BaseUrl", "http://localhost:5173"),
+            ("Email:Smtp:Host", "127.0.0.1"),
+            ("Email:Smtp:Port", "1025"),
+            ("Email:Smtp:EnableSsl", "false"),
+            ("Email:Smtp:FromEmail", "noreply@dastarkhwan.local"));
+        using var scope = services.CreateScope();
+        var sender = scope.ServiceProvider.GetRequiredService<IIdentityEmailSender>();
+        Assert.IsType<SmtpEmailSender>(sender);
+
+        var recipient = $"mailpit-{Guid.NewGuid():N}@test.local";
+        var expires = DateTime.UtcNow.AddHours(1);
+        await sender.SendEmailVerificationAsync(
+            new EmailVerificationMessage(Guid.NewGuid(), recipient, null, "it-verify-token", expires));
+        await sender.SendPasswordResetAsync(
+            new PasswordResetMessage(Guid.NewGuid(), recipient, null, "it-reset-token", expires));
+
+        using var http = new HttpClient { BaseAddress = new Uri("http://127.0.0.1:8025") };
+        var query = Uri.EscapeDataString($"to:{recipient}");
+        // Mailpit's to: filter is prefix/token based, so exact recipient
+        // matching is done client-side (the address is unique per run).
+        static List<JsonElement> ForRecipient(JsonDocument list, string recipient) =>
+            list.RootElement.GetProperty("messages").EnumerateArray()
+                .Where(m => m.GetProperty("To").EnumerateArray()
+                    .Any(t => t.GetProperty("Address").GetString() == recipient))
+                .ToList();
+
+        JsonDocument? list = null;
+        List<JsonElement> messages = [];
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline)
+        {
+            list = JsonDocument.Parse(await http.GetStringAsync($"/api/v1/messages?query={query}"));
+            messages = ForRecipient(list, recipient);
+            if (messages.Count >= 2)
+                break;
+            list.Dispose();
+            list = null;
+            await Task.Delay(500);
+        }
+
+        Assert.NotNull(list);
+        using (list)
+        {
+            Assert.Equal(2, messages.Count);
+            var subjects = messages.Select(m => m.GetProperty("Subject").GetString()).ToList();
+            Assert.Contains("Verify your email address", subjects);
+            Assert.Contains("Reset your password", subjects);
+
+            foreach (var message in messages)
+            {
+                var id = message.GetProperty("ID").GetString();
+                using var detail = JsonDocument.Parse(
+                    await http.GetStringAsync($"/api/v1/message/{id}"));
+                var subject = detail.RootElement.GetProperty("Subject").GetString();
+                var body = (detail.RootElement.GetProperty("Text").GetString() ?? string.Empty)
+                    + (detail.RootElement.GetProperty("HTML").GetString() ?? string.Empty);
+
+                if (subject == "Verify your email address")
+                    Assert.Contains("http://localhost:5173/verify-email?token=it-verify-token", body);
+                else
+                    Assert.Contains("http://localhost:5173/reset-password?token=it-reset-token", body);
+            }
+        }
+
+        // Delivery failures stay observable, but the dev sender's success
+        // log carries no token or link.
+        Assert.Contains(logs.Messages, m => m.Contains("Email sent to user"));
+        Assert.All(logs.Messages, m =>
+        {
+            Assert.DoesNotContain("it-verify-token", m);
+            Assert.DoesNotContain("it-reset-token", m);
+        });
+    }
+
+    [Fact]
+    public async Task Smtp_sender_failure_is_thrown_and_logged_without_token_or_recipient()
+    {
+        var logs = new CapturingLoggerProvider();
+        var options = Options.Create(new EmailOptions
+        {
+            Provider = "Smtp",
+            BaseUrl = "http://localhost:5173",
+            Smtp = new SmtpOptions
+            {
+                Host = "127.0.0.1",
+                Port = 1, // nothing listens here: connection refused
+                EnableSsl = false,
+                FromEmail = "noreply@dastarkhwan.local",
+            },
+        });
+        var sender = new SmtpEmailSender(
+            new LoggerFactory([logs]).CreateLogger<SmtpEmailSender>(), options, new EchoRenderer());
+
+        var expires = DateTime.UtcNow.AddHours(1);
+        await Assert.ThrowsAnyAsync<Exception>(() => sender.SendEmailVerificationAsync(
+            new EmailVerificationMessage(Guid.NewGuid(), "owner@test.local", null, "failure-token", expires)));
+
+        Assert.Contains(logs.Messages, m => m.Contains("Failed to send email"));
+        Assert.All(logs.Messages, m =>
+        {
+            Assert.DoesNotContain("failure-token", m);
+            Assert.DoesNotContain("owner@test.local", m);
+            Assert.DoesNotContain("verify-email", m);
+        });
     }
 
     [Fact]

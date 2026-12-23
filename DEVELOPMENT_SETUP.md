@@ -64,19 +64,37 @@ dotnet user-secrets set "Identity:Seed:AdminMobile" "<+92...>" --project Dastark
 dotnet user-secrets set "Identity:Seed:AdminPassword" "<dev-only>" --project Dastarkhwan.Web
 ```
 
-Email in Development is always the Console sender — a configured
-real provider is not used in Development (`Console` is
-Development-only and invalid elsewhere — outside Development it
-refuses startup). There is no
-mailbox: verification and password-reset "emails" are printed to the
-**backend console** as a `DEV ONLY EMAIL (not sent)` block. To verify
-a dev account: register in the frontend, switch to the backend
-console window, copy the full `Link :` line from that block
-(`http://localhost:5173/verify-email?token=...`, built on
-`Email:BaseUrl`), and open it in the browser. Password reset works
-the same way (`/reset-password?token=...`). The full token appears in
-that log block **only** in Development; outside Development the real
-provider senders never log the token, the link, or the recipient.
+### Email in Development: Mailpit (or the console fallback)
+
+Local development email normally goes to **Mailpit**, a local SMTP sink
+with a web inbox:
+
+- Start it: `docker start dastarkhwan-mailpit`
+  (first time only: `docker run -d --name dastarkhwan-mailpit --restart unless-stopped -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit:latest`)
+- Inbox: `http://localhost:8025`
+- SMTP: `127.0.0.1:1025` (IPv4 loopback), no authentication, no TLS
+- Both ports are published on loopback only; never expose them publicly.
+
+Copy `appsettings.Development.example.json` to
+`appsettings.Development.json` (gitignored) to get the Mailpit `Email`
+block (`Provider: Smtp`, `Smtp:Host 127.0.0.1`, `Port 1025`,
+`EnableSsl false`, empty credentials). Mailpit needs no credentials, but
+`Email:Smtp:FromEmail` is still required; a half-configured SMTP posture
+fails fast at startup. Production is unaffected: outside Development the
+Smtp provider still requires the full credential set, and the shipped
+`appsettings.json`/`appsettings.Production.json` never point at Mailpit.
+
+With `Email:Provider=Console` (the shipped default, and the fallback when
+Mailpit is not configured) there is no mailbox: verification and
+password-reset "emails" are printed to the **backend console** as a
+`DEV ONLY EMAIL (not sent)` block. To verify a dev account either way:
+register in the frontend, then open the link from the Mailpit inbox (or
+copy the full `Link :` line from the console block) —
+`http://localhost:5173/verify-email?token=...` built on `Email:BaseUrl`.
+Password reset works the same way (`/reset-password?token=...`). Tokens
+appear in the dev mailbox/console **only** in Development; outside
+Development the real provider senders never log the token, the link, or
+the recipient.
 
 Automated tests may instead opt in to the Development-only token
 endpoints: set `Dev__EnableTokenEndpoints=true` (environment variable;
@@ -92,7 +110,8 @@ To exercise a real provider (Smtp/SendGrid/Mailgun), run a
 non-Development environment (e.g. `Staging`) with `Email:Provider`,
 that provider's credentials, and an `https` `Email:BaseUrl`;
 provider-conditional credential validation then fails fast at
-startup if anything is missing.
+startup if anything is missing. (The credential-less Mailpit sink
+above is the Development-only exception.)
 
 ### Firebase / FCM in Development
 

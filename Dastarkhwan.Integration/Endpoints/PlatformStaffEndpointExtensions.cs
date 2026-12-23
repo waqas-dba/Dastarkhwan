@@ -53,7 +53,12 @@ public static class PlatformStaffEndpointExtensions
         bool MustChangePassword, bool IsPlatformMember);
     /// <summary>What still has to happen before this person can sign in
     /// to the platform portal, in plain words for the done screen —
-    /// the honest replacement for the old bare "User created."</summary>
+    /// the honest replacement for the old bare "User created."
+    /// VerificationEmailSent keeps its wire name for contract
+    /// compatibility; its meaning is "the verification email was
+    /// accepted by the durable queue" (final auth review 2026-12-23,
+    /// M2) — queued, not sent and not delivered, which is the
+    /// strongest truth available at create time.</summary>
     public sealed record PlatformStaffNextSteps(
         bool EmailVerificationRequired, bool VerificationEmailSent,
         bool MustChangePassword, bool MfaEnrolled,
@@ -239,6 +244,7 @@ public static class PlatformStaffEndpointExtensions
 
         Guid userId;
         var createdAccount = false;
+        var createdVerificationQueued = false;
         PlatformStaffUserSummary? summary = null;
         if (byEmail is not null)
         {
@@ -285,6 +291,9 @@ public static class PlatformStaffEndpointExtensions
                 return FromIdentityError(created.Error!);
             userId = created.Value.Id;
             createdAccount = true;
+            // M2: the actual queued outcome from UserService, never
+            // assumed — a swallowed queue failure must surface here.
+            createdVerificationQueued = created.Value.VerificationEmailQueued ?? false;
         }
 
         // Provenance is established above (just-created account, or the
@@ -318,13 +327,15 @@ public static class PlatformStaffEndpointExtensions
         summary = (await directory.GetSummariesAsync(new[] { userId }, ct))
             .GetValueOrDefault(userId) ?? summary;
 
-        // Verification mail: a just-created account already has one
-        // queued by UserService.CreateAsync (T4-01); a rolled-forward
-        // unconfirmed account gets an explicit re-send here.
+        // Verification mail: a just-created account's mail was queued
+        // (or not) by UserService.CreateAsync (T4-01) and the outcome
+        // is propagated on its DTO (M2); a rolled-forward unconfirmed
+        // account gets an explicit re-send here. Either way the flag
+        // means queued, never sent/delivered.
         var verificationRequired = summary is { EmailConfirmed: false };
         var verificationSent = false;
         if (verificationRequired && createdAccount)
-            verificationSent = true;
+            verificationSent = createdVerificationQueued;
         else if (verificationRequired)
         {
             try
@@ -340,9 +351,11 @@ public static class PlatformStaffEndpointExtensions
         var messages = new List<string>();
         if (verificationRequired)
             messages.Add(verificationSent
-                ? "A verification email has been sent. They must verify their email before signing in."
-                : "Their email is not verified and the verification email could not be sent. " +
-                  "Ask them to use resend-verification on the sign-in page.");
+                ? "A verification email is on its way. They must verify their email before " +
+                  "signing in. If it does not arrive, ask them to use resend-verification " +
+                  "on the sign-in page."
+                : "Their email is not verified and the verification email could not be " +
+                  "queued just now. Ask them to use resend-verification on the sign-in page.");
         if (summary is { MustChangePassword: true })
             messages.Add("They must change the password you set when they first sign in.");
         if (summary is { MfaEnrolled: false })

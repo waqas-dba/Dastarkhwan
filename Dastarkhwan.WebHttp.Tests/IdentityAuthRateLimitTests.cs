@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Xunit;
 
 namespace Dastarkhwan.WebHttp.Tests;
@@ -47,6 +48,46 @@ public sealed class IdentityAuthRateLimitTests : IAsyncLifetime
 
         Assert.All(statuses.Take(10), s => Assert.Equal(HttpStatusCode.Unauthorized, s));
         Assert.Equal(HttpStatusCode.TooManyRequests, statuses[10]);
+    }
+
+    /// <summary>
+    /// M4 (final auth review 2026-12-23): the 429 contract itself —
+    /// canonical envelope with errorCode "rate_limited" plus a
+    /// Retry-After header (seconds, within the 60s window) — pinned
+    /// on a credential endpoint, so a middleware reorder cannot
+    /// silently break either half while status-only tests stay
+    /// green. Unexecuted in the sandbox (no dotnet); CI/owner run
+    /// is the first verdict.
+    /// </summary>
+    [Fact]
+    public async Task The_429_carries_the_rate_limited_envelope_and_retry_after()
+    {
+        HttpResponseMessage? rejected = null;
+        for (var i = 0; i < 11; i++)
+        {
+            rejected?.Dispose();
+            rejected = await _host.Client.PostAsJsonAsync(
+                "/identity/auth/login",
+                new { email = "webhttp.ratelimit@example.com", password = "Wrong!Password-2026" });
+        }
+
+        using (rejected)
+        {
+            Assert.Equal(HttpStatusCode.TooManyRequests, rejected!.StatusCode);
+
+            Assert.True(rejected.Headers.TryGetValues("Retry-After", out var retryAfterValues),
+                "429 response carries no Retry-After header.");
+            var retryAfter = Assert.Single(retryAfterValues);
+            Assert.True(int.TryParse(retryAfter, out var retryAfterSeconds),
+                $"Retry-After '{retryAfter}' is not whole seconds.");
+            Assert.InRange(retryAfterSeconds, 1, 60);
+
+            using var doc = JsonDocument.Parse(
+                await rejected.Content.ReadAsStringAsync());
+            Assert.Equal(429, doc.RootElement.GetProperty("status").GetInt32());
+            Assert.Equal("rate_limited",
+                doc.RootElement.GetProperty("errorCode").GetString());
+        }
     }
 
     /// <summary>

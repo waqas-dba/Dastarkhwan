@@ -167,11 +167,37 @@ $$;");
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
-            // NOTE: Down re-tightens PasswordHash to NOT NULL with an
-            // empty-string default. Only safe before any Google-only
-            // account exists; after that, downgrade needs an owner
-            // decision for those rows (never silently invent hashes).
+            // Refuse BEFORE dropping anything while a Google-only
+            // account exists (PasswordHash IS NULL): re-tightening
+            // the column to NOT NULL would otherwise have to invent
+            // a hash for those rows — the previous empty-string
+            // default silently wrote '' into them. Count only in
+            // the message; no account data in migration logs. The
+            // lock (held to the migration transaction's commit)
+            // stops a passwordless account being created between
+            // the count and the column change; the AlterColumn
+            // below also carries no default, so a NULL that somehow
+            // slipped through fails loud instead of being filled.
             // Policies drop with their tables.
+            migrationBuilder.Sql(
+                "LOCK TABLE identity.\"Identity_Users\" IN ACCESS EXCLUSIVE MODE;");
+            migrationBuilder.Sql(
+                """
+                DO $$
+                DECLARE
+                    passwordless_accounts integer;
+                BEGIN
+                    SELECT count(*) INTO passwordless_accounts
+                    FROM identity."Identity_Users"
+                    WHERE "PasswordHash" IS NULL;
+                    IF passwordless_accounts > 0 THEN
+                        RAISE EXCEPTION
+                            'GoogleSignIn Down refused: % account(s) have no password hash (Google-only accounts). Rolling back would have to invent a hash for them, so nothing has been dropped. Give those accounts a password or remove them (owner decision), then re-run the downgrade.',
+                            passwordless_accounts;
+                    END IF;
+                END $$;
+                """);
+
             migrationBuilder.DropTable(
                 name: "Identity_ExternalLogins",
                 schema: "identity");
@@ -187,7 +213,6 @@ $$;");
                 type: "character varying(500)",
                 maxLength: 500,
                 nullable: false,
-                defaultValue: "",
                 oldClrType: typeof(string),
                 oldType: "character varying(500)",
                 oldMaxLength: 500,

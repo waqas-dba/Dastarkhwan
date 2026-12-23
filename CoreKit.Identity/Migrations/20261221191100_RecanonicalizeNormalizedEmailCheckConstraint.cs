@@ -26,12 +26,64 @@ namespace CoreKit.Identity.Migrations
     /// constraint and the application normalizer stays the writer of
     /// record for them. trim() is space-only like btrim; the UPDATE
     /// below uses btrim to match 20261212133651 exactly.
+    ///
+    /// That space-only trim is also why a second preflight runs
+    /// first: IdentityNormalizer's .NET Trim() strips tab/newline/
+    /// etc. as well as spaces, so an ASCII Email stored with such
+    /// edge whitespace can carry a CORRECT NormalizedEmail that
+    /// upper(btrim(Email)) would rewrite to include the tab —
+    /// corrupting a working account into email-unreachable, with
+    /// the space-only check constraint then pinning the wrong
+    /// value. Refuse before touching data while such rows exist;
+    /// cleaning the stored Email is an owner decision. (The token
+    /// UPDATE below needs no such guard: a correct token value has
+    /// no edge whitespace at all, so upper(btrim(...)) is the
+    /// identity on it and can never corrupt a correct value.)
     /// </summary>
     public partial class RecanonicalizeNormalizedEmailCheckConstraint : Migration
     {
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
+            // Lock first (held to the migration transaction's
+            // commit; AddCheckConstraint below takes the same lock
+            // anyway) so a row inserted between the preflights and
+            // the UPDATEs cannot slip past them.
+            migrationBuilder.Sql(
+                "LOCK TABLE identity.\"Identity_Users\" IN ACCESS EXCLUSIVE MODE;");
+
+            // Preflight: refuse, with a clear message and no data
+            // touched, while an ASCII Email carries leading or
+            // trailing non-space whitespace (tab, newline, vertical
+            // tab, form feed, carriage return — the full ASCII set
+            // .NET Trim() strips; every other .NET-whitespace
+            // character is non-ASCII and already out of scope here).
+            // btrim("Email") strips spaces only, so it differs from
+            // btrim with the full set exactly when such whitespace
+            // is present at an edge. Spelling matters: PostgreSQL
+            // E'' strings do not recognise a backslash-v escape —
+            // it would be taken literally as the letter v and strip
+            // v's from addresses — so vertical tab is written as
+            // the unicode escape. Count only — addresses do not
+            // belong in migration logs.
+            migrationBuilder.Sql(
+                """
+                DO $$
+                DECLARE
+                    whitespace_rows integer;
+                BEGIN
+                    SELECT count(*) INTO whitespace_rows
+                    FROM identity."Identity_Users"
+                    WHERE octet_length("Email") = length("Email")
+                      AND btrim("Email") <> btrim("Email", E' \t\n\u000B\f\r');
+                    IF whitespace_rows > 0 THEN
+                        RAISE EXCEPTION
+                            'RecanonicalizeNormalizedEmailCheckConstraint refused: % account(s) have an ASCII Email with leading/trailing tab/newline/other non-space whitespace in identity."Identity_Users". The space-only trim used here would rewrite a correct NormalizedEmail to include that whitespace and make the account email-unreachable. Clean the stored Email values first (owner decision), then re-run this migration.',
+                            whitespace_rows;
+                    END IF;
+                END $$;
+                """);
+
             // Preflight: refuse, with a clear message and no data
             // touched, while case-variant duplicates exist. Count
             // only — addresses do not belong in migration logs.

@@ -64,14 +64,35 @@ dotnet user-secrets set "Identity:Seed:AdminMobile" "<+92...>" --project Dastark
 dotnet user-secrets set "Identity:Seed:AdminPassword" "<dev-only>" --project Dastarkhwan.Web
 ```
 
-Email in Development is the Console sender (`Email:Provider=Console`
-is Development-only and invalid elsewhere). To exercise a real
-provider locally, set `Email:Provider` plus that provider's
-credentials in User Secrets. Note the asymmetry: provider-conditional
-credential validation fails fast at startup OUTSIDE Development; in
-Development a real provider with missing credentials passes startup
-and fails at first send, so double-check the User Secrets values
-before blaming the provider.
+Email in Development is always the Console sender — a configured
+real provider is not used in Development (`Console` is
+Development-only and invalid elsewhere — outside Development it
+refuses startup). There is no
+mailbox: verification and password-reset "emails" are printed to the
+**backend console** as a `DEV ONLY EMAIL (not sent)` block. To verify
+a dev account: register in the frontend, switch to the backend
+console window, copy the full `Link :` line from that block
+(`http://localhost:5173/verify-email?token=...`, built on
+`Email:BaseUrl`), and open it in the browser. Password reset works
+the same way (`/reset-password?token=...`). The full token appears in
+that log block **only** in Development; outside Development the real
+provider senders never log the token, the link, or the recipient.
+
+Automated tests may instead opt in to the Development-only token
+endpoints: set `Dev__EnableTokenEndpoints=true` (environment variable;
+`Dev:EnableTokenEndpoints` in configuration) and call
+`GET /dev/verification-token?email=<email>` or
+`GET /dev/password-reset-token?email=<email>` from loopback. They are
+mapped only when the environment IsDevelopment AND that opt-in is
+true, answer loopback callers only, and do not exist outside
+Development. A human doing a manual retest does not need them — the
+console link above is the normal path.
+
+To exercise a real provider (Smtp/SendGrid/Mailgun), run a
+non-Development environment (e.g. `Staging`) with `Email:Provider`,
+that provider's credentials, and an `https` `Email:BaseUrl`;
+provider-conditional credential validation then fails fast at
+startup if anything is missing.
 
 ### Firebase / FCM in Development
 

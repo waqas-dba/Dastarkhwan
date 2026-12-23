@@ -216,10 +216,12 @@ public static class ServiceCollectionExtensions
                 "Identity:Captcha needs SecretKey, the public SiteKey, a Provider of turnstile/hcaptcha/recaptcha "
                 + "and an https VerifyUrl when Mode is not Off (B4: without the site key the client widget "
                 + "cannot render and the challenge is unanswerable).")
-            // D-146A: the client has no captcha widget yet; enabling Mode
-            // without one locks every login out (auth.captcha_required with
-            // no way to answer). Require the operator to assert the widget
-            // is deployed before startup will accept a non-Off mode.
+            // D-146A: the widget ships in the frontend (captcha-config
+            // driven), but enabling Mode before that client is deployed
+            // locks every login out (auth.captcha_required with no way
+            // to answer). Require the operator to assert the widget
+            // client is deployed before startup accepts a non-Off mode;
+            // incomplete captcha config refuses startup, never Off.
             .Validate(o => o.Mode == CaptchaMode.Off || o.ClientWidgetConfigured,
                 "Identity:Captcha Mode is not Off but ClientWidgetConfigured is false. "
                 + "Do not enable captcha until the client renders a captcha widget and sends captchaToken on login; "

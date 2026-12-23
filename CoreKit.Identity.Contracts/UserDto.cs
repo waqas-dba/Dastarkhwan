@@ -1,4 +1,5 @@
 using System;
+using System.Text.Json.Serialization;
 
 namespace CoreKit.Identity.Models;
 
@@ -38,6 +39,16 @@ public sealed class UserDto
     /// Populated on platform user administration reads; false elsewhere
     /// unless the composition supplied the membership check.</summary>
     public bool IsPlatformMember { get; set; }
+
+    /// <summary>Create-response only (final auth review 2026-12-23,
+    /// M2): whether the verification email for a just-created
+    /// admin-created account was actually accepted by the durable
+    /// queue. Queued is not sent and not delivered — it is the
+    /// strongest truth available at create time. Null (and omitted
+    /// from JSON) on every other read, where the question does not
+    /// apply; callers must not read null as either answer.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? VerificationEmailQueued { get; set; }
 
     public DateTime CreatedAt { get; set; }
 

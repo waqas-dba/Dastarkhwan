@@ -90,6 +90,12 @@ public sealed class PlatformStaffHttpTests : IAsyncLifetime
             Assert.True(next.GetProperty("mustChangePassword").GetBoolean());
             Assert.False(next.GetProperty("mfaEnrolled").GetBoolean());
             Assert.NotEmpty(next.GetProperty("messages").EnumerateArray());
+            // M2 (final auth review 2026-12-23): queued is the truth,
+            // never an unconditional "has been sent" claim.
+            var nextMessages = string.Join("\n", next.GetProperty("messages")
+                .EnumerateArray().Select(m => m.GetString()));
+            Assert.Contains("A verification email is on its way.", nextMessages);
+            Assert.DoesNotContain("has been sent", nextMessages);
         }
 
         // The verification mail really arrives (T4-01) and verifies.

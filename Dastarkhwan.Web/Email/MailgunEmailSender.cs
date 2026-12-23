@@ -67,14 +67,19 @@ public sealed class MailgunEmailSender : IIdentityEmailSender
             using var response = await _httpClient.SendAsync(request, ct);
             if (!response.IsSuccessStatusCode)
             {
-                var error = await response.Content.ReadAsStringAsync(ct);
-                throw new HttpRequestException($"Mailgun API error: {response.StatusCode} - {error}");
+                // Status only: provider error bodies can embed the
+                // recipient address and must not reach logs/exceptions
+                // (the queue dispatcher logs failure kind only).
+                throw new HttpRequestException(
+                    $"Mailgun API error: {(int)response.StatusCode} {response.StatusCode}");
             }
             _logger.LogInformation("Email sent to user {UserId} via Mailgun: {Subject}", userId, subject);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to send email to user {UserId} via Mailgun: {Subject}", userId, subject);
+            _logger.LogError(
+                "Failed to send email to user {UserId} via Mailgun: {Subject} ({ErrorKind})",
+                userId, subject, ex.GetType().Name);
             throw;
         }
     }

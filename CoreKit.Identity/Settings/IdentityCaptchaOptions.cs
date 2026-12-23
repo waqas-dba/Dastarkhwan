@@ -43,14 +43,16 @@ public sealed class IdentityCaptchaOptions
     public string SiteKey { get; set; } = string.Empty;
 
     /// <summary>
-    /// Operator acknowledgement that the client actually renders a captcha
-    /// widget and sends CaptchaToken on login (D-146A). The shipped frontend
-    /// has NO widget yet, so enabling Mode without one would lock every
-    /// user out with auth.captcha_required and no way to answer it. Startup
+    /// Operator acknowledgement that the deployed client renders the
+    /// captcha widget and sends CaptchaToken on login (D-146A). The
+    /// widget ships in the frontend and renders from the captcha-config
+    /// endpoint, but an older cached client would still lock every user
+    /// out with auth.captcha_required and no way to answer it. Startup
     /// validation therefore refuses Mode != Off unless this is explicitly
-    /// true alongside the secret key — flipping captcha on is a deliberate
-    /// two-sided change (widget + site key in the client, secret + this
-    /// flag on the server), never a config-only accident.
+    /// true alongside the secret key — flipping captcha on stays a
+    /// deliberate two-sided change (widget + site key in the client,
+    /// secret + this flag on the server), never a config-only accident.
+    /// A config failure refuses startup; it never silently means Off.
     /// </summary>
     public bool ClientWidgetConfigured { get; set; }
 

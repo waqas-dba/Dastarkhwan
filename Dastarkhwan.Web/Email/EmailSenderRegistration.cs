@@ -23,7 +23,11 @@ public static class EmailSenderRegistration
         services.AddEmailTemplates();
         services.AddOptions<EmailOptions>()
             .BindConfiguration(EmailOptions.SectionName)
-            .Validate(o => !string.IsNullOrWhiteSpace(o.BaseUrl), "Email:BaseUrl must be configured.")
+            .Validate(o => EmailOptions.IsAcceptableBaseUrl(o.BaseUrl, isDevelopment),
+                "Email:BaseUrl must be an absolute frontend origin: https outside "
+                + "Development (plain http would mail verification/reset token links "
+                + "over plaintext), http only for a Development loopback origin, and "
+                + "never localhost outside Development (links would be dead on arrival).")
             .Validate(o => !string.IsNullOrWhiteSpace(o.Provider), "Email:Provider must be configured.")
             .Validate(o => EmailOptions.ValidProviders.Contains(o.Provider, StringComparer.OrdinalIgnoreCase),
                 $"Email:Provider must be one of: {string.Join(", ", EmailOptions.ValidProviders)}")

@@ -13,9 +13,46 @@ namespace Dastarkhwan.Web.Email;
         public string Provider { get; set; } = "Console";
 
         /// <summary>
-        /// Base URL for verification/reset links (e.g., "https://app.example.com").
+        /// Base URL for verification/reset links — the FRONTEND origin
+        /// (the /verify-email and /reset-password pages are SPA routes),
+        /// never the API origin. The default is the Vite dev origin so a
+        /// Development run without appsettings.Development.json still
+        /// prints working links; outside Development startup validation
+        /// refuses a localhost/relative value (see
+        /// <see cref="IsAcceptableBaseUrl"/>) instead of mailing dead
+        /// links that silently strand unconfirmed accounts.
         /// </summary>
-        public string BaseUrl { get; set; } = "http://localhost:5000";
+        public string BaseUrl { get; set; } = "http://localhost:5173";
+
+        /// <summary>
+        /// True only for an absolute URL with no userinfo, query or
+        /// fragment, under the scheme/host rules that keep token links
+        /// off plaintext and off dead origins (final auth review
+        /// 2026-12-23, M1):
+        /// - https is required outside Development — a plain-http
+        ///   public host would mail verification/reset tokens over
+        ///   plaintext if an operator misconfigured it;
+        /// - http is Development-loopback only (the Vite dev origin);
+        /// - outside Development the host must also not be loopback
+        ///   (a copied dev value would mail links nobody can open
+        ///   while every other startup check passes).
+        /// </summary>
+        public static bool IsAcceptableBaseUrl(string? value, bool isDevelopment)
+        {
+            if (string.IsNullOrWhiteSpace(value)
+                || !Uri.TryCreate(value.Trim(), UriKind.Absolute, out var uri)
+                || uri.Scheme is not ("http" or "https")
+                || !string.IsNullOrEmpty(uri.UserInfo)
+                || !string.IsNullOrEmpty(uri.Query)
+                || !string.IsNullOrEmpty(uri.Fragment))
+                return false;
+            var isLoopback = uri.IsLoopback
+                || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                || uri.Host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase);
+            if (uri.Scheme == "http")
+                return isDevelopment && isLoopback;
+            return isDevelopment || !isLoopback;
+        }
 
         /// <summary>
         /// SMTP settings (used when Provider = "Smtp").

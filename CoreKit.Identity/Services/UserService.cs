@@ -190,12 +190,16 @@ public sealed class UserService : IUserService
         // the existing verification mail durably (CTO-06), exactly as
         // registration does; a queue failure is logged, never fails the
         // create (the person can use resend-verification, and
-        // POST /platform/staff re-sends on roll-forward).
+        // POST /platform/staff re-sends on roll-forward). The actual
+        // queued outcome is reported on the returned DTO (M2): a
+        // caller must never have to assume the mail was queued.
+        var verificationQueued = false;
         if (user.IsActive && _verifier is not null)
         {
             try
             {
                 var sent = await _verifier.SendAsync(user.Id, ct);
+                verificationQueued = sent.IsSuccess;
                 if (sent.IsFailure)
                     _logger?.LogWarning(
                         "Verification email for admin-created user {UserId} was not queued: {Code}.",
@@ -210,7 +214,10 @@ public sealed class UserService : IUserService
             }
         }
 
-        return await LoadDtoAsync(user.Id, ct);
+        var created = await LoadDtoAsync(user.Id, ct);
+        if (created.IsSuccess)
+            created.Value.VerificationEmailQueued = verificationQueued;
+        return created;
     }
 
     public async Task<IdentityResult<UserDto>> UpdateAsync(Guid id, UpdateUserRequest request, CancellationToken ct = default)

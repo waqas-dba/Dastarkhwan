@@ -64,7 +64,11 @@ public sealed class SmtpEmailSender : IIdentityEmailSender
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to send email to user {UserId} via SMTP: {Subject}", userId, subject);
+            // Kind only: SMTP failure text can embed the recipient
+            // address (the queue dispatcher logs failure kind only).
+            _logger.LogError(
+                "Failed to send email to user {UserId} via SMTP: {Subject} ({ErrorKind})",
+                userId, subject, ex.GetType().Name);
             throw;
         }
     }

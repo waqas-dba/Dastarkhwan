@@ -184,7 +184,7 @@ public static class PipelineComposition
         // persist (browser drops Secure cookies over http) — almost
         // always a proxy/TLS misconfiguration. Warn once per process.
         var cookieRequireSecure =
-            app.Configuration.GetValue<bool?>("Identity:CookieSession:RequireSecure") ?? true;
+            app.Configuration.GetValue<bool?>("Identity:CookieSession:RequireSecure") ?? !app.Environment.IsDevelopment();
         if (cookieRequireSecure)
         {
             app.Use(async (context, next) =>

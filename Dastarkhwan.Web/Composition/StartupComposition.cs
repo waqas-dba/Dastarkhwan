@@ -79,7 +79,7 @@ public static class StartupComposition
         foreach (var line in PlatformSecurityPosture.Validate(
             app.Environment.IsDevelopment(),
             app.Configuration.GetValue<bool>("Identity:PlatformTotp:RequireMfa"),
-            app.Configuration.GetValue<bool?>("Identity:CookieSession:RequireSecure") ?? true,
+            app.Configuration.GetValue<bool?>("Identity:CookieSession:RequireSecure") ?? !app.Environment.IsDevelopment(),
             app.Configuration.GetValue<bool>(PlatformSecurityPosture.AcknowledgementKey),
             app.Configuration.GetValue<bool>("Identity:Seed:Enabled"),
             app.Configuration.GetValue<bool?>("Identity:Seed:MustChangePassword") ?? true,

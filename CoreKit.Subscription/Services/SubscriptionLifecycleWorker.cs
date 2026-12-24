@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Access.Contracts;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -34,9 +35,11 @@ public sealed class SubscriptionLifecycleWorker(
         // Idle backoff persists across iterations so an empty poll doubles the wait
         // each time, up to MaxIdlePoll. It resets whenever work is found.
         var idle = TimeSpan.FromSeconds(30);
+        log.LogInformation("[WORKER] Service started | Name=SubscriptionLifecycleWorker");
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            var stopwatch = Stopwatch.StartNew();
             var processed = 0;
 
             try
@@ -45,7 +48,12 @@ public sealed class SubscriptionLifecycleWorker(
                 await using var scope = scopes.CreateAsyncScope();
                 var processor = scope.ServiceProvider.GetRequiredService<ISubscriptionLifecycleProcessor>();
                 processed = await processor.ProcessDueAsync(200, stoppingToken);
-                if (processed > 0) log.LogInformation("Subscription lifecycle processed {Count} due records.", processed);
+                stopwatch.Stop();
+
+                if (processed > 0)
+                    log.LogInformation(
+                        "[WORKER] Processing cycle completed | Processed={Processed} | DurationMs={DurationMs}",
+                        processed, stopwatch.ElapsedMilliseconds);
                 // D-127 (B-20): record the sweep for the operator surface —
                 // time, processed count, outcome only (see
                 // SubscriptionLifecycleStatus). Optional dependency: a
@@ -55,7 +63,9 @@ public sealed class SubscriptionLifecycleWorker(
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                log.LogError(ex, "Subscription lifecycle processing failed; due records will be retried.");
+                stopwatch.Stop();
+                log.LogError(ex, "[WORKER] Processing cycle failed | ErrorType={ErrorType} | DurationMs={DurationMs}",
+                    ex.GetType().Name, stopwatch.ElapsedMilliseconds);
                 status?.RecordFailure((time ?? TimeProvider.System).GetUtcNow().UtcDateTime, ex.GetType().Name);
             }
 
@@ -76,5 +86,7 @@ public sealed class SubscriptionLifecycleWorker(
                 break;
             }
         }
+
+        log.LogInformation("[WORKER] Service stopped | Name=SubscriptionLifecycleWorker");
     }
 }

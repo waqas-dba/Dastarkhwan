@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -36,13 +37,15 @@ public sealed class IdentityEmailDispatchService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("Identity email dispatcher started");
+        _logger.LogInformation("[WORKER] Service started | Name=IdentityEmailDispatchService");
         var idle = _options.PollInterval;
         var lastPurge = DateTime.MinValue;
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            var stopwatch = Stopwatch.StartNew();
             int processed;
+            int purged = 0;
             try
             {
                 using var scope = _services.CreateScope();
@@ -53,11 +56,17 @@ public sealed class IdentityEmailDispatchService : BackgroundService
                 if (now - lastPurge >= PurgeInterval)
                 {
                     lastPurge = now;
-                    var purged = await dispatcher.PurgeTerminalAsync(stoppingToken);
+                    purged = await dispatcher.PurgeTerminalAsync(stoppingToken);
                     if (purged > 0)
                         _logger.LogInformation(
-                            "Purged {Count} terminal queued-email rows past retention.", purged);
+                            "[EMAIL] Retention purge | Purged={Purged} terminal rows past retention.", purged);
                 }
+                stopwatch.Stop();
+
+                if (processed > 0 || purged > 0)
+                    _logger.LogInformation(
+                        "[WORKER] Processing cycle completed | Sent={Sent} | Purged={Purged} | DurationMs={DurationMs}",
+                        processed, purged, stopwatch.ElapsedMilliseconds);
             }
             catch (OperationCanceledException)
             {
@@ -65,10 +74,9 @@ public sealed class IdentityEmailDispatchService : BackgroundService
             }
             catch (Exception ex)
             {
-                // Type only in the message; the exception itself is attached
-                // for the log sink. No payload data flows through here.
-                _logger.LogError(ex, "Error in identity email dispatcher loop ({ErrorKind})",
-                    ex.GetType().Name);
+                stopwatch.Stop();
+                _logger.LogError(ex, "[WORKER] Processing cycle failed | ErrorType={ErrorType} | DurationMs={DurationMs}",
+                    ex.GetType().Name, stopwatch.ElapsedMilliseconds);
                 processed = 0;
             }
 
@@ -91,6 +99,6 @@ public sealed class IdentityEmailDispatchService : BackgroundService
             }
         }
 
-        _logger.LogInformation("Identity email dispatcher stopped");
+        _logger.LogInformation("[WORKER] Service stopped | Name=IdentityEmailDispatchService");
     }
 }

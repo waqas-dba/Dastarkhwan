@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Identity.Interfaces;
 using Dastarkhwan.EmailTemplates;
 using Microsoft.Extensions.Logging;
@@ -42,6 +43,7 @@ public sealed class SmtpEmailSender : IIdentityEmailSender
 
     private async Task SendAsync(Guid userId, string toEmail, string subject, string body, CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
         using var message = new MailMessage
         {
             From = new MailAddress(_options.FromEmail, _options.FromName),
@@ -68,15 +70,17 @@ public sealed class SmtpEmailSender : IIdentityEmailSender
         try
         {
             await client.SendMailAsync(message, ct);
-            _logger.LogInformation("Email sent to user {UserId} via SMTP: {Subject}", userId, subject);
+            stopwatch.Stop();
+            _logger.LogInformation("Email sent to user {UserId} via SMTP: {Subject} | DurationMs={DurationMs}", userId, subject, stopwatch.ElapsedMilliseconds);
         }
         catch (Exception ex)
         {
+            stopwatch.Stop();
             // Kind only: SMTP failure text can embed the recipient
             // address (the queue dispatcher logs failure kind only).
             _logger.LogError(
-                "Failed to send email to user {UserId} via SMTP: {Subject} ({ErrorKind})",
-                userId, subject, ex.GetType().Name);
+                "Failed to send email to user {UserId} via SMTP: {Subject} ({ErrorKind}) | DurationMs={DurationMs}",
+                userId, subject, ex.GetType().Name, stopwatch.ElapsedMilliseconds);
             throw;
         }
     }

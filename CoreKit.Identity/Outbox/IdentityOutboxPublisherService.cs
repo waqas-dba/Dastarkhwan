@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Identity.Outbox;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -24,17 +25,24 @@ public sealed class IdentityOutboxPublisherService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("Identity outbox publisher started");
+        _logger.LogInformation("[WORKER] Service started | Name=IdentityOutboxPublisherService");
         var idle = _options.PollInterval;
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            var stopwatch = Stopwatch.StartNew();
             int processed;
             try
             {
                 using var scope = _services.CreateScope();
                 var dispatcher = scope.ServiceProvider.GetRequiredService<IdentityOutboxDispatcher>();
                 processed = await dispatcher.DispatchPendingAsync(stoppingToken);
+                stopwatch.Stop();
+
+                if (processed > 0)
+                    _logger.LogInformation(
+                        "[WORKER] Processing cycle completed | Delivered={Delivered} | DurationMs={DurationMs}",
+                        processed, stopwatch.ElapsedMilliseconds);
             }
             catch (OperationCanceledException)
             {
@@ -42,7 +50,10 @@ public sealed class IdentityOutboxPublisherService : BackgroundService
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error in Identity outbox publisher loop");
+                stopwatch.Stop();
+                _logger.LogError(ex,
+                    "[WORKER] Processing cycle failed | ErrorType={ErrorType} | DurationMs={DurationMs}",
+                    ex.GetType().Name, stopwatch.ElapsedMilliseconds);
                 processed = 0;
             }
 
@@ -65,6 +76,6 @@ public sealed class IdentityOutboxPublisherService : BackgroundService
             }
         }
 
-        _logger.LogInformation("Identity outbox publisher stopped");
+        _logger.LogInformation("[WORKER] Service stopped | Name=IdentityOutboxPublisherService");
     }
 }

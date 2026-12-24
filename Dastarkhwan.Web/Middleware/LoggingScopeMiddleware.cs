@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Tenant.Resolution;
 
 namespace Dastarkhwan.Web.Middleware;
@@ -9,8 +10,9 @@ namespace Dastarkhwan.Web.Middleware;
 /// honoured only when it is a short token ([A-Za-z0-9._-], max 64) so
 /// log injection through the header is impossible; otherwise the
 /// server TraceIdentifier is used. The id is echoed on the response so
-/// a user report can be matched to server logs. No PII, no secrets:
-/// the scope carries ids only.
+/// a user report can be matched to server logs. The same scope also
+/// carries the Activity TraceId. No PII, no secrets: the scope carries
+/// ids only.
 /// </summary>
 public sealed class CorrelationIdMiddleware
 {
@@ -30,7 +32,13 @@ public sealed class CorrelationIdMiddleware
         var correlationId = Sanitize(
             context.Request.Headers[HeaderName].FirstOrDefault())
             ?? context.TraceIdentifier;
+        // TraceId is the OpenTelemetry/Activity id, which the exception
+        // handler and monitoring reporter already use for their correlation;
+        // putting it in the same scope makes every request log joinable
+        // without a second lookup. It is a random id, not PII.
+        var traceId = Activity.Current?.TraceId.ToString() ?? context.TraceIdentifier;
         context.Items[HeaderName] = correlationId;
+        context.Items["TraceId"] = traceId;
         context.Response.OnStarting(() =>
         {
             context.Response.Headers[HeaderName] = correlationId;
@@ -39,6 +47,7 @@ public sealed class CorrelationIdMiddleware
         using (_logger.BeginScope(new Dictionary<string, object>
         {
             ["CorrelationId"] = correlationId,
+            ["TraceId"] = traceId,
         }))
         {
             await _next(context);

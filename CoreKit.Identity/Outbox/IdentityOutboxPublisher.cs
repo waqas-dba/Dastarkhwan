@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Identity.Entities;
 using CoreKit.Identity.Contracts;
 using CoreKit.Identity.Outbox;
@@ -44,10 +45,13 @@ public sealed class IdentityOutboxPublisher : IIdentityEventPublisher
         };
 
         _db.OutboxMessages.Add(message);
+        var stopwatch = Stopwatch.StartNew();
         await _db.SaveChangesAsync(ct);
+        stopwatch.Stop();
 
-        _logger.LogDebug("Identity outbox event {EventId} ({EventType}) staged for user {UserId}",
-            message.EventId, eventType, message.SubjectUserId);
+        _logger.LogInformation(
+            "[OUTBOX] Message persisted | MessageId={MessageId} | Type={Type} | SubjectUserId={SubjectUserId} | DurationMs={DurationMs}",
+            message.EventId, eventType, message.SubjectUserId, stopwatch.ElapsedMilliseconds);
     }
 
     private static Guid? GetSubjectUserId(IIdentityIntegrationEvent evt)

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -69,6 +70,7 @@ public sealed class FcmPushSender : IPushSender
 
     private async Task<PushSendResult> SendOnceAsync(string payload, CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
         string token;
         try
         {
@@ -76,15 +78,17 @@ public sealed class FcmPushSender : IPushSender
         }
         catch (TokenMintException ex)
         {
+            stopwatch.Stop();
             // Transient mint failure (OAuth endpoint/network blip)
             // must NOT dead-letter a delivery that would send a
             // minute later; config-permanent failure must not retry
             // unchanged. Warning carries the kind only.
             _logger?.LogWarning(
-                "FCM token mint failed ({ErrorKind}, {Classification}); delivery {Action}.",
+                "FCM token mint failed ({ErrorKind}, {Classification}); delivery {Action} | DurationMs={DurationMs}.",
                 ex.ErrorKind,
                 ex.Transient ? "transient" : "config-permanent",
-                ex.Transient ? "will retry" : "dead-letters");
+                ex.Transient ? "will retry" : "dead-letters",
+                stopwatch.ElapsedMilliseconds);
             return ex.Transient
                 ? new PushSendResult(PushSendOutcome.RetryLater, ErrorKind: ex.ErrorKind)
                 : new PushSendResult(PushSendOutcome.Rejected, ErrorKind: ex.ErrorKind);
@@ -102,7 +106,9 @@ public sealed class FcmPushSender : IPushSender
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
-            _logger?.LogWarning("FCM send failed (network_error, transient); delivery will retry.");
+            stopwatch.Stop();
+            _logger?.LogWarning("FCM send failed (network_error, transient); delivery will retry. | DurationMs={DurationMs}",
+                stopwatch.ElapsedMilliseconds);
             return new PushSendResult(PushSendOutcome.RetryLater, ErrorKind: "network_error");
         }
 
@@ -119,9 +125,17 @@ public sealed class FcmPushSender : IPushSender
                         name = n.GetString();
                 }
                 catch (JsonException) { /* accepted is accepted */ }
+                stopwatch.Stop();
+                _logger?.LogInformation("FCM message accepted | DurationMs={DurationMs} | MessageId={MessageId}",
+                    stopwatch.ElapsedMilliseconds, name);
                 return new PushSendResult(PushSendOutcome.Accepted, ProviderMessageId: name);
             }
-            return Classify(response.StatusCode, body, response.Headers.RetryAfter);
+            var classified = Classify(response.StatusCode, body, response.Headers.RetryAfter);
+            stopwatch.Stop();
+            _logger?.LogWarning("FCM delivery rejected ({Outcome}, {ErrorKind}); retry={Retry} | DurationMs={DurationMs}",
+                classified.Outcome, classified.ErrorKind, classified.RetryAfter is { } r ? r.TotalSeconds : 0,
+                stopwatch.ElapsedMilliseconds);
+            return classified;
         }
     }
 

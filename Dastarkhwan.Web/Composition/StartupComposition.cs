@@ -49,14 +49,33 @@ public static class StartupComposition
             .CreateLogger("Dastarkhwan.Startup")
             .LogInformation("{Summary}",
                 Dastarkhwan.Web.Configuration.CentralizedConfiguration.IntegrationSummary(app.Configuration));
+
+        var postureLogger = app.Services.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("Dastarkhwan.Startup");
+
+        // OPS-02: log the effective logging posture once at startup so a
+        // misconfigured level/formatter (or a missing correlation scope)
+        // is visible before the first request, without logging config
+        // values that can contain secrets.
+        var logging = app.Configuration.GetSection("Logging");
+        var formatter = app.Environment.IsDevelopment()
+            ? "DastarkhwanConsole"
+            : logging["Console:FormatterName"] ?? "json";
+        postureLogger.LogInformation(
+            "[STARTUP] Observability | Environment={Environment} | ConsoleFormatter={ConsoleFormatter} | IncludeScopes={IncludeScopes} | DefaultLevel={DefaultLevel} | EFCommandLevel={EFCommandLevel} | SqlDiagnostics={SqlDiagnostics} | CorrelationHeader={CorrelationHeader}",
+            app.Environment.EnvironmentName,
+            formatter,
+            logging["Console:FormatterOptions:IncludeScopes"] ?? "true",
+            logging["LogLevel:Default"] ?? "Information",
+            logging["LogLevel:Microsoft.EntityFrameworkCore.Database.Command"] ?? "Warning",
+            logging.GetSection("DastarkhwanConsole")["ShowSql"] ?? "false",
+            "X-Correlation-Id");
         foreach (var validator in app.Services.GetServices<IStartupValidator>())
             validator.Validate();
 
         // AUTH-PL-03: platform security posture guard + posture log line,
         // before any database work so a weakened production config fails
         // fast with the exact shortfall named.
-        var postureLogger = app.Services.GetRequiredService<ILoggerFactory>()
-            .CreateLogger("Dastarkhwan.Startup");
         foreach (var line in PlatformSecurityPosture.Validate(
             app.Environment.IsDevelopment(),
             app.Configuration.GetValue<bool>("Identity:PlatformTotp:RequireMfa"),

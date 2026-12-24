@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using CoreKit.Identity.Entities;
 using CoreKit.Identity.Interfaces;
@@ -89,12 +90,22 @@ public sealed class IdentityEmailDispatcher
             .OrderBy(m => m.CreatedAt)
             .ToListAsync(ct);
 
+        if (messages.Count > 0)
+            _logger.LogInformation(
+                "[DISPATCHER] Batch claimed | Count={Count} | MaxAttempts={MaxAttempts}",
+                messages.Count, _options.MaxAttempts);
+
         var sent = 0;
         foreach (var message in messages)
         {
             ct.ThrowIfCancellationRequested();
             if (await DeliverOneAsync(message, ct)) sent++;
         }
+
+        if (sent > 0)
+            _logger.LogInformation(
+                "[DISPATCHER] Batch completed | Sent={Sent} | Claimed={Claimed}",
+                sent, messages.Count);
 
         return sent;
     }
@@ -124,11 +135,14 @@ public sealed class IdentityEmailDispatcher
 
     private async Task<bool> DeliverOneAsync(IdentityEmailOutboxMessage message, CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
+
         // A token that already expired must not be mailed: the link is dead
         // on arrival and the holder's remedy is requesting a fresh one.
         if (message.TokenExpiresAt is { } expiresAt && expiresAt <= Now())
         {
-            await DeadLetterAsync(message, "token_expired", ct);
+            stopwatch.Stop();
+            await DeadLetterAsync(message, "token_expired", ct, stopwatch.Elapsed);
             return false;
         }
 
@@ -136,7 +150,8 @@ public sealed class IdentityEmailDispatcher
         // of marking mail "sent" that nobody sent.
         if (_sender is NullIdentityEmailSender)
         {
-            await FailAsync(message, "no_sender_configured", ct);
+            stopwatch.Stop();
+            await FailAsync(message, "no_sender_configured", ct, stopwatch.Elapsed);
             return false;
         }
 
@@ -149,9 +164,15 @@ public sealed class IdentityEmailDispatcher
         }
         catch (Exception ex) when (ex is CryptographicException or FormatException)
         {
-            await FailAsync(message, "payload_unreadable", ct);
+            stopwatch.Stop();
+            await FailAsync(message, "payload_unreadable", ct, stopwatch.Elapsed);
             return false;
         }
+
+        stopwatch.Restart();
+        _logger.LogInformation(
+            "[EMAIL] Sending message | MessageId={MessageId} | Kind={Kind} | UserId={UserId} | Attempt={Attempt}",
+            message.Id, message.Kind, message.UserId, message.AttemptCount);
 
         try
         {
@@ -174,15 +195,17 @@ public sealed class IdentityEmailDispatcher
                         message.UserId, payload.Email, payload.DisplayName, cts.Token);
                     break;
                 default:
-                    await DeadLetterAsync(message, "unknown_kind", ct);
+                    stopwatch.Stop();
+                    await DeadLetterAsync(message, "unknown_kind", ct, stopwatch.Elapsed);
                     return false;
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            stopwatch.Stop();
             // Failure KIND only: provider messages can embed the recipient.
-            await FailAsync(message, ex.GetType().Name, ct);
+            await FailAsync(message, ex.GetType().Name, ct, stopwatch.Elapsed);
             return false;
         }
 
@@ -201,21 +224,24 @@ public sealed class IdentityEmailDispatcher
 
         if (rows == 0)
             _logger.LogWarning(
-                "Queued {Kind} email {MessageId} was sent but its lease was lost; it may be sent again.",
-                message.Kind, message.Id);
+                "[EMAIL] Lease lost | MessageId={MessageId} | Kind={Kind} | Attempt={Attempt}; the message may be sent again.",
+                message.Id, message.Kind, message.AttemptCount);
         else
+        {
+            stopwatch.Stop();
             _logger.LogInformation(
-                "Sent {Kind} email {MessageId} for user {UserId} on attempt {Attempts}.",
-                message.Kind, message.Id, message.UserId, message.AttemptCount);
+                "[EMAIL] Message sent | MessageId={MessageId} | Kind={Kind} | UserId={UserId} | Attempt={Attempt} | DurationMs={DurationMs}",
+                message.Id, message.Kind, message.UserId, message.AttemptCount, stopwatch.ElapsedMilliseconds);
+        }
 
         return rows == 1;
     }
 
-    private async Task FailAsync(IdentityEmailOutboxMessage message, string errorKind, CancellationToken ct)
+    private async Task FailAsync(IdentityEmailOutboxMessage message, string errorKind, CancellationToken ct, TimeSpan duration)
     {
         if (message.AttemptCount >= _options.MaxAttempts)
         {
-            await DeadLetterAsync(message, errorKind, ct);
+            await DeadLetterAsync(message, errorKind, ct, duration);
             return;
         }
 
@@ -231,13 +257,11 @@ public sealed class IdentityEmailDispatcher
                 .SetProperty(m => m.LeaseExpiresAt, (DateTime?)null), ct);
 
         _logger.LogWarning(
-            "Queued {Kind} email {MessageId} for user {UserId} failed ({ErrorKind}); " +
-            "retry {Attempts}/{Max} at {NextAttemptAt}.",
-            message.Kind, message.Id, message.UserId, errorKind,
-            message.AttemptCount, _options.MaxAttempts, next);
+            "[EMAIL] Retry scheduled | MessageId={MessageId} | Kind={Kind} | UserId={UserId} | Attempt={Attempt}/{Max} | NextAttempt={NextAttemptAt} | DurationMs={DurationMs} | ErrorKind={ErrorKind}",
+            message.Id, message.Kind, message.UserId, message.AttemptCount, _options.MaxAttempts, next, duration.TotalMilliseconds, errorKind);
     }
 
-    private async Task DeadLetterAsync(IdentityEmailOutboxMessage message, string errorKind, CancellationToken ct)
+    private async Task DeadLetterAsync(IdentityEmailOutboxMessage message, string errorKind, CancellationToken ct, TimeSpan duration)
     {
         var now = Now();
         await _db.EmailOutboxMessages
@@ -255,9 +279,9 @@ public sealed class IdentityEmailDispatcher
         // Error level on purpose: this is the failure-alert signal monitoring
         // watches, and the row stays visible in operations health counts.
         _logger.LogError(
-            "Queued {Kind} email {MessageId} for user {UserId} dead-lettered after " +
-            "{Attempts} attempts ({ErrorKind}); the holder must request a fresh link.",
-            message.Kind, message.Id, message.UserId, message.AttemptCount, errorKind);
+            "[EMAIL] Message dead-lettered | MessageId={MessageId} | Kind={Kind} | UserId={UserId} | Attempt={Attempt}/{Max} | DurationMs={DurationMs} | ErrorKind={ErrorKind}; the holder must request a fresh link.",
+            message.Id, message.Kind, message.UserId, message.AttemptCount, _options.MaxAttempts,
+            duration.TotalMilliseconds, errorKind);
     }
 
     private TimeSpan ComputeBackoff(int attempt)

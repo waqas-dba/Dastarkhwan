@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -42,19 +43,30 @@ public sealed class IdentityOutboxRetentionService : BackgroundService
             return;
         }
 
+        _logger.LogInformation("[WORKER] Service started | Name=IdentityOutboxRetentionService");
+
         while (!stoppingToken.IsCancellationRequested)
         {
-            try { await PurgeAsync(stoppingToken); }
+            var stopwatch = Stopwatch.StartNew();
+            try { await PurgeAsync(stoppingToken); stopwatch.Stop(); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex) { _logger.LogError(ex, "Identity outbox retention pass failed."); }
+            catch (Exception ex)
+            {
+                stopwatch.Stop();
+                _logger.LogError(ex, "[WORKER] Retention pass failed | ErrorType={ErrorType} | DurationMs={DurationMs}",
+                    ex.GetType().Name, stopwatch.ElapsedMilliseconds);
+            }
 
             try { await Task.Delay(_options.ScanInterval, _time, stoppingToken); }
             catch (OperationCanceledException) { break; }
         }
+
+        _logger.LogInformation("[WORKER] Service stopped | Name=IdentityOutboxRetentionService");
     }
 
     private async Task PurgeAsync(CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<Persistence.IdentityDbContext>();
         var now = _time.GetUtcNow().UtcDateTime;
@@ -87,10 +99,10 @@ public sealed class IdentityOutboxRetentionService : BackgroundService
             totalDead += deleted;
         } while (deleted == _options.BatchSize);
 
-        if (totalDelivered > 0 || totalDead > 0)
-            _logger.LogInformation(
-                "Identity outbox retention removed {Delivered} delivered and {Dead} dead-lettered row(s).",
-                totalDelivered, totalDead);
+        stopwatch.Stop();
+        _logger.LogInformation(
+            "[WORKER] Retention pass completed | DeletedDelivered={Delivered} | DeletedDeadLettered={Dead} | DurationMs={DurationMs}",
+            totalDelivered, totalDead, stopwatch.ElapsedMilliseconds);
     }
 }
 

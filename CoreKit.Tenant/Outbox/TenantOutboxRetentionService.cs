@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Access.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
@@ -48,19 +49,28 @@ public sealed class TenantOutboxRetentionService : BackgroundService
             return;
         }
 
+        _logger.LogInformation("[WORKER] Service started | Name=TenantOutboxRetentionService");
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try { await PurgeAsync(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex) { _logger.LogError(ex, "Tenant outbox retention pass failed."); }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "[WORKER] Retention pass failed | ErrorType={ErrorType}",
+                    ex.GetType().Name);
+            }
 
             try { await Task.Delay(_options.ScanInterval, _time, stoppingToken); }
             catch (OperationCanceledException) { break; }
         }
+
+        _logger.LogInformation("[WORKER] Service stopped | Name=TenantOutboxRetentionService");
     }
 
     private async Task PurgeAsync(CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
         // The purge spans tenants (TENANT_OutboxMessages) — system scope (RLS plan §5).
         // The EF-filter analogue (D-081): the deletes bypass the context's fail-closed
         // tenant filter explicitly and carry their own status/cutoff predicates.
@@ -96,10 +106,10 @@ public sealed class TenantOutboxRetentionService : BackgroundService
             totalDead += deleted;
         } while (deleted == _options.BatchSize);
 
-        if (totalDelivered > 0 || totalDead > 0)
-            _logger.LogInformation(
-                "Tenant outbox retention removed {D} delivered and {X} dead-lettered row(s).",
-                totalDelivered, totalDead);
+        stopwatch.Stop();
+        _logger.LogInformation(
+            "[WORKER] Retention pass completed | DeletedDelivered={Delivered} | DeletedDeadLettered={Dead} | DurationMs={DurationMs}",
+            totalDelivered, totalDead, stopwatch.ElapsedMilliseconds);
     }
 }
 

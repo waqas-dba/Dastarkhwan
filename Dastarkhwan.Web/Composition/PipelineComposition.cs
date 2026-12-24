@@ -152,6 +152,10 @@ public static class PipelineComposition
         // OPS-02: correlation scope wraps everything, including the
         // exception handler's own log lines.
         app.UseMiddleware<CorrelationIdMiddleware>();
+        // OPS-02: one completion line per real request; registered before the
+        // exception handler so the status is the final status, and after the
+        // correlation middleware so ids are already in Items/scope.
+        app.UseMiddleware<RequestLoggingMiddleware>();
         // VER-04 follow-up: X-App-Release rides every log scope; the
         // minimum-release gate blocks only mutating requests from a
         // too-old client and only when the operator configured a

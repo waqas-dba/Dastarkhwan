@@ -2,6 +2,7 @@ using Dastarkhwan.Integration;
 using Dastarkhwan.Web.Composition;
 using Dastarkhwan.Web.Configuration;
 using Dastarkhwan.Web.Deployment;
+using Dastarkhwan.Web.Logging;
 
 // Composition root (D-032): Program.cs is the readable sequence; the blocks live in
 // Dastarkhwan.Web/Composition (ServiceComposition, StartupComposition, PipelineComposition).
@@ -31,6 +32,15 @@ builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 
 // secret files, placeholder rejection, Development/seed/partial-
 // integration guards. Standard precedence; no ${VAR} expansion.
 builder.AddCentralizedConfiguration();
+
+// OPS-02: Development gets the human-readable block console; Production
+// keeps the JSON console formatter so log aggregation stays machine-friendly.
+// Clearing providers here is scoped to Development and does not change levels.
+if (builder.Environment.IsDevelopment())
+{
+    builder.Logging.ClearProviders();
+    builder.Logging.AddProvider(new DastarkhwanConsoleLoggerProvider(builder.Configuration));
+}
 
 var allowedOrigins = builder.AddWebPlatformServices();
 builder.AddCoreKitModules();

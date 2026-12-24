@@ -1,5 +1,6 @@
 ﻿
 
+using System.Diagnostics;
 namespace CoreKit.Tenant.Persistence;
 
 public enum SaveOutcome
@@ -53,20 +54,25 @@ public sealed class TenantUnitOfWork : ITenantUnitOfWork
 
     public async Task<SaveOutcome> SaveAsync(CancellationToken ct = default)
     {
+        var stopwatch = Stopwatch.StartNew();
         try
         {
             await _db.SaveChangesAsync(ct);
+            stopwatch.Stop();
+            _logger.LogInformation("[TRANSACTION] Save completed | DurationMs={DurationMs}", stopwatch.ElapsedMilliseconds);
             return SaveOutcome.Saved;
         }
         catch (DbUpdateConcurrencyException ex)
         {
-            _logger.LogWarning(ex, "A tenant change lost a concurrency check.");
+            stopwatch.Stop();
+            _logger.LogWarning(ex, "[TRANSACTION] Save conflicted | DurationMs={DurationMs}", stopwatch.ElapsedMilliseconds);
             _db.ChangeTracker.Clear();
             return SaveOutcome.ConcurrencyConflict;
         }
         catch (DbUpdateException ex) when (IsConflictSqlState(ex))
         {
-            _logger.LogError(ex, "A tenant change was refused by the database.");
+            stopwatch.Stop();
+            _logger.LogError(ex, "[TRANSACTION] Save rejected by database | DurationMs={DurationMs}", stopwatch.ElapsedMilliseconds);
             _db.ChangeTracker.Clear();
             return SaveOutcome.ConstraintViolation;
         }
@@ -95,6 +101,8 @@ public sealed class TenantUnitOfWork : ITenantUnitOfWork
         var strategy = _db.Database.CreateExecutionStrategy();
         return await strategy.ExecuteAsync(async () =>
         {
+            var stopwatch = Stopwatch.StartNew();
+            _logger.LogInformation("[TRANSACTION] Transaction started | Purpose=AdvisoryLock | Lock={LockKey}", lockKey);
             await using var tx = await _db.Database.BeginTransactionAsync(ct);
             try
             {
@@ -103,14 +111,30 @@ public sealed class TenantUnitOfWork : ITenantUnitOfWork
 
                 var (res, commit) = await work(ct);
                 if (commit)
+                {
                     await tx.CommitAsync(ct);
+                    stopwatch.Stop();
+                    _logger.LogInformation(
+                        "[TRANSACTION] Transaction committed | Purpose=AdvisoryLock | Lock={LockKey} | DurationMs={DurationMs}",
+                        lockKey, stopwatch.ElapsedMilliseconds);
+                }
                 else
+                {
                     await tx.RollbackAsync(ct);
+                    stopwatch.Stop();
+                    _logger.LogWarning(
+                        "[TRANSACTION] Transaction rolled back | Purpose=AdvisoryLock | Lock={LockKey} | DurationMs={DurationMs}",
+                        lockKey, stopwatch.ElapsedMilliseconds);
+                }
 
                 return res;
             }
             catch
             {
+                stopwatch.Stop();
+                _logger.LogError(
+                    "[TRANSACTION] Transaction failed | Purpose=AdvisoryLock | Lock={LockKey} | DurationMs={DurationMs}",
+                    lockKey, stopwatch.ElapsedMilliseconds);
                 _db.ChangeTracker.Clear();
                 throw;
             }

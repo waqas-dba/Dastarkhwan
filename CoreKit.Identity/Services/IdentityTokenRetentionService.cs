@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -45,19 +46,24 @@ public sealed class IdentityTokenRetentionService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        _logger.LogInformation("[WORKER] Service started | Name=IdentityTokenRetentionService");
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try { await PurgeAsync(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex) { _logger.LogError(ex, "Identity token retention pass failed."); }
+            catch (Exception ex) { _logger.LogError(ex, "[WORKER] Retention pass failed | ErrorType={ErrorType}", ex.GetType().Name); }
 
             try { await Task.Delay(Interval, _time, stoppingToken); }
             catch (OperationCanceledException) { break; }
         }
+
+        _logger.LogInformation("[WORKER] Service stopped | Name=IdentityTokenRetentionService");
     }
 
     private async Task PurgeAsync(CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
         const int batchSize = 1000;
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<IdentityDbContext>();
@@ -231,8 +237,14 @@ public sealed class IdentityTokenRetentionService : BackgroundService
                 "Identity retention removed {Count} stale unconfirmed registration(s).", stale.Count);
         }
 
-        if (totalRefresh > 0 || totalVerify > 0)
+        stopwatch.Stop();
+        if (totalRefresh > 0 || totalVerify > 0 || stale.Count > 0)
             _logger.LogInformation(
-                "Identity token retention removed {Refresh} refresh and {Verify} verification token(s).", totalRefresh, totalVerify);
+                "[WORKER] Retention pass completed | RemovedRefresh={Refresh} | RemovedVerification={Verification} | RemovedStale={Stale} | DurationMs={DurationMs}",
+                totalRefresh, totalVerify, stale.Count, stopwatch.ElapsedMilliseconds);
+        else
+            _logger.LogDebug(
+                "[WORKER] Retention pass completed | Nothing due | DurationMs={DurationMs}",
+                stopwatch.ElapsedMilliseconds);
     }
 }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Access.Persistence;
 using CoreKit.Access.Rls;
 using Microsoft.EntityFrameworkCore;
@@ -40,6 +41,8 @@ internal sealed class AccessCacheInvalidationRetentionService : BackgroundServic
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        _logger.LogInformation("[WORKER] Service started | Name=AccessCacheInvalidationRetentionService");
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -53,13 +56,16 @@ internal sealed class AccessCacheInvalidationRetentionService : BackgroundServic
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Access cache invalidation retention pass failed.");
+                _logger.LogError(ex, "[WORKER] Retention pass failed | ErrorType={ErrorType}", ex.GetType().Name);
             }
         }
+
+        _logger.LogInformation("[WORKER] Service stopped | Name=AccessCacheInvalidationRetentionService");
     }
 
     private async Task PurgeAsync(CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
         var ttl = TimeSpan.FromSeconds(Math.Max(_options.Value.CacheSeconds, 0) * 2L);
         var retention = ttl > MinRetention ? ttl : MinRetention;
         var cutoff = _time.GetUtcNow().UtcDateTime - retention;
@@ -80,7 +86,14 @@ internal sealed class AccessCacheInvalidationRetentionService : BackgroundServic
             totalDeleted += deleted;
         } while (deleted == BatchSize);
 
+        stopwatch.Stop();
         if (totalDeleted > 0)
-            _logger.LogInformation("Access cache invalidation retention removed {Count} expired row(s).", totalDeleted);
+            _logger.LogInformation(
+                "[WORKER] Retention pass completed | Deleted={Deleted} | DurationMs={DurationMs}",
+                totalDeleted, stopwatch.ElapsedMilliseconds);
+        else
+            _logger.LogDebug(
+                "[WORKER] Retention pass completed | Nothing due | DurationMs={DurationMs}",
+                stopwatch.ElapsedMilliseconds);
     }
 }

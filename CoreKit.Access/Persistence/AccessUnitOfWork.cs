@@ -1,4 +1,5 @@
-﻿namespace CoreKit.Access.Persistence;
+﻿using System.Diagnostics;
+namespace CoreKit.Access.Persistence;
 
 public enum SaveOutcome
 {
@@ -62,20 +63,25 @@ public sealed class AccessUnitOfWork : IAccessUnitOfWork
 
     public async Task<SaveOutcome> SaveAsync(CancellationToken ct = default)
     {
+        var stopwatch = Stopwatch.StartNew();
         try
         {
             await _db.SaveChangesAsync(ct);
+            stopwatch.Stop();
+            _logger.LogInformation("[TRANSACTION] Save completed | DurationMs={DurationMs}", stopwatch.ElapsedMilliseconds);
             return SaveOutcome.Saved;
         }
         catch (DbUpdateConcurrencyException ex)
         {
-            _logger.LogWarning(ex, "An access change lost a concurrency check.");
+            stopwatch.Stop();
+            _logger.LogWarning(ex, "[TRANSACTION] Save conflicted | DurationMs={DurationMs}", stopwatch.ElapsedMilliseconds);
             _db.ChangeTracker.Clear();
             return SaveOutcome.ConcurrencyConflict;
         }
         catch (DbUpdateException ex) when (IsConflictSqlState(ex))
         {
-            _logger.LogError(ex, "An access change was refused by the database.");
+            stopwatch.Stop();
+            _logger.LogError(ex, "[TRANSACTION] Save rejected by database | DurationMs={DurationMs}", stopwatch.ElapsedMilliseconds);
             _db.ChangeTracker.Clear();
             return SaveOutcome.ConstraintViolation;
         }
@@ -90,6 +96,8 @@ public sealed class AccessUnitOfWork : IAccessUnitOfWork
         var strategy = _db.Database.CreateExecutionStrategy();
         return await strategy.ExecuteAsync(async () =>
         {
+            var stopwatch = Stopwatch.StartNew();
+            _logger.LogInformation("[TRANSACTION] Transaction started | Purpose=AdvisoryLock | Lock={LockKey}", lockKey);
             await using var tx = await _db.Database.BeginTransactionAsync(ct);
             try
             {
@@ -102,19 +110,36 @@ public sealed class AccessUnitOfWork : IAccessUnitOfWork
                 await work(ct);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
+                stopwatch.Stop();
+                _logger.LogInformation(
+                    "[TRANSACTION] Transaction committed | Purpose=AdvisoryLock | Lock={LockKey} | DurationMs={DurationMs}",
+                    lockKey, stopwatch.ElapsedMilliseconds);
                 return SaveOutcome.Saved;
             }
             catch (DbUpdateConcurrencyException ex)
             {
-                _logger.LogWarning(ex, "An access change lost a concurrency check.");
+                stopwatch.Stop();
+                _logger.LogWarning(ex, "[TRANSACTION] Save conflicted | Lock={LockKey} | DurationMs={DurationMs}",
+                    lockKey, stopwatch.ElapsedMilliseconds);
                 _db.ChangeTracker.Clear();
                 return SaveOutcome.ConcurrencyConflict;
             }
             catch (DbUpdateException ex) when (IsConflictSqlState(ex))
             {
-                _logger.LogError(ex, "An access change was refused by the database.");
+                stopwatch.Stop();
+                _logger.LogError(ex, "[TRANSACTION] Save rejected by database | Lock={LockKey} | DurationMs={DurationMs}",
+                    lockKey, stopwatch.ElapsedMilliseconds);
                 _db.ChangeTracker.Clear();
                 return SaveOutcome.ConstraintViolation;
+            }
+            catch
+            {
+                stopwatch.Stop();
+                try { await tx.RollbackAsync(ct); } catch { /* best effort */ }
+                _logger.LogError("[TRANSACTION] Transaction failed | Purpose=AdvisoryLock | Lock={LockKey} | DurationMs={DurationMs}",
+                    lockKey, stopwatch.ElapsedMilliseconds);
+                _db.ChangeTracker.Clear();
+                throw;
             }
         });
     }

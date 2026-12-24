@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Identity.Entities;
 using CoreKit.Identity.Outbox;
 using CoreKit.Identity.Persistence;
@@ -47,7 +48,11 @@ public sealed class IdentityOutboxDispatcher
             .Take(_options.BatchSize)
             .ToListAsync(ct);
 
-        if (candidateIds.Count == 0) return 0;
+        if (candidateIds.Count == 0)
+        {
+            _logger.LogDebug("[OUTBOX] No due pending messages.");
+            return 0;
+        }
 
         var claimedRows = await _db.OutboxMessages
             .Where(m => candidateIds.Contains(m.EventId)
@@ -59,7 +64,11 @@ public sealed class IdentityOutboxDispatcher
                 .SetProperty(m => m.AttemptCount, m => m.AttemptCount + 1)
                 .SetProperty(m => m.LastAttemptAt, (DateTime?)now), ct);
 
-        if (claimedRows == 0) return 0;
+        if (claimedRows == 0)
+        {
+            _logger.LogDebug("[OUTBOX] Batch was claimed by another dispatcher; nothing processed.");
+            return 0;
+        }
 
         var messages = await _db.OutboxMessages.AsNoTracking()
             .Where(m => candidateIds.Contains(m.EventId)
@@ -67,6 +76,10 @@ public sealed class IdentityOutboxDispatcher
                 && m.Status == IdentityOutboxStatus.Pending)
             .OrderBy(m => m.CreatedAt)
             .ToListAsync(ct);
+
+        _logger.LogInformation(
+            "[DISPATCHER] Batch claimed | Count={Count} | Attempt={Attempt}",
+            messages.Count, _options.MaxAttempts);
 
         var delivered = 0;
         foreach (var message in messages)
@@ -76,11 +89,19 @@ public sealed class IdentityOutboxDispatcher
             if (await DeliverOneAsync(message, ct)) delivered++;
         }
 
+        if (delivered > 0)
+            _logger.LogInformation("[DISPATCHER] Batch completed | Delivered={Delivered} | Claimed={Claimed}", delivered, messages.Count);
+
         return delivered;
     }
 
     private async Task<bool> DeliverOneAsync(IdentityOutboxMessage message, CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
+        _logger.LogInformation(
+            "[OUTBOX] Processing message | MessageId={MessageId} | Type={Type} | Attempt={Attempt}",
+            message.EventId, message.EventType, message.AttemptCount);
+
         var envelope = new IdentityOutboxEnvelope(
             message.EventId, message.EventType, message.SchemaVersion, message.SubjectUserId,
             message.PayloadJson, message.OccurredAt, message.AttemptCount);
@@ -93,10 +114,14 @@ public sealed class IdentityOutboxDispatcher
             result = await _transport.DeliverAsync(envelope, cts.Token);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) { result = IdentityOutboxDeliveryResult.RetryLater(ex.Message); }
+        catch (Exception ex)
+        {
+            result = IdentityOutboxDeliveryResult.RetryLater($"{ex.GetType().Name}: delivery failed");
+        }
 
         var now = Now();
         var error = Truncate(result.Error);
+        stopwatch.Stop();
 
         if (result.Outcome == IdentityOutboxDeliveryOutcome.Accepted)
         {
@@ -113,12 +138,14 @@ public sealed class IdentityOutboxDispatcher
 
             if (rows == 0)
                 _logger.LogWarning(
-                    "Identity outbox event {EventId} accepted but lease was lost; will be redelivered.",
-                    message.EventId);
+                    "[DISPATCHER] Lease lost | MessageId={MessageId} | Type={Type} | Attempt={Attempt}; redelivery expected.",
+                    message.EventId, message.EventType, message.AttemptCount);
             else
+            {
                 _logger.LogInformation(
-                    "Identity outbox event {EventId} ({EventType}) delivered.",
-                    message.EventId, message.EventType);
+                    "[OUTBOX] Message completed | MessageId={MessageId} | Type={Type} | Attempt={Attempt} | DurationMs={DurationMs}",
+                    message.EventId, message.EventType, message.AttemptCount, stopwatch.ElapsedMilliseconds);
+            }
 
             return rows == 1;
         }
@@ -140,7 +167,7 @@ public sealed class IdentityOutboxDispatcher
                     .SetProperty(m => m.LeaseExpiresAt, (DateTime?)null), ct);
 
             _logger.LogError(
-                "Identity outbox event {EventId} ({EventType}) dead-lettered after {Attempts} attempts: {Error}",
+                "[OUTBOX] Message dead-lettered | MessageId={MessageId} | Type={Type} | Attempt={Attempt} | ErrorType={ErrorType}",
                 message.EventId, message.EventType, message.AttemptCount, error);
         }
         else
@@ -157,7 +184,7 @@ public sealed class IdentityOutboxDispatcher
                     .SetProperty(m => m.LeaseExpiresAt, (DateTime?)null), ct);
 
             _logger.LogWarning(
-                "Identity outbox event {EventId} ({EventType}) will retry (attempt {Attempts}/{Max}) at {Next}: {Error}",
+                "[OUTBOX] Retry scheduled | MessageId={MessageId} | Type={Type} | Attempt={Attempt}/{Max} | NextAttempt={NextAttempt} | ErrorType={ErrorType}",
                 message.EventId, message.EventType, message.AttemptCount, _options.MaxAttempts, next, error);
         }
 

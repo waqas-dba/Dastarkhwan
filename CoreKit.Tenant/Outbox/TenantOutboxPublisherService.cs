@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Access.Contracts;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -36,9 +37,11 @@ public sealed class TenantOutboxPublisherService : BackgroundService
         // loops immediately, a partial batch waits one PollInterval, and an empty poll
         // (or a failed dispatch) doubles the wait up to MaxIdlePoll.
         var idle = _options.PollInterval;
+        _logger.LogInformation("[WORKER] Service started | Name=TenantOutboxPublisherService");
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            var stopwatch = Stopwatch.StartNew();
             var processed = 0;
 
             try
@@ -48,6 +51,12 @@ public sealed class TenantOutboxPublisherService : BackgroundService
                 // so the system scope entered here covers all of it.
                 using var _ = _rls?.EnterSystem();
                 processed = await _dispatcher.RunOnceAsync(stoppingToken);
+                stopwatch.Stop();
+
+                if (processed > 0)
+                    _logger.LogInformation(
+                        "[WORKER] Processing cycle completed | Claimed={Claimed} | DurationMs={DurationMs}",
+                        processed, stopwatch.ElapsedMilliseconds);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -55,7 +64,10 @@ public sealed class TenantOutboxPublisherService : BackgroundService
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "The tenant outbox publisher loop failed; it will retry.");
+                stopwatch.Stop();
+                _logger.LogError(ex,
+                    "[WORKER] Processing cycle failed | ErrorType={ErrorType} | DurationMs={DurationMs}",
+                    ex.GetType().Name, stopwatch.ElapsedMilliseconds);
             }
 
             if (processed >= _options.BatchSize)
@@ -77,5 +89,7 @@ public sealed class TenantOutboxPublisherService : BackgroundService
                 break;
             }
         }
+
+        _logger.LogInformation("[WORKER] Service stopped | Name=TenantOutboxPublisherService");
     }
 }

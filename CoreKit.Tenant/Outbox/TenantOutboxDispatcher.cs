@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Persistence;
@@ -52,7 +53,19 @@ public sealed class TenantOutboxDispatcher
     /// <summary>Claims one batch, delivers it, and returns how many messages were claimed.</summary>
     public async Task<int> RunOnceAsync(CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
         var batch = await ClaimBatchAsync(ct);
+
+        if (batch.Count == 0)
+        {
+            stopwatch.Stop();
+            _logger.LogDebug("[OUTBOX] No due pending messages.");
+            return 0;
+        }
+
+        _logger.LogInformation(
+            "[DISPATCHER] Batch claimed | Count={Count} | MaxAttempts={MaxAttempts}",
+            batch.Count, _options.MaxAttempts);
 
         foreach (var envelope in batch)
         {
@@ -60,6 +73,11 @@ public sealed class TenantOutboxDispatcher
 
             await DeliverOneAsync(envelope, ct);
         }
+
+        stopwatch.Stop();
+        _logger.LogInformation(
+            "[DISPATCHER] Batch completed | Claimed={Claimed} | DurationMs={DurationMs}",
+            batch.Count, stopwatch.ElapsedMilliseconds);
         return batch.Count;
     }
 
@@ -180,6 +198,11 @@ public sealed class TenantOutboxDispatcher
 
     private async Task DeliverOneAsync(TenantOutboxEnvelope envelope, CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
+        _logger.LogInformation(
+            "[OUTBOX] Processing message | MessageId={MessageId} | Type={Type} | TenantId={TenantId} | Sequence={Sequence} | Attempt={Attempt}",
+            envelope.EventId, envelope.EventType, envelope.TenantId, envelope.Sequence, envelope.AttemptCount);
+
         TenantOutboxDeliveryResult result;
         try
         {
@@ -198,26 +221,28 @@ public sealed class TenantOutboxDispatcher
         }
         catch (Exception ex)
         {
-            result = TenantOutboxDeliveryResult.RetryLater($"{ex.GetType().Name}: {ex.Message}");
+            result = TenantOutboxDeliveryResult.RetryLater($"{ex.GetType().Name}: delivery failed");
         }
+
+        stopwatch.Stop();
 
         switch (result.Outcome)
         {
             case TenantOutboxDeliveryOutcome.Accepted:
-                await AcknowledgeAsync(envelope, ct);
+                await AcknowledgeAsync(envelope, ct, stopwatch.Elapsed);
                 break;
 
             case TenantOutboxDeliveryOutcome.Rejected:
-                await FailAsync(envelope, result.Error, deadLetter: true, ct);
+                await FailAsync(envelope, result.Error, deadLetter: true, ct, stopwatch.Elapsed);
                 break;
 
             default:
-                await FailAsync(envelope, result.Error, deadLetter: envelope.AttemptCount >= _options.MaxAttempts, ct);
+                await FailAsync(envelope, result.Error, deadLetter: envelope.AttemptCount >= _options.MaxAttempts, ct, stopwatch.Elapsed);
                 break;
         }
     }
 
-    private async Task AcknowledgeAsync(TenantOutboxEnvelope envelope, CancellationToken ct)
+    private async Task AcknowledgeAsync(TenantOutboxEnvelope envelope, CancellationToken ct, TimeSpan duration)
     {
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TenantDbContext>();
@@ -237,17 +262,22 @@ public sealed class TenantOutboxDispatcher
                 .SetProperty(m => m.LastError, (string?)null), ct);
 
         if (rows == 1)
+        {
             DeliveredCounter.Add(1);
+            _logger.LogInformation(
+                "[OUTBOX] Message completed | MessageId={MessageId} | Type={Type} | TenantId={TenantId} | Sequence={Sequence} | Attempt={Attempt} | DurationMs={DurationMs}",
+                envelope.EventId, envelope.EventType, envelope.TenantId, envelope.Sequence, envelope.AttemptCount, duration.TotalMilliseconds);
+        }
         else
         {
             LeaseLostCounter.Add(1);
             _logger.LogWarning(
-                "Outbox event {EventId} was accepted but its lease was lost before acknowledgement; it will be redelivered.",
-                envelope.EventId);
+                "[DISPATCHER] Lease lost | MessageId={MessageId} | Type={Type} | Attempt={Attempt}; redelivery expected.",
+                envelope.EventId, envelope.EventType, envelope.AttemptCount);
         }
     }
 
-    private async Task FailAsync(TenantOutboxEnvelope envelope, string? error, bool deadLetter, CancellationToken ct)
+    private async Task FailAsync(TenantOutboxEnvelope envelope, string? error, bool deadLetter, CancellationToken ct, TimeSpan duration)
     {
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TenantDbContext>();
@@ -272,8 +302,8 @@ public sealed class TenantOutboxDispatcher
             {
                 DeadLetteredCounter.Add(1);
                 _logger.LogError(
-                    "Outbox event {EventId} (tenant {TenantId}, sequence {Sequence}) was dead-lettered after {Attempts} attempts: {Error}. Later events of this tenant are blocked until it is resolved.",
-                    envelope.EventId, envelope.TenantId, envelope.Sequence, envelope.AttemptCount, text);
+                    "[OUTBOX] Message dead-lettered | MessageId={MessageId} | Type={Type} | TenantId={TenantId} | Sequence={Sequence} | Attempt={Attempt}/{Max} | DurationMs={DurationMs} | ErrorType={ErrorType}",
+                    envelope.EventId, envelope.EventType, envelope.TenantId, envelope.Sequence, envelope.AttemptCount, _options.MaxAttempts, duration.TotalMilliseconds, text);
             }
         }
         else
@@ -289,8 +319,8 @@ public sealed class TenantOutboxDispatcher
             {
                 RetriedCounter.Add(1);
                 _logger.LogWarning(
-                    "Outbox event {EventId} delivery failed (attempt {Attempts}); retrying at {Next}: {Error}",
-                    envelope.EventId, envelope.AttemptCount, next, text);
+                    "[OUTBOX] Retry scheduled | MessageId={MessageId} | Type={Type} | TenantId={TenantId} | Sequence={Sequence} | Attempt={Attempt}/{Max} | NextAttempt={NextAttempt} | DurationMs={DurationMs} | ErrorType={ErrorType}",
+                    envelope.EventId, envelope.EventType, envelope.TenantId, envelope.Sequence, envelope.AttemptCount, _options.MaxAttempts, next, duration.TotalMilliseconds, text);
             }
         }
 

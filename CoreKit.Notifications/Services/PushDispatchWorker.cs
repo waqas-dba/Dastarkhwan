@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Access.Contracts;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -38,25 +39,34 @@ public sealed class PushDispatchWorker(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        log.LogInformation("[WORKER] Service started | Name=PushDispatchWorker");
+
         while (!stoppingToken.IsCancellationRequested)
         {
+            var stopwatch = Stopwatch.StartNew();
+            var fanned = 0;
+            var attempted = 0;
+
             try
             {
                 using var _ = rls?.EnterSystem();
                 await using var scope = scopes.CreateAsyncScope();
                 var service = scope.ServiceProvider.GetRequiredService<NotificationsService>();
-                var fanned = await service.FanOutScanAsync(stoppingToken);
-                var attempted = await service.DispatchPendingAsync(stoppingToken);
+                fanned = await service.FanOutScanAsync(stoppingToken);
+                attempted = await service.DispatchPendingAsync(stoppingToken);
+                stopwatch.Stop();
+
                 if (fanned > 0 || attempted > 0)
                     log.LogInformation(
-                        "Push pass fanned out {Fanned} events, attempted {Attempted} deliveries.",
-                        fanned, attempted);
+                        "[WORKER] Processing cycle completed | Fanned={Fanned} | Attempted={Attempted} | DurationMs={DurationMs}",
+                        fanned, attempted, stopwatch.ElapsedMilliseconds);
 
                 var now = (time ?? TimeProvider.System).GetUtcNow().UtcDateTime;
                 if (now - _lastRetentionUtc >= RetentionInterval)
                 {
                     _lastRetentionUtc = now;
                     await service.RunRetentionAsync(stoppingToken);
+                    log.LogInformation("[WORKER] Retention sweep completed");
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -65,6 +75,7 @@ public sealed class PushDispatchWorker(
             }
             catch (Exception ex)
             {
+                stopwatch.Stop();
                 // Sanitized: exception TYPE (and provider SQL state
                 // when present) only — never the exception object.
                 // A DbUpdateException from a device write can carry
@@ -72,9 +83,10 @@ public sealed class PushDispatchWorker(
                 // identifier is credential-like: it must not reach
                 // logs. The pass retries next poll either way.
                 log.LogError(
-                    "Push dispatch pass failed ({ExceptionType}{SqlState}); will retry next poll.",
+                    "[WORKER] Processing cycle failed | ErrorType={ErrorType}{SqlState} | DurationMs={DurationMs}",
                     ex.GetType().Name,
-                    SqlStateOf(ex) is { } state ? $", sqlstate {state}" : string.Empty);
+                    SqlStateOf(ex) is { } state ? $", sqlstate={state}" : string.Empty,
+                    stopwatch.ElapsedMilliseconds);
             }
 
             try
@@ -86,5 +98,7 @@ public sealed class PushDispatchWorker(
                 break;
             }
         }
+
+        log.LogInformation("[WORKER] Service stopped | Name=PushDispatchWorker");
     }
 }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CoreKit.Identity.Interfaces;
 using Dastarkhwan.EmailTemplates;
 using Microsoft.Extensions.Logging;
@@ -44,6 +45,7 @@ public sealed class SendGridEmailSender : IIdentityEmailSender
 
     private async Task SendAsync(Guid userId, string toEmail, string subject, string body, CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
         var payload = new
         {
             personalizations = new[]
@@ -81,13 +83,14 @@ public sealed class SendGridEmailSender : IIdentityEmailSender
                 throw new HttpRequestException(
                     $"SendGrid API error: {(int)response.StatusCode} {response.StatusCode}");
             }
-            _logger.LogInformation("Email sent to user {UserId} via SendGrid: {Subject}", userId, subject);
+            _logger.LogInformation("Email sent to user {UserId} via SendGrid: {Subject} | DurationMs={DurationMs}", userId, subject, stopwatch.ElapsedMilliseconds);
         }
         catch (Exception ex)
         {
+            stopwatch.Stop();
             _logger.LogError(
-                "Failed to send email to user {UserId} via SendGrid: {Subject} ({ErrorKind})",
-                userId, subject, ex.GetType().Name);
+                "Failed to send email to user {UserId} via SendGrid: {Subject} ({ErrorKind}) | DurationMs={DurationMs}",
+                userId, subject, ex.GetType().Name, stopwatch.ElapsedMilliseconds);
             throw;
         }
     }

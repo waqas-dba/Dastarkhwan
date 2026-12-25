@@ -484,8 +484,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                         : null,
                     // Savings vs the final discounted deal leg (deals have
                     // no add-ons, so the leg IS the display price); null
-                    // when any component price is unknown or not positive.
-                    SavingsAmount: item.IsDeal
+                    // when any component price is unknown or not positive,
+                    // and null for a pre-FQA-016 snapshot (no payable
+                    // marker): its frozen component prices may overstate
+                    // the saving, so the claim waits for a republish.
+                    SavingsAmount: item.IsDeal && item.DealComponentPricesPayable
                         ? CatalogPricing.DealSavings(
                             (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
                                 .Select(c => (c.Quantity, c.UnitPrice)), price)
@@ -955,12 +958,15 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // Original = undiscounted leg + the same deltas (the twin of
             // UnitPrice); deal savings use the public menu's exact
             // formula against the final discounted deal leg (deals carry
-            // no modifiers, so the leg is the unit).
+            // no modifiers, so the leg is the unit) — including the
+            // FQA-016 heal: a pre-fix snapshot (no payable marker)
+            // snapshots no savings claim onto the receipt either. The
+            // charged unit above is untouched either way.
             var originalUnit = CatalogPricing.ComposeUnitPrice(basePrice, variantPrice, deltas);
             var discountedLeg = CatalogPricing.ApplyDiscount(
                 (variantPrice ?? basePrice)!.Value,
                 item.DiscountEnabled, item.DiscountType, item.DiscountValue);
-            var savings = item.IsDeal
+            var savings = item.IsDeal && item.DealComponentPricesPayable
                 ? CatalogPricing.DealSavings(
                     (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
                         .Select(c => (c.Quantity, c.UnitPrice)), discountedLeg)

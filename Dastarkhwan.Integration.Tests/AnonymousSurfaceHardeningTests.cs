@@ -65,15 +65,50 @@ public sealed class AnonymousSurfaceHardeningTests
     public void Api1_the_shared_public_policy_is_the_settled_store_public_registration()
     {
         // The policy the plans route names must resolve to the existing
-        // registration: IP-partitioned fixed window, 60/min on the generous
-        // partition (the /qr-scoped stricter partition does not apply to a
-        // /subscription path).
+        // registration: fixed window via the FQA-018 partition decision —
+        // 300/min on the generous partition, keyed by store+IP where the
+        // route names a store and IP-only where it does not (plans has
+        // no store, and neither stricter partition applies to a
+        // /subscription path). The credential (30/min/IP) and table-QR
+        // (120/min/IP) limits are pinned at their unchanged values; the
+        // partition behaviour itself is covered behaviourally by
+        // StorePublicRateLimitPartitionTests.
         Assert.Equal("store.public", StoreEndpointExtensions.StorePublicPolicy);
+        Assert.Equal(300, StoreEndpointExtensions.StorePublicGenerousPermitLimit);
+        Assert.Equal(30, StoreEndpointExtensions.StorePublicOrderCredentialPermitLimit);
+        Assert.Equal(120, StoreEndpointExtensions.StorePublicQrTablePermitLimit);
         var source = ReadSource("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs");
         var registration = Region(source, "AddStorePublicRateLimiting", "private static IResult ToHttp");
         Assert.Contains("limiter.AddPolicy(StorePublicPolicy", registration, StringComparison.Ordinal);
-        Assert.Contains("PermitLimit = 60", registration, StringComparison.Ordinal);
+        Assert.Contains("ResolveStorePublicPartition(", registration, StringComparison.Ordinal);
+        Assert.Contains("PermitLimit = permitLimit", registration, StringComparison.Ordinal);
+        Assert.Contains("Window = TimeSpan.FromMinutes(1)", registration, StringComparison.Ordinal);
+        Assert.Contains("QueueLimit = 0", registration, StringComparison.Ordinal);
         Assert.Contains("httpContext.Connection.RemoteIpAddress", registration, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Fqa020_null_trim_applies_to_public_menu_responses_only()
+    {
+        var source = ReadSource("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs");
+
+        // The trim is WhenWritingNull and only that: WhenWritingDefault
+        // would also drop isAvailable=false / 0 prices, which are real
+        // values that must ship.
+        Assert.Contains("DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull",
+            source, StringComparison.Ordinal);
+        Assert.DoesNotContain("JsonIgnoreCondition.WhenWritingDefault", source, StringComparison.Ordinal);
+
+        // Exactly the two GET menu routes serialize through the trimmed
+        // options via Revalidatable (so the ETag hashes the trimmed
+        // body), and the table-token menu POST serializes trimmed
+        // directly. Profile, policies, branches and the host-resolved
+        // profile keep the untrimmed options — null-vs-absent carries
+        // meaning there (e.g. deliveryZones) — hence four plain
+        // Revalidatable(http, result) call sites remain.
+        Assert.Equal(2, source.Split("Revalidatable(http, result, PublicMenuJsonOptions)").Length - 1);
+        Assert.Equal(1, source.Split("JsonSerializer.Serialize(result, PublicMenuJsonOptions)").Length - 1);
+        Assert.Equal(4, source.Split("Revalidatable(http, result)").Length - 1);
     }
 
     [Fact]
@@ -104,13 +139,15 @@ public sealed class AnonymousSurfaceHardeningTests
 
         // The menu handler carries the identical discipline: exactly one
         // NoStore(http);, before its first failure and success returns.
+        // (FQA-020: the success return is Results.Content with the
+        // null-trimmed menu serialization, no longer Results.Ok.)
         var menuHandler = Region(source, "app.MapPost(\"/qr/table/menu\"",
             "app.MapPost(\"/qr/table/policy\"");
         Assert.Equal(1, menuHandler.Split("NoStore(http);").Length - 1);
         var menuNoStoreAt = menuHandler.IndexOf("NoStore(http);", StringComparison.Ordinal);
         Assert.True(menuNoStoreAt < menuHandler.IndexOf("QrInvalid()", StringComparison.Ordinal),
             "Menu handler: NoStore(http) must precede the first QrInvalid() return.");
-        Assert.True(menuNoStoreAt < menuHandler.IndexOf("Results.Ok", StringComparison.Ordinal),
+        Assert.True(menuNoStoreAt < menuHandler.IndexOf("Results.Content", StringComparison.Ordinal),
             "Menu handler: NoStore(http) must precede the success return.");
 
         // The policy handler carries the identical discipline, plus the

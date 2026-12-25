@@ -667,7 +667,8 @@ public sealed record CatalogStaffMenuItemDto(Guid MenuItemId, Guid ProductId, st
     // Deal (2026-12-15), appended optional, same semantics as the public
     // menu: Components is what is inside; SavingsAmount is what the
     // customer saves vs buying the components separately at their
-    // publish-frozen from-prices, or null when that cannot be proven.
+    // publish-frozen payable prices (FQA-016), or null when that cannot
+    // be proven (including pre-fix snapshots awaiting republish).
     // A deal whose component was deactivated after publish reads
     // IsAvailable=false (Finished) here, exactly as customers see it.
     bool IsDeal = false,
@@ -1043,11 +1044,16 @@ public static class CatalogPricing
     }
 
     /// <summary>
-    /// A deal's honest saving (2026-12-15): sum(quantity x component
-    /// from-price) minus the final discounted deal price leg. Null —
-    /// never an invented number — when the deal leg is unpriced, any
-    /// component's frozen from-price is unknown, or the result is not
-    /// positive (a deal that saves nothing claims nothing).
+    /// A deal's honest saving (2026-12-15; FQA-016): sum(quantity x
+    /// component payable unit price — lower-of-base/cheapest-variant leg
+    /// with the component's own discount applied, frozen at publish)
+    /// minus the final discounted deal price leg. Null — never an
+    /// invented number — when the deal leg is unpriced, any component's
+    /// frozen payable price is unknown, or the result is not positive
+    /// (a deal that saves nothing claims nothing). Callers must also
+    /// suppress the claim for pre-FQA-016 snapshots whose frozen
+    /// component prices predate the payable semantics (the published
+    /// item's DealComponentPricesPayable marker).
     /// </summary>
     public static decimal? DealSavings(
         IEnumerable<(int Quantity, decimal? UnitPrice)> components, decimal? dealPriceLeg)
@@ -1433,9 +1439,11 @@ public sealed record CatalogPublicMenuItemDto(string Name, string? Description,
     decimal? DiscountValue = null,
     // Deal (2026-12-15), appended optional: IsDeal + Components say what
     // is inside the bundle; SavingsAmount = sum(quantity x the
-    // component's publish-frozen from-price) minus the final discounted
-    // deal price leg, carried only when every component price is known
-    // and the saving is positive — otherwise null, never invented. A
+    // component's publish-frozen payable price, FQA-016) minus the final
+    // discounted deal price leg, carried only when every component price
+    // is known, the snapshot froze payable component prices (not a
+    // pre-FQA-016 snapshot awaiting republish), and the saving is positive
+    // — otherwise null, never invented. A
     // deal with a component deactivated after publish is Finished:
     // projected with IsAvailable=false (greyed, x-marked display code),
     // never orderable.

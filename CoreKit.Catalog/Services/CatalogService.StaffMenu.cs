@@ -182,7 +182,10 @@ public sealed partial class CatalogService
                         .Select(c => new CatalogDealComponentSnapshotDto(c.Name, c.Quantity))
                         .ToArray()
                     : null,
-                SavingsAmount: item.IsDeal
+                // FQA-016 heal, same as the public projection: a
+                // pre-fix snapshot (no payable marker) claims no saving
+                // until republish.
+                SavingsAmount: item.IsDeal && item.DealComponentPricesPayable
                     ? CatalogPricing.DealSavings(
                         (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
                             .Select(c => (c.Quantity, c.UnitPrice)), price)

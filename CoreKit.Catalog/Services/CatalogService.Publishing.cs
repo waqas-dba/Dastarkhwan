@@ -537,7 +537,9 @@ public sealed partial class CatalogService
         // Deal (2026-12-15): compositions of the menu's deal products,
         // the component products themselves (they need not be placed on
         // this menu), and their active variants for the publish-frozen
-        // from-price. Three batched queries, only when a deal is placed.
+        // payable component price (FQA-016: the cheapest variant leg is
+        // only the fallback when the component has no base price).
+        // Three batched queries, only when a deal is placed.
         var dealProductIds = products.Values.Where(x => x.IsDeal).Select(x => x.Id).ToArray();
         var dealComponentRows = dealProductIds.Length == 0
             ? new List<CatalogDealComponent>()
@@ -594,9 +596,15 @@ public sealed partial class CatalogService
                 && !branchUnavailableEverywhere;
             if (sellable) sellableCount++;
 
-            // Deal (2026-12-15): freeze the composition with each
-            // component's from-price (lowest active variant, else base
-            // price; null = unknown, savings then read unknown). A deal
+            // Deal (2026-12-15; FQA-016): freeze the composition with
+            // each component's PAYABLE unit price — the admin preview's
+            // semantics, conservative so savings never overstate: the
+            // the lower of the base price and the lowest active variant price,
+            // then the component's own product discount applied (null
+            // leg = unknown, savings then read unknown). Preferring the
+            // variant leg and ignoring the discount froze Rs700 for a
+            // Rs500-base/10%-off component and claimed "Save Rs350"
+            // where the genuine saving was Rs100. A deal
             // never freezes sizes/add-on groups. Structural problems
             // (composition missing/short, a component gone or itself a
             // deal) block publish outright — the snapshot must never
@@ -633,11 +641,21 @@ public sealed partial class CatalogService
                             "catalog.publish_deal_component_unavailable",
                             $"'{product.Name}' contains '{component.Name}', which is turned off — turn it back on, take it out of the deal, or mark the deal sold out before publishing.",
                             product.Name, product.Id, item.Id));
+                    // Lower of base and cheapest variant: a sized
+                    // component charges the variant leg (base ignored),
+                    // an unsized one the base — the lower of the two
+                    // never overstates either way (base 700 / Small 500
+                    // must freeze 500, base 500 / Large 700 freezes 500).
+                    decimal? componentLeg = component.BasePrice;
+                    if (componentVariantPrices.TryGetValue(component.Id, out var cheapestVariant)
+                        && (componentLeg is null || cheapestVariant < componentLeg))
+                        componentLeg = cheapestVariant;
                     frozen.Add(new CatalogPublishedDealComponent(
                         component.Id, component.Name, row.Quantity,
-                        componentVariantPrices.TryGetValue(component.Id, out var fromPrice)
-                            ? fromPrice
-                            : component.BasePrice));
+                        componentLeg is { } leg
+                            ? CatalogPricing.ApplyDiscount(leg, component.DiscountEnabled,
+                                component.DiscountType, component.DiscountValue)
+                            : null));
                 }
                 if (frozen.Sum(c => c.Quantity) < MinDealTotalQuantity)
                     problems.Add(new CatalogPublishProblemDto(
@@ -749,8 +767,13 @@ public sealed partial class CatalogService
                 // product — public/staff projections and order validation
                 // price from this triple, never the draft row.
                 product.DiscountEnabled, product.DiscountType, product.DiscountValue,
-                // Deal (2026-12-15): composition frozen as composed above.
-                product.IsDeal, frozenComponents);
+                // Deal (2026-12-15): composition frozen as composed
+                // above. FQA-016: only this freeze stamps the payable
+                // marker, and only on deals — pre-fix snapshots have no
+                // marker and their savings claim stays suppressed until
+                // republish (see CatalogPublishedItem).
+                product.IsDeal, frozenComponents,
+                DealComponentPricesPayable: product.IsDeal);
         }
 
         var frozenSections = new List<CatalogPublishedSection>();

@@ -13,7 +13,8 @@ namespace CoreKit.Architecture.Tests;
 ///     endpoint is anonymous-only (AllowAnonymous on the resolve route,
 ///     which coexists with the table-QR routes);
 /// (B) the strict rate-limit partition predicate covers /qr/table and
-///     NOT /qr as a whole (so /qr/{token} falls into the 60/min partition);
+///     NOT /qr as a whole (so /qr/{token} falls into the generous
+///     partition — 300/min IP-only for storeless routes since FQA-018);
 /// (C) QRCoder's package reference lives in Dastarkhwan.Integration only —
 ///     no other production project references it (the module-boundary
 ///     matrix covers project references; this pins the PACKAGE).
@@ -93,7 +94,11 @@ public sealed class StoreQrResolutionPinTests
     public void The_strict_rate_limit_partition_covers_qr_table_paths_only()
     {
         var endpoints = ReadProduction("Dastarkhwan.Integration", "Endpoints", "StoreEndpointExtensions.cs");
-        Assert.Contains("StartsWithSegments(\"/qr/table\")", endpoints, StringComparison.Ordinal);
+        // FQA-018: the predicate is the segment-array form inside
+        // ResolveStorePublicPartition (segment-exact, case-insensitive;
+        // behavioural coverage in StorePublicRateLimitPartitionTests).
+        Assert.Contains("string.Equals(table, \"table\"", endpoints, StringComparison.Ordinal);
+        Assert.Contains("StorePublicQrTablePermitLimit", endpoints, StringComparison.Ordinal);
         // The pre-A-02 whole-/qr predicate must not survive anywhere in the
         // limiter: /qr/{token} belongs to the generous partition (D-134).
         Assert.DoesNotContain("StartsWithSegments(\"/qr\")", endpoints, StringComparison.Ordinal);

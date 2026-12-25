@@ -22,9 +22,9 @@ public static class SubscriptionEndpointExtensions
         // per plan, so an unlimited anonymous route is an unauthenticated
         // DB-backed scrape/DoS surface. It carries the shared public
         // rate-limit policy (StoreEndpointExtensions.StorePublicPolicy — the
-        // one reusable public policy, IP-partitioned fixed window; this path
-        // is not /qr-scoped, so it lands in the generous 60/min/IP partition,
-        // the established public posture of the /s storefront reads).
+        // one reusable public policy, fixed window; this storeless path
+        // lands in the generous IP-only partition, 300/min/IP since
+        // FQA-018, the established public posture of the /s storefront reads).
         group.MapGet("/plans", async (int? page, int? pageSize, string? search, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListPlansAsync(false, page ?? 1, pageSize ?? 20, search, ct)))
             .AllowAnonymous().RequireRateLimiting(StoreEndpointExtensions.StorePublicPolicy);

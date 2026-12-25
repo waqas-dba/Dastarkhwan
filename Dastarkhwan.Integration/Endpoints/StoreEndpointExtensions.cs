@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 using CoreKit.Access.Contracts;
 using CoreKit.Access.Endpoints;
@@ -693,7 +694,13 @@ public static class StoreEndpointExtensions
             var result = await menu.GetTableTokenMenuAsync(
                 context.TenantId, context.StoreId, context.StoreName,
                 context.BranchId, context.BranchCode, context.BranchName, ct);
-            return result is null ? QrInvalid() : Results.Ok(result);
+            // FQA-020 payload trim: same null-omitting menu serialization
+            // as the two public GET menu routes (PublicMenuJsonOptions).
+            // NoStore above and the identical QrInvalid are untouched.
+            return result is null
+                ? QrInvalid()
+                : Results.Content(
+                    JsonSerializer.Serialize(result, PublicMenuJsonOptions), "application/json");
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         // The table-token published-policy read (table/QR terms consent):
         // the seated guest reads the store's CURRENT published Ordering
@@ -805,7 +812,8 @@ public static class StoreEndpointExtensions
     /// never the id-based trusted resolvers (STR-SEC-017: their inputs must
     /// not be request data, and the slug IS request data). Every route
     /// carries the "store.public" rate-limit policy (STR-SEC-011; the
-    /// generous 60/min/IP partition — the stricter partition is /qr-scoped).
+    /// generous partition is 300/min per store+IP since FQA-018 — the
+    /// stricter partitions are the order-credential and /qr/table ones).
     /// No shared/stale caching (STR-NFR-004): a stale open/suspended
     /// answer is a correctness bug, so successes are private + no-cache
     /// with an ETag (Q-15d, L10-04) — the handler and its visibility
@@ -870,14 +878,14 @@ public static class StoreEndpointExtensions
             NoStore(http);
             if (!TryParseChannel(http, out var channel)) return StorefrontNotFound();
             var result = await menu.GetPublicMenuAsync(slug, channel, ct);
-            return result is null ? StorefrontNotFound() : Revalidatable(http, result);
+            return result is null ? StorefrontNotFound() : Revalidatable(http, result, PublicMenuJsonOptions);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         app.MapGet("/s/{slug}/branches/{code}/menu", async (string slug, string code, HttpContext http, ICatalogPublicMenu menu, CancellationToken ct) =>
         {
             NoStore(http);
             if (!TryParseChannel(http, out var channel)) return StorefrontNotFound();
             var result = await menu.GetPublicBranchMenuAsync(slug, code, channel, ct);
-            return result is null ? StorefrontNotFound() : Revalidatable(http, result);
+            return result is null ? StorefrontNotFound() : Revalidatable(http, result, PublicMenuJsonOptions);
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }
@@ -910,6 +918,18 @@ public static class StoreEndpointExtensions
 
     private static readonly JsonSerializerOptions PublicJsonOptions = new(JsonSerializerDefaults.Web);
 
+    /// <summary>FQA-020 scoped payload trim, public MENU responses only
+    /// (the two GET menu routes and the table-token menu POST): null
+    /// properties are omitted — the FE's PublicMenuItem fields are all
+    /// optional-nullable, so absent reads exactly as null, and a large
+    /// menu stops shipping a `"field":null,` per unset field per item.
+    /// Deliberately NOT applied to profile/branches/policies, where
+    /// null-vs-absent carries meaning (e.g. deliveryZones), and NOT
+    /// WhenWritingDefault: isAvailable=false and a 0 price are real
+    /// values that must ship.</summary>
+    private static readonly JsonSerializerOptions PublicMenuJsonOptions =
+        new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+
     /// <summary>Q-15d (L10-04): revalidation for public GET successes.
     /// The handler has ALREADY run the visibility/suspension check for
     /// this request; the ETag is a hash of the exact body it produced,
@@ -918,10 +938,12 @@ public static class StoreEndpointExtensions
     /// private + no-cache: the customer's own browser may store the
     /// body but must revalidate before every use, and no shared/CDN
     /// cache may store it at all (the STR-NFR-004 suspension rule).
-    /// Failures never reach here and stay no-store.</summary>
-    private static IResult Revalidatable<T>(HttpContext http, T result)
+    /// Failures never reach here and stay no-store. The optional
+    /// options parameter exists for the FQA-020 menu trim: the ETag
+    /// hashes the exact serialized body either way, trimmed or not.</summary>
+    private static IResult Revalidatable<T>(HttpContext http, T result, JsonSerializerOptions? options = null)
     {
-        var json = JsonSerializer.Serialize(result, PublicJsonOptions);
+        var json = JsonSerializer.Serialize(result, options ?? PublicJsonOptions);
         var hash = System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(json));
         var etag = $"\"q15-{Convert.ToHexString(hash)[..32].ToLowerInvariant()}\"";
@@ -1075,8 +1097,171 @@ public static class StoreEndpointExtensions
         return app;
     }
 
+    /// <summary>FQA-018 sizing, generous partition: 300 permits/min per
+    /// store+IP. A storefront page load fans out to ~3-5 public calls
+    /// (profile with branches embedded, menu, policies on demand;
+    /// checkout revalidates menu+terms), so 300/min ≈ 60-100 page
+    /// loads/min from one carrier-NAT egress IP against ONE shop —
+    /// versus the old shared 60/min/IP across every store and route,
+    /// which 429'd every shop after ~15-20 loads/min from one NAT IP.
+    /// A single-IP script is still capped at 5 req/s sustained against
+    /// one store, and order placement inside this partition is
+    /// separately anti-spam capped per tenant+IP
+    /// (AnonymousOrderAntiSpam), so the browsing bucket no longer
+    /// doubles as the order-spam wall.</summary>
+    public const int StorePublicGenerousPermitLimit = 300;
+
+    /// <summary>S-01 order-credential partition limit — unchanged by
+    /// FQA-018 (see ResolveStorePublicPartition).</summary>
+    public const int StorePublicOrderCredentialPermitLimit = 30;
+
+    /// <summary>B9 table-QR partition limit — unchanged by FQA-018
+    /// (see ResolveStorePublicPartition).</summary>
+    public const int StorePublicQrTablePermitLimit = 120;
+
+    /// <summary>
+    /// The store.public partition decision, extracted as a pure function
+    /// so it is behaviourally testable without a host (public because
+    /// Dastarkhwan.Integration has no InternalsVisibleTo grant and none
+    /// is added casually; the StorePublicPolicy constant is the
+    /// precedent). Inputs are the raw request path, the raw Host header
+    /// value (port included) and the caller IP string; no DB lookup
+    /// happens in the limiter.
+    ///
+    /// Partitions, in precedence order:
+    /// 1. Order-credential routes (S-01): 30/min, keyed by IP ONLY —
+    ///    never slug/order-number/phone/token, which are
+    ///    attacker-mintable keys that would let probing rotate buckets.
+    ///    A genuine customer polls status every ~30s (2/min) plus a
+    ///    receipt/WhatsApp tap, so 30/min covers ~10 customers behind
+    ///    one NAT egress while credential guessing and enumeration
+    ///    probing throttle independently of menu browsing. UNCHANGED.
+    /// 2. Table-token routes /qr/table… (STR-SEC-011, B9): 120/min,
+    ///    IP only — never the token or its hash (unbounded,
+    ///    attacker-mintable, and token material must not enter limiter
+    ///    state). Polling is validate+bill every ~30s per diner
+    ///    (2-4/min each); 120/min covers ~30-60 polling diners behind
+    ///    one NAT egress, and guessing a 256-bit token stays a
+    ///    non-event. UNCHANGED.
+    /// 3. Everything else (generous, FQA-018): 300/min keyed by
+    ///    store+IP so one shop's crowd behind a NAT egress cannot
+    ///    consume another shop's budget from the same IP, while the
+    ///    same store+IP is still limited. Store identity comes from
+    ///    the path slug (/s/{slug}/…, which also covers order
+    ///    placement) or, for the host-resolved custom-domain routes
+    ///    (/domains/current[/storefront]), the Host header. Routes
+    ///    with no store identity — anonymous /subscription/plans,
+    ///    /qr/{token} resolve (A-02: a shop-wall QR scanned by many
+    ///    customers behind one NAT egress belongs in the generous
+    ///    partition, not the strict one), /domains/resolve (host in
+    ///    the query, not the presented host) — stay IP-only.
+    ///
+    /// Slug/host keys are normalised (lower-cased; host port and one
+    /// trailing dot stripped) because routing and DNS are
+    /// case-insensitive: rotating case must not reset a bucket. Shape
+    /// is validated (slug ≤64 chars of [a-z0-9-]; host ≤253 chars of
+    /// DNS labels) and anything malformed falls back to the IP-only
+    /// key, so attacker-minted garbage cannot create unbounded
+    /// partitions. A WELL-FORMED fake slug/host still mints its own
+    /// partition — the accepted tradeoff: it only ever reaches the
+    /// cheap identical-404 path (no profile/menu payload is built),
+    /// it cannot reset or drain the real store's bucket (a spoofed
+    /// slug is a different key; the real slug from the attacker's IP
+    /// draws only on that IP's budget for that store), and bounding
+    /// cardinality harder would need a DB lookup or a shared IP
+    /// ceiling in the limiter — the first is too costly per request,
+    /// the second reintroduces the NAT collateral FQA-018 removes.
+    /// </summary>
+    public static (string PartitionKey, int PermitLimit) ResolveStorePublicPartition(
+        string? path, string? host, string ip)
+    {
+        var segments = path?.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            ?? Array.Empty<string>();
+        if (IsPublicOrderCredentialPath(segments))
+            return ($"store-public:order-access:ip:{ip}", StorePublicOrderCredentialPermitLimit);
+        if (segments is [var qr, var table, ..]
+            && string.Equals(qr, "qr", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(table, "table", StringComparison.OrdinalIgnoreCase))
+            return ($"store-public:qr:ip:{ip}", StorePublicQrTablePermitLimit);
+        if (segments is [var s, var rawSlug, ..]
+            && string.Equals(s, "s", StringComparison.OrdinalIgnoreCase)
+            && TryNormalizeSlug(rawSlug, out var slug))
+            return ($"store-public:store:{slug}:ip:{ip}", StorePublicGenerousPermitLimit);
+        if (IsHostResolvedPath(segments) && TryNormalizeHost(host, out var normalizedHost))
+            return ($"store-public:host:{normalizedHost}:ip:{ip}", StorePublicGenerousPermitLimit);
+        return ($"store-public:ip:{ip}", StorePublicGenerousPermitLimit);
+    }
+
+    /// <summary>The host-resolved custom-domain routes: the presented
+    /// Host header (after trusted-proxy forwarded-headers processing)
+    /// is the store identity. /domains/resolve is deliberately absent
+    /// — its host rides the query string, so it stays IP-only.</summary>
+    private static bool IsHostResolvedPath(string[] segments)
+        => (segments.Length == 2
+                || (segments.Length == 3
+                    && string.Equals(segments[2], "storefront", StringComparison.OrdinalIgnoreCase)))
+            && string.Equals(segments[0], "domains", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(segments[1], "current", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Slug shape gate for partition keys: 1-80 chars of
+    /// (the minted-slug range is 3-80 — StoreService.NormalizeSlug)
+    /// [a-z0-9-] after lower-casing (routing is case-insensitive, so
+    /// case variants share one bucket). Anything else — underscores,
+    /// dots, percent-escapes, unicode, overlong — is not a slug this
+    /// platform mints and falls back to the IP-only key.</summary>
+    private static bool TryNormalizeSlug(string raw, out string slug)
+    {
+        slug = string.Empty;
+        if (raw.Length is 0 or > 80) return false;
+        var lowered = raw.ToLowerInvariant();
+        foreach (var c in lowered)
+            if (c is not ((>= 'a' and <= 'z') or (>= '0' and <= '9') or '-'))
+                return false;
+        slug = lowered;
+        return true;
+    }
+
+    /// <summary>Host shape gate for partition keys: port stripped,
+    /// lower-cased, one trailing dot stripped (example.com. is the
+    /// same host and must share the bucket), then DNS-label shape —
+    /// total ≤253, labels 1-63 of [a-z0-9-], no leading/trailing
+    /// hyphen per label (punycode xn--… passes). IP literals, IPv6
+    /// brackets, underscores, whitespace and bad ports fall back to
+    /// the IP-only key: a custom domain is never any of those.</summary>
+    private static bool TryNormalizeHost(string? raw, out string host)
+    {
+        host = string.Empty;
+        if (string.IsNullOrEmpty(raw) || raw.Length > 259) return false;
+        var candidate = raw;
+        var colon = candidate.LastIndexOf(':');
+        if (colon >= 0)
+        {
+            var port = candidate[(colon + 1)..];
+            if (port.Length is 0 or > 5 || port.Any(c => c is < '0' or > '9'))
+                return false;
+            candidate = candidate[..colon];
+            if (candidate.Contains(':')) return false; // IPv6 / garbage
+        }
+        if (candidate.EndsWith('.')) candidate = candidate[..^1];
+        if (candidate.Length is 0 or > 253) return false;
+        var lowered = candidate.ToLowerInvariant();
+        foreach (var label in lowered.Split('.'))
+        {
+            if (label.Length is 0 or > 63 || label[0] == '-' || label[^1] == '-')
+                return false;
+            foreach (var c in label)
+                if (c is not ((>= 'a' and <= 'z') or (>= '0' and <= '9') or '-'))
+                    return false;
+        }
+        host = lowered;
+        return true;
+    }
+
     /// <summary>Registers the "store.public" policy beside the host's other
-    /// rate-limit policies (the AddTenantRateLimiting precedent).</summary>
+    /// rate-limit policies (the AddTenantRateLimiting precedent). The
+    /// partition decision itself lives in ResolveStorePublicPartition;
+    /// fixed window 1 minute, QueueLimit 0 and the 429 + Retry-After
+    /// behaviour are as before.</summary>
     public static IServiceCollection AddStorePublicRateLimiting(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddRateLimiter(limiter =>
@@ -1084,50 +1269,17 @@ public static class StoreEndpointExtensions
             limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
             limiter.AddPolicy(StorePublicPolicy, httpContext =>
             {
-                // Partition by caller IP only — never by the token or its hash:
-                // token-keyed partitions are unbounded and attacker-mintable,
-                // and would write token material into limiter state.
                 var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-                // Token validation gets its own partition (STR-SEC-011).
-                // B9 sizing: legitimate polling is validate + bill every
-                // ~30s per diner (2-4/min each), and a busy branch's diners
-                // share one carrier-NAT egress IP — the old 20/min 429'd
-                // ~5-10 polling tables. 120/min/IP covers ~30-60 polling
-                // diners plus orders, while online guessing of a 256-bit
-                // token space stays a non-event. All other
-                // anonymous Store routes share the generous partition (a
-                // storefront page legitimately fans out).
-                // A-02 narrowing (D-134): the strict partition covers the
-                // TABLE token paths (/qr/table…) only. The store/branch
-                // resolve route /qr/{token} falls into the generous
-                // 60/min/IP partition with the rest of the storefront — a
-                // shop-wall QR is scanned by many customers behind one
-                // carrier-grade NAT egress IP, and a strict limit would 429
-                // legitimate shoppers at a busy branch.
-                // S-01 (L4-01): the public order credential routes
-                // (status / receipt / cancel / whatsapp-link under
-                // /s/{slug}/orders/{orderNumber}/…) get their OWN
-                // partition, tighter than the shared storefront budget
-                // and not competing with it: 30/min/IP. A genuine
-                // customer polls status every ~30s (2/min) plus a receipt
-                // or WhatsApp tap, so 30/min still covers ~10 customers
-                // behind one carrier-NAT egress IP, while credential
-                // guessing (already a non-event against a 256-bit token)
-                // and phone/number enumeration probing are throttled
-                // independently of menu browsing. Partitioned by IP only
-                // — never by slug, order number, phone or token, which
-                // are attacker-mintable partition keys.
-                if (IsPublicOrderCredentialPath(httpContext.Request.Path))
-                    return RateLimitPartition.GetFixedWindowLimiter(
-                        $"store-public:order-access:ip:{ip}",
-                        _ => new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
-                return httpContext.Request.Path.StartsWithSegments("/qr/table")
-                    ? RateLimitPartition.GetFixedWindowLimiter(
-                        $"store-public:qr:ip:{ip}",
-                        _ => new FixedWindowRateLimiterOptions { PermitLimit = 120, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 })
-                    : RateLimitPartition.GetFixedWindowLimiter(
-                        $"store-public:ip:{ip}",
-                        _ => new FixedWindowRateLimiterOptions { PermitLimit = 60, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
+                var (partitionKey, permitLimit) = ResolveStorePublicPartition(
+                    httpContext.Request.Path.Value, httpContext.Request.Host.Value, ip);
+                return RateLimitPartition.GetFixedWindowLimiter(
+                    partitionKey,
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = permitLimit,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0
+                    });
             });
         });
         return services;
@@ -1137,14 +1289,13 @@ public static class StoreEndpointExtensions
     /// /s/{slug}/orders/{orderNumber}/(status|receipt|cancel|whatsapp-link).
     /// Segment-exact, so placement (/s/{slug}/orders,
     /// /s/{slug}/branches/{code}/orders) and every browsing route stay in
-    /// the shared partition. The literal segments compare
+    /// the generous partition. The literal segments compare
     /// OrdinalIgnoreCase: routing itself is case-insensitive, so
     /// /S/{slug}/ORDERS/{orderNumber}/STATUS reaches the same handler
     /// and must draw from the same 30/min partition, not slip into the
-    /// shared 60/min one by capitalisation.</summary>
-    private static bool IsPublicOrderCredentialPath(PathString path)
+    /// generous one by capitalisation.</summary>
+    private static bool IsPublicOrderCredentialPath(string[] segments)
     {
-        var segments = path.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries);
         return segments is { Length: 5 }
             && string.Equals(segments[0], "s", StringComparison.OrdinalIgnoreCase)
             && string.Equals(segments[2], "orders", StringComparison.OrdinalIgnoreCase)

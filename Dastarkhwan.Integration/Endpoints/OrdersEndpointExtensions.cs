@@ -338,7 +338,8 @@ public static class OrdersEndpointExtensions
     /// The public ordering surface (design §10/§12): a SEPARATE mapping under
     /// <c>/s</c>, riding the same storefront discipline as ST-09 — anonymous
     /// opted into PER ENDPOINT, the shared "store.public" rate-limit policy
-    /// (60/min/IP; no new policy), and no-store on every response. The handlers
+    /// (300/min per store+IP since FQA-018; no new policy), and no-store
+    /// on every response. The handlers
     /// are handed only IOrderPublicService — never IOrderService (its guards
     /// need an authenticated tenant context). Store/branch resolution, channel
     /// eligibility and pricing all happen inside the service via

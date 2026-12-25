@@ -2159,56 +2159,116 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
         if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
             q = q.Where(x => authorized.Contains(x.BranchId));
-        // D-115 (N-22): aggregation happens IN THE DATABASE (GroupBy +
-        // aggregate queries) — the previous implementation loaded the whole
-        // unbounded range into memory and summed there. The DTO contract is
-        // unchanged apart from the two D-115 money fields appended to it.
-        var totalOrders = await q.CountAsync(ct);
-        var byStatus = await q.GroupBy(x => x.OrderStatus)
-            .Select(g => new { g.Key, Count = g.Count() }).ToListAsync(ct);
-        var byChannel = await q.GroupBy(x => x.Channel)
-            .Select(g => new { g.Key, Count = g.Count() }).ToListAsync(ct);
-        var byType = await q.GroupBy(x => x.OrderType)
-            .Select(g => new { g.Key, Count = g.Count() }).ToListAsync(ct);
-        var live = q.Where(x => x.OrderStatus != OrderStatus.Cancelled && x.OrderStatus != OrderStatus.Rejected);
-        var dead = q.Where(x => x.OrderStatus == OrderStatus.Cancelled || x.OrderStatus == OrderStatus.Rejected);
+        // FQA-019: ONE grouped aggregate query replaces the previous 17
+        // sequential aggregates (count + 3 group-bys + 13 sums/first-row)
+        // that each rescanned this same filtered set — at 250k orders the
+        // 180-day dashboard summary paid ~2.4s of repeated scans, ~11x the
+        // 7-day cost, as a noisy neighbour on every other tenant.
+        // Aggregation still happens IN THE DATABASE (D-115 N-22): at most
+        // statuses × channels × types rows (7×3×4 = 84) come back, never
+        // order rows. The group key carries OrderStatus, so every figure
+        // the old queries computed over a status-defined subset (Completed
+        // sales/breakouts, live collected/outstanding, dead held cash, the
+        // due/unfinished split) derives exactly from the plain per-group
+        // column sums below — the subsets partition the groups and decimal
+        // addition/subtraction is exact, so no figure moves by a paisa.
+        // Deliberately NOT parallelised: one DbContext, one tenant/RLS
+        // session, sequential by design.
+        var groups = await q
+            .GroupBy(x => new { x.OrderStatus, x.Channel, x.OrderType })
+            .Select(g => new
+            {
+                g.Key.OrderStatus,
+                g.Key.Channel,
+                g.Key.OrderType,
+                Count = g.Count(),
+                Total = g.Sum(x => x.Total),
+                AmountPaid = g.Sum(x => x.AmountPaid),
+                AmountRefunded = g.Sum(x => x.AmountRefunded),
+                Subtotal = g.Sum(x => x.Subtotal),
+                DiscountAmount = g.Sum(x => x.DiscountAmount),
+                TaxAmount = g.Sum(x => x.TaxAmount),
+                DeliveryCharge = g.Sum(x => x.DeliveryCharge),
+                ServiceChargeAmount = g.Sum(x => x.ServiceChargeAmount),
+                // Currency rides along as the group's minimum (semantics
+                // note at the report construction below).
+                Currency = g.Min(x => x.Currency),
+            })
+            .ToListAsync(ct);
+
+        var totalOrders = 0;
+        var byStatus = new Dictionary<OrderStatus, int>();
+        var byChannel = new Dictionary<OrderChannel, int>();
+        var byType = new Dictionary<OrderType, int>();
+        // Sales count Completed only; collected is recorded money, kept
+        // distinct from order totals (design §10).
+        decimal salesTotal = 0m, collected = 0m, outstanding = 0m;
+        // D-115 (N-04c): cash collected on cancelled/rejected orders and
+        // not yet refunded stays VISIBLE (held) instead of vanishing from
+        // every money figure; refunds handed back are reported too.
+        decimal heldOnCancelled = 0m, refunded = 0m;
+        // D-118 (F1) + D-133 (A-05): the money breakouts over the SAME
+        // Completed set SalesTotal counts, so the report reconciles:
+        // SalesTotal == SubtotalTotal − DiscountAmountTotal
+        // + TaxAmountTotal + ServiceChargeAmountTotal
+        // + DeliveryChargeTotal.
+        decimal subtotalTotal = 0m, discountTotal = 0m, taxTotal = 0m,
+            deliveryChargeTotal = 0m, serviceChargeTotal = 0m;
+        // MVP-14 due/unfinished split of OutstandingAmount.
+        decimal outstandingDue = 0m, outstandingUnfinished = 0m;
+
+        foreach (var g in groups)
+        {
+            totalOrders += g.Count;
+            byStatus[g.OrderStatus] = byStatus.GetValueOrDefault(g.OrderStatus) + g.Count;
+            byChannel[g.Channel] = byChannel.GetValueOrDefault(g.Channel) + g.Count;
+            byType[g.OrderType] = byType.GetValueOrDefault(g.OrderType) + g.Count;
+            refunded += g.AmountRefunded;
+            var netCollected = g.AmountPaid - g.AmountRefunded;
+            var balance = g.Total - netCollected;
+            if (g.OrderStatus is OrderStatus.Cancelled or OrderStatus.Rejected)
+            {
+                heldOnCancelled += netCollected;
+                continue;
+            }
+            collected += netCollected;
+            outstanding += balance;
+            if (g.OrderStatus == OrderStatus.Completed)
+            {
+                salesTotal += g.Total;
+                subtotalTotal += g.Subtotal;
+                discountTotal += g.DiscountAmount;
+                taxTotal += g.TaxAmount;
+                deliveryChargeTotal += g.DeliveryCharge;
+                serviceChargeTotal += g.ServiceChargeAmount;
+                outstandingDue += balance;
+            }
+            else
+            {
+                outstandingUnfinished += balance;
+            }
+        }
+
         var report = new OrderSummaryReportDto(
             fromUtc, toUtc, branchId, totalOrders,
-            byStatus.ToDictionary(g => g.Key, g => g.Count),
-            byChannel.ToDictionary(g => g.Key, g => g.Count),
-            byType.ToDictionary(g => g.Key, g => g.Count),
-            // Sales count Completed only; collected is recorded money, kept
-            // distinct from order totals (design §10).
-            await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.Total, ct) ?? 0m,
-            await live.SumAsync(x => (decimal?)(x.AmountPaid - x.AmountRefunded), ct) ?? 0m,
-            await live.SumAsync(x => (decimal?)(x.Total - (x.AmountPaid - x.AmountRefunded)), ct) ?? 0m,
-            await q.Select(x => x.Currency).FirstOrDefaultAsync(ct) ?? "PKR",
-            // D-115 (N-04c): cash collected on cancelled/rejected orders and
-            // not yet refunded stays VISIBLE here instead of vanishing from
-            // every money figure; refunds handed back are reported too.
-            await dead.SumAsync(x => (decimal?)(x.AmountPaid - x.AmountRefunded), ct) ?? 0m,
-            await q.SumAsync(x => (decimal?)x.AmountRefunded, ct) ?? 0m,
-            // D-118 (F1): the money breakouts over the SAME Completed set
-            // SalesTotal counts, as five more DB-side SumAsync aggregates
-            // (the N-22 pattern — never in-memory), so the report
-            // reconciles: SalesTotal == SubtotalTotal − DiscountAmountTotal
-            // + TaxAmountTotal + ServiceChargeAmountTotal
-            // + DeliveryChargeTotal.
-            // D-133 (A-05): ServiceChargeAmountTotal joins the breakouts
-            // on the same Completed-only DB-side pattern, and the identity
-            // becomes SalesTotal == SubtotalTotal − DiscountAmountTotal
-            // + TaxAmountTotal + ServiceChargeAmountTotal
-            // + DeliveryChargeTotal.
-            SubtotalTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.Subtotal, ct) ?? 0m,
-            DiscountAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.DiscountAmount, ct) ?? 0m,
-            TaxAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.TaxAmount, ct) ?? 0m,
-            DeliveryChargeTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.DeliveryCharge, ct) ?? 0m,
-            ServiceChargeAmountTotal: await q.Where(x => x.OrderStatus == OrderStatus.Completed).SumAsync(x => (decimal?)x.ServiceChargeAmount, ct) ?? 0m,
-            // MVP-14 due/unfinished split of OutstandingAmount.
-            OutstandingDueAmount: await q.Where(x => x.OrderStatus == OrderStatus.Completed)
-                .SumAsync(x => (decimal?)(x.Total - (x.AmountPaid - x.AmountRefunded)), ct) ?? 0m,
-            OutstandingUnfinishedAmount: await live.Where(x => x.OrderStatus != OrderStatus.Completed)
-                .SumAsync(x => (decimal?)(x.Total - (x.AmountPaid - x.AmountRefunded)), ct) ?? 0m);
+            byStatus, byChannel, byType,
+            salesTotal, collected, outstanding,
+            // Currency was previously an unordered FirstOrDefault over the
+            // filtered set: an arbitrary row's currency when a range mixed
+            // currencies (undefined behaviour — a tenant trades in one).
+            // FQA-019 tightens it to a deterministic pick, the smallest
+            // currency code present, from the per-group minima above.
+            // Single-currency ranges (the only real case) are unchanged,
+            // and the empty range still answers "PKR".
+            groups.Select(g => g.Currency).Min(StringComparer.Ordinal) ?? "PKR",
+            heldOnCancelled, refunded,
+            SubtotalTotal: subtotalTotal,
+            DiscountAmountTotal: discountTotal,
+            TaxAmountTotal: taxTotal,
+            DeliveryChargeTotal: deliveryChargeTotal,
+            ServiceChargeAmountTotal: serviceChargeTotal,
+            OutstandingDueAmount: outstandingDue,
+            OutstandingUnfinishedAmount: outstandingUnfinished);
         return OrdersResult<OrderSummaryReportDto>.Success(report);
     }
 

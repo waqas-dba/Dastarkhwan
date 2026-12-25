@@ -15,7 +15,7 @@ namespace CoreKit.Catalog.Tests;
 /// ruling): a deal is a bundle product — own price legs, discount may
 /// apply, components are distinct standard products of the same store
 /// (no nesting), composition frozen at publish with component
-/// from-prices for an honest savings figure, live component
+/// payable prices for an honest savings figure (FQA-016), live component
 /// availability (deactivated component = Finished deal), order
 /// validation charges the deal price and carries the components for
 /// the kitchen, and the delete guards. COMPILE-VERIFIED ONLY in the
@@ -404,6 +404,224 @@ public sealed class CatalogDealTests : IDisposable
         var mystery = items.Single(i => i.Name == "Mystery Deal");
         Assert.True(mystery.IsDeal);
         Assert.Null(mystery.SavingsAmount);
+    }
+
+    // FQA-016: the frozen component price is the PAYABLE price (admin
+    // preview semantics) — lower of base price and cheapest active
+    // variant, component discount applied — so "Save Rs X" can never
+    // overstate. QA repro: Burger base 500 / Large 700 / 10% off +
+    // Fries 200, deal 550 claimed Save 350; genuine saving is 100
+    // (450 + 200 - 550). Charged total was always correct.
+    [Fact]
+    public async Task DealSavings_FrozenComponentPricesArePayable_Fqa016()
+    {
+        var scenario = await ScenarioAsync();
+        var service = scenario.Service;
+
+        async Task<CatalogProductDto> Product(string name, decimal? basePrice,
+            CatalogDiscountType? discountType = null, decimal? discountValue = null)
+            => (await CatalogSeed.CreateProductAsync(service, new CreateCatalogProductRequest(
+                name, BasePrice: basePrice,
+                DiscountEnabled: discountType is not null,
+                DiscountType: discountType, DiscountValue: discountValue))).Value!;
+
+        async Task<CatalogMenuItemDto> Deal(string name, decimal price,
+            params CatalogDealComponentRequest[] components)
+        {
+            var deal = (await CatalogSeed.CreateProductAsync(service,
+                new CreateCatalogProductRequest(name, BasePrice: price, IsDeal: true,
+                    DealComponents: components))).Value!;
+            return (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
+                new CreateCatalogMenuItemRequest(deal.Id))).Value!;
+        }
+
+        // QA repro exactly.
+        var duoBurger = await Product("Duo Burger", 500m, CatalogDiscountType.Percentage, 10m);
+        await service.CreateVariantAsync(duoBurger.Id,
+            new CreateCatalogVariantRequest("Large", Price: 700m));
+        var duoFries = await Product("Duo Fries", 200m);
+        var duoItem = await Deal("Duo Deal", 550m,
+            Component(duoBurger.Id, 1), Component(duoFries.Id, 1));
+
+        // Variant-only component: no base, variants 700/600, 10% off
+        // -> payable leg is the cheapest variant discounted: 540.
+        var wrap = await Product("Variant Wrap", null, CatalogDiscountType.Percentage, 10m);
+        await service.CreateVariantAsync(wrap.Id,
+            new CreateCatalogVariantRequest("Large", Price: 700m));
+        await service.CreateVariantAsync(wrap.Id,
+            new CreateCatalogVariantRequest("Regular", Price: 600m));
+        await Deal("Wrap Deal", 900m, Component(wrap.Id, 2));
+
+        // Fixed-amount component discount, base beats the variant leg:
+        // 500 - 75 = 425 payable, + 200 fries, deal 550 -> save 75.
+        var fixedKarahi = await Product("Fixed Karahi", 500m,
+            CatalogDiscountType.FixedAmount, 75m);
+        await service.CreateVariantAsync(fixedKarahi.Id,
+            new CreateCatalogVariantRequest("Large", Price: 700m));
+        await Deal("Fixed Deal", 550m,
+            Component(fixedKarahi.Id, 1), Component(duoFries.Id, 1));
+
+        // No discount, base + variant: leg is the base (500), never the
+        // variant (700): 500 + 200 - 550 = save 150.
+        var plainBurger = await Product("Plain Burger", 500m);
+        await service.CreateVariantAsync(plainBurger.Id,
+            new CreateCatalogVariantRequest("Large", Price: 700m));
+        await Deal("Plain Deal", 550m,
+            Component(plainBurger.Id, 1), Component(duoFries.Id, 1));
+
+        // Variant cheaper than base: a sized component charges the
+        // variant leg, so the frozen leg is the LOWER price (500),
+        // never the base (700): 500 + 200 - 550 = save 150.
+        var smallBurger = await Product("Small Burger", 700m);
+        await service.CreateVariantAsync(smallBurger.Id,
+            new CreateCatalogVariantRequest("Small", Price: 500m));
+        await Deal("Small Deal", 550m,
+            Component(smallBurger.Id, 1), Component(duoFries.Id, 1));
+
+        // Deal price equals the components separately: no claim.
+        await Deal("No Save Deal", 700m,
+            Component(plainBurger.Id, 1), Component(duoFries.Id, 1));
+
+        // Unknown component price: savings unknown, never invented.
+        var mystery = await Product("Unknown Side", null);
+        await Deal("Unknown Deal", 300m,
+            Component(mystery.Id, 1), Component(duoFries.Id, 1));
+
+        var published = await service.PublishMenuAsync(scenario.MenuId);
+        Assert.True(published.IsSuccess, published.Failure?.Message);
+
+        // Frozen snapshot: payable component prices + marker stamped by
+        // this publish on every deal.
+        var snapshot = await _db.PublishedMenus.IgnoreQueryFilters()
+            .AsNoTracking().SingleAsync();
+        var frozen = CatalogPublishedContentSerializer.Deserialize(snapshot.Content);
+        Assert.NotNull(frozen);
+        var frozenDeals = frozen!.Sections.SelectMany(s => s.Items)
+            .Concat(frozen.UnsectionedItems).Where(i => i.IsDeal)
+            .ToDictionary(i => i.Name);
+        Assert.All(frozenDeals.Values, i => Assert.True(i.DealComponentPricesPayable));
+        decimal? FrozenComponent(string deal, string component) => frozenDeals[deal]
+            .Components!.Single(c => c.Name == component).UnitPrice;
+        Assert.Equal(450m, FrozenComponent("Duo Deal", "Duo Burger"));
+        Assert.Equal(200m, FrozenComponent("Duo Deal", "Duo Fries"));
+        Assert.Equal(540m, FrozenComponent("Wrap Deal", "Variant Wrap"));
+        Assert.Equal(425m, FrozenComponent("Fixed Deal", "Fixed Karahi"));
+        Assert.Equal(500m, FrozenComponent("Plain Deal", "Plain Burger"));
+        Assert.Equal(500m, FrozenComponent("Small Deal", "Small Burger"));
+        Assert.Null(FrozenComponent("Unknown Deal", "Unknown Side"));
+
+        // Public projection: genuine savings only.
+        var menu = await Resolver().GetPublicMenuAsync("al-noor");
+        var items = menu!.Sections.SelectMany(s => s.Items).ToDictionary(i => i.Name);
+        Assert.Equal(550m, items["Duo Deal"].Price);
+        Assert.Equal(100m, items["Duo Deal"].SavingsAmount);
+        Assert.Equal(180m, items["Wrap Deal"].SavingsAmount);
+        Assert.Equal(75m, items["Fixed Deal"].SavingsAmount);
+        Assert.Equal(150m, items["Plain Deal"].SavingsAmount);
+        Assert.Equal(150m, items["Small Deal"].SavingsAmount);
+        Assert.Null(items["No Save Deal"].SavingsAmount);
+        Assert.Null(items["Unknown Deal"].SavingsAmount);
+
+        // Staff projection and order validation agree; charge unchanged.
+        var staff = await service.GetStaffPublishedMenuAsync();
+        Assert.True(staff.IsSuccess, staff.Failure?.Message);
+        Assert.Equal(100m, staff.Value!.Sections.SelectMany(s => s.Items)
+            .Single(i => i.Name == "Duo Deal").SavingsAmount);
+        var validated = await Resolver().ValidateAsync(new CatalogOrderValidationRequest(
+            scenario.TenantId, scenario.StoreId, null, CatalogChannel.DineIn,
+            new[] { new CatalogOrderLineRequest(duoItem.Id, null, Array.Empty<Guid>(), 1) }));
+        Assert.True(validated.IsValid, validated.FailureCode);
+        var line = Assert.Single(validated.Lines);
+        Assert.Equal(550m, line.UnitPrice);
+        Assert.Equal(100m, line.SavingsAmount);
+    }
+
+    // FQA-016 heal: a snapshot published before the fix froze overstated
+    // component prices and carries no payable marker — every surface
+    // suppresses the savings claim (charge untouched) until the owner
+    // republishes, after which the genuine saving appears.
+    [Fact]
+    public async Task DealSavings_LegacySnapshotClaimSuppressedUntilRepublish_Fqa016()
+    {
+        var scenario = await ScenarioAsync();
+        var service = scenario.Service;
+        var burger = (await CatalogSeed.CreateProductAsync(service,
+            new CreateCatalogProductRequest("Legacy Burger", BasePrice: 500m,
+                DiscountEnabled: true, DiscountType: CatalogDiscountType.Percentage,
+                DiscountValue: 10m))).Value!;
+        await service.CreateVariantAsync(burger.Id,
+            new CreateCatalogVariantRequest("Large", Price: 700m));
+        var fries = (await CatalogSeed.CreateProductAsync(service,
+            new CreateCatalogProductRequest("Legacy Fries", BasePrice: 200m))).Value!;
+        var deal = (await CatalogSeed.CreateProductAsync(service,
+            new CreateCatalogProductRequest("Legacy Duo", BasePrice: 550m, IsDeal: true,
+                DealComponents: new[] { Component(burger.Id, 1), Component(fries.Id, 1) }))).Value!;
+        var dealItem = (await CatalogSeed.AddItemAsync(service, scenario.MenuId,
+            new CreateCatalogMenuItemRequest(deal.Id))).Value!;
+
+        // The pre-fix frozen shape: component at the 700 variant leg,
+        // discount ignored, and NO marker field in the JSON at all.
+        var legacyItem = new CatalogPublishedItem(
+            dealItem.Id, deal.Id, "Legacy Duo", null, null,
+            ItemPrice: null, ProductBasePrice: 550m, Currency: "PKR",
+            IsAvailable: true, DineIn: true, Takeaway: true,
+            WhatsAppOrdering: true, Delivery: true,
+            Variants: Array.Empty<CatalogPublishedVariant>(),
+            ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(),
+            BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>(),
+            IsDeal: true,
+            Components: new[]
+            {
+                new CatalogPublishedDealComponent(burger.Id, "Legacy Burger", 1, 700m),
+                new CatalogPublishedDealComponent(fries.Id, "Legacy Fries", 1, 200m)
+            });
+        var content = new CatalogPublishedContent(1,
+            Array.Empty<CatalogPublishedSection>(), new[] { legacyItem },
+            Array.Empty<Guid>());
+        var json = CatalogPublishedContentSerializer.Serialize(content);
+        Assert.Contains("\"dealComponentPricesPayable\":false", json);
+        var legacyJson = json.Replace(",\"dealComponentPricesPayable\":false", "");
+        var reparsed = CatalogPublishedContentSerializer.Deserialize(legacyJson);
+        Assert.NotNull(reparsed);
+        var reparsedItem = Assert.Single(reparsed!.UnsectionedItems);
+        Assert.False(reparsedItem.DealComponentPricesPayable);
+        Assert.Equal(700m, reparsedItem.Components![0].UnitPrice);
+
+        await CatalogSeed.SeedSnapshotAsync(_db, scenario.TenantId, scenario.StoreId,
+            scenario.MenuId, content, _time, _actor);
+        var snapshot = await _db.PublishedMenus.IgnoreQueryFilters().SingleAsync();
+        snapshot.Content = legacyJson;
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        // Public + staff: deal sells at 550, but no "Save Rs350" claim.
+        var menu = await Resolver().GetPublicMenuAsync("al-noor");
+        var projected = menu!.Sections.SelectMany(s => s.Items)
+            .Single(i => i.Name == "Legacy Duo");
+        Assert.True(projected.IsAvailable);
+        Assert.Equal(550m, projected.Price);
+        Assert.Null(projected.SavingsAmount);
+        var staff = await service.GetStaffPublishedMenuAsync();
+        Assert.True(staff.IsSuccess, staff.Failure?.Message);
+        Assert.Null(staff.Value!.Sections.SelectMany(s => s.Items)
+            .Single(i => i.Name == "Legacy Duo").SavingsAmount);
+
+        // Order validation/receipt snapshot: charged 550, no claim.
+        var validated = await Resolver().ValidateAsync(new CatalogOrderValidationRequest(
+            scenario.TenantId, scenario.StoreId, null, CatalogChannel.DineIn,
+            new[] { new CatalogOrderLineRequest(dealItem.Id, null, Array.Empty<Guid>(), 1) }));
+        Assert.True(validated.IsValid, validated.FailureCode);
+        var line = Assert.Single(validated.Lines);
+        Assert.Equal(550m, line.UnitPrice);
+        Assert.Null(line.SavingsAmount);
+
+        // Owner republishes: the freeze stamps payable prices + marker,
+        // and the genuine Rs100 saving appears.
+        var republished = await service.PublishMenuAsync(scenario.MenuId);
+        Assert.True(republished.IsSuccess, republished.Failure?.Message);
+        var healed = await Resolver().GetPublicMenuAsync("al-noor");
+        Assert.Equal(100m, healed!.Sections.SelectMany(s => s.Items)
+            .Single(i => i.Name == "Legacy Duo").SavingsAmount);
     }
 
     [Fact]

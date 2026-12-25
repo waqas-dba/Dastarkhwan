@@ -50,17 +50,32 @@ public sealed record CatalogPublishedItem(
     bool DiscountEnabled = false, CatalogDiscountType? DiscountType = null,
     decimal? DiscountValue = null,
     // Deal (2026-12-15), frozen at publish like every other product fact:
-    // the bundle composition with each component's from-price at publish
-    // (lowest active variant, else base price; null when the component
-    // has no price leg — savings then read unknown, never invented).
-    // Appended optional so older snapshots deserialize as standard items.
+    // the bundle composition with each component's PAYABLE unit price at
+    // publish (FQA-016: the lower of the base price and the lowest
+    // active variant price, with the component's own product discount applied
+    // — the admin preview's semantics, so the savings claim can never
+    // overstate what buying separately would cost; null when the
+    // component has no price leg — savings then read unknown, never
+    // invented). Appended optional so older snapshots deserialize as
+    // standard items.
     bool IsDeal = false,
-    IReadOnlyList<CatalogPublishedDealComponent>? Components = null);
+    IReadOnlyList<CatalogPublishedDealComponent>? Components = null,
+    // FQA-016 heal marker: true only when the publish freeze wrote the
+    // component UnitPrices with the payable-price semantics above.
+    // Snapshots published before the fix froze overstated component
+    // prices (variant leg preferred over base, component discount
+    // ignored) and carry no marker, so they deserialize false and every
+    // savings surface suppresses the claim until the owner republishes
+    // — a stale snapshot must not keep lying. Appended optional; the
+    // default MUST stay false or the heal is defeated.
+    bool DealComponentPricesPayable = false);
 
 /// <summary>One frozen deal component: the component product's id (the
 /// live availability check names it — a component deactivated after
 /// publish makes the deal Finished), its name and quantity as published,
-/// and its publish-time from-price for the savings figure.</summary>
+/// and its publish-time payable unit price for the savings figure
+/// (lower-of-base/cheapest-variant leg, component discount applied;
+/// meaningful only when the item's DealComponentPricesPayable is true).</summary>
 public sealed record CatalogPublishedDealComponent(
     Guid ProductId, string Name, int Quantity, decimal? UnitPrice);
 

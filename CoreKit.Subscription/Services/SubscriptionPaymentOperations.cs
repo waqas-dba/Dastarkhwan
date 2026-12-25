@@ -99,7 +99,13 @@ public sealed partial class SubscriptionService
                     // field over the same payload.
                     if (!SamePayload(existing))
                         return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
-                    return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(existing));
+                    // BILL-08: a replay carries the same Purpose as
+                    // the original submit — settlement history must
+                    // never lose the plan/commission split on retry.
+                    var existingPurpose = await _db.Invoices.AsNoTracking()
+                        .Where(x => x.Id == existing.InvoiceId && x.TenantId == tenantId)
+                        .Select(x => x.Purpose).FirstOrDefaultAsync(innerCt);
+                    return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(existing, existingPurpose));
                 }
                 var invoice = await _db.Invoices.FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, innerCt);
                 if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
@@ -152,12 +158,12 @@ public sealed partial class SubscriptionService
                     .FirstOrDefault(x => x.State == EntityState.Added
                         && x.Entity.TenantId == tenantId && x.Entity.IdempotencyKey == key);
                 if (staged is not null)
-                    return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(staged.Entity));
+                    return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(staged.Entity, invoice.Purpose));
                 _db.Payments.Add(payment);
                 await AddAuditAsync(tenantId, "payment.submitted", "payment", payment.Id, null, innerCt);
                 // No SaveChanges here: the advisory-lock wrapper saves and commits,
                 // releasing the lock only once the payment row is durable.
-                return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+                return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment, invoice.Purpose));
             }, ct);
         }
         catch (DbUpdateException ex)
@@ -190,7 +196,10 @@ public sealed partial class SubscriptionService
                 // branch exactly, fingerprint included.
                 if (!SamePayload(raced))
                     return Fail<ManualPaymentDto>("subscription.idempotency_conflict", "Idempotency key was already used with different payment details.", 409);
-                return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(raced));
+                var racedPurpose = await _db.Invoices.AsNoTracking()
+                    .Where(x => x.Id == raced.InvoiceId && x.TenantId == tenantId)
+                    .Select(x => x.Purpose).FirstOrDefaultAsync(ct);
+                return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(raced, racedPurpose));
             }
             // (iii) What remains is the per-invoice pending index: another payment for
             // this invoice reached PendingReview first.
@@ -206,14 +215,17 @@ public sealed partial class SubscriptionService
         {
             var payment = await _db.Payments.FirstOrDefaultAsync(x => x.Id == paymentId && x.TenantId == tenantId, innerCt);
             if (payment is null) return Fail<ManualPaymentDto>("subscription.payment_not_found", "Payment was not found.", 404);
+            var purpose = await _db.Invoices.AsNoTracking()
+                .Where(x => x.Id == payment.InvoiceId && x.TenantId == tenantId)
+                .Select(x => x.Purpose).FirstOrDefaultAsync(innerCt);
             if (payment.Status == ManualPaymentStatus.Withdrawn)
-                return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+                return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment, purpose));
             if (payment.Status != ManualPaymentStatus.PendingReview)
                 return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Only a payment awaiting review can be withdrawn.", 409);
             payment.Status = ManualPaymentStatus.Withdrawn;
             payment.ConcurrencyStamp = Guid.NewGuid();
             await AddAuditAsync(tenantId, "payment.withdrawn", "payment", payment.Id, null, innerCt);
-            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment, purpose));
         }, ct);
     }
 
@@ -329,8 +341,11 @@ public sealed partial class SubscriptionService
             // two paths share the settlement operation but own separate transactions,
             // so each signals exactly once, post-commit. A rejection settles nothing
             // and changes no entitlement, so it does not signal.
-            if (approve) NotifyEntitlementChanged(payment.TenantId);
-            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment));
+            // BILL-07 purpose contract (§8.2): commission settlement
+            // changes no entitlement, so it never signals.
+            if (approve && InvoicePurposes.IsSubscriptionPurpose(invoice.Purpose))
+                NotifyEntitlementChanged(payment.TenantId);
+            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment, invoice.Purpose));
         });
     }
 
@@ -353,7 +368,10 @@ public sealed partial class SubscriptionService
         // path's post-commit signal point (see VerifyPaymentAsync for the other).
         if (result.IsSuccess)
         {
-            NotifyEntitlementChanged(tenantId);
+            // BILL-07 purpose contract (§8.2): commission cash settles
+            // the bill only; no entitlement signal.
+            if (InvoicePurposes.IsSubscriptionPurpose(result.Value!.Purpose))
+                NotifyEntitlementChanged(tenantId);
             _logger?.LogInformation("Cash payment {PaymentId} recorded for tenant {TenantId} against invoice {InvoiceId}: {Amount} {Currency}.",
                 result.Value!.Id, tenantId, result.Value.InvoiceId, result.Value.Amount, result.Value.Currency);
         }
@@ -392,12 +410,23 @@ public sealed partial class SubscriptionService
         // on the correction ledger — never silently swallowed.
         var allocated = Math.Min(payment.Amount, outstanding);
         var excess = payment.Amount - allocated;
+        // BILL-07 purpose contract (BILL-02 §8.2, P0-1): only
+        // Initial/Renewal/PlanChange settlement may touch the
+        // subscription. A commission invoice (and any unknown
+        // purpose, fail-closed) settles invoice/payment/credit only
+        // and is settleable in EVERY subscription state — Trial,
+        // Active, PastDue/grace, Suspended, Expired, Cancelled — so
+        // final commission debt stays collectible without
+        // reactivating the shop, truncating an annual period,
+        // consuming trial/grace, applying a pending plan change or
+        // repricing AgreedPrice to a commission total.
+        var subscriptionPurpose = InvoicePurposes.IsSubscriptionPurpose(invoice.Purpose);
         // Full settlement activates the subscription, so its state is
         // checked BEFORE anything is mutated: a refusal here must leave
         // payment and invoice exactly as they were (payment stays
         // waiting), never half-settled in the caller's context.
         TenantSubscription? subscription = null;
-        if (invoice.Paid + allocated >= invoice.Total)
+        if (subscriptionPurpose && invoice.Paid + allocated >= invoice.Total)
         {
             // Platform/system operation: cross-tenant by design (permission-guarded).
             subscription = await _db.Subscriptions.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId && x.TenantId == invoice.TenantId, ct);
@@ -431,10 +460,28 @@ public sealed partial class SubscriptionService
         {
             await AddAuditAsync(payment.TenantId, "invoice.partially_paid", "invoice", invoice.Id,
                 $"Partial payment: {invoice.Paid:0.00} of {invoice.Total:0.00} {invoice.Currency} settled; "
-                + $"{invoice.Total - invoice.Paid:0.00} still owed. Subscription activates when the bill is fully settled.", ct);
+                + $"{invoice.Total - invoice.Paid:0.00} still owed."
+                + (subscriptionPurpose
+                    ? " Subscription activates when the bill is fully settled."
+                    : " This is a commission bill; the subscription itself is not changed."), ct);
             _logger?.LogInformation(
                 "Payment {PaymentId} partially settled invoice {InvoiceId} for tenant {TenantId}: {Paid} of {Total} {Currency}; subscription not activated yet.",
                 payment.Id, invoice.Id, payment.TenantId, invoice.Paid, invoice.Total, invoice.Currency);
+            return null;
+        }
+        if (!subscriptionPurpose)
+        {
+            // Commission full settlement: invoice/payment/credit only.
+            // No status/period/trial/grace/cancellation/pending-change/
+            // agreed-price/plan-version mutation, no PlanActive alert,
+            // no renewal generation; callers likewise skip the
+            // entitlement signal for this purpose.
+            await ResolveAlertsForInvoiceAsync(invoice.Id, ct);
+            await AddAuditAsync(payment.TenantId, "invoice.settled", "invoice", invoice.Id,
+                "Commission bill settled; the subscription itself was not changed.", ct);
+            _logger?.LogInformation(
+                "Payment {PaymentId} settled commission invoice {InvoiceId} for tenant {TenantId}: {Amount} {Currency} applied; subscription unchanged by purpose contract.",
+                payment.Id, invoice.Id, payment.TenantId, payment.Amount, payment.Currency);
             return null;
         }
         // Subscription was loaded and state-checked above, before mutation.
@@ -598,7 +645,23 @@ public sealed partial class SubscriptionService
                            select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference,
                                p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number, s.PlanNameSnapshot, p.RejectionReason, p.ProofUrl,
                                null, s.Status, i.Total, i.Total - i.Paid,
-                               (s.Status == SubscriptionStatus.Suspended || s.Status == SubscriptionStatus.Cancelled)
+                               // BILL-07 (§8.2): a commission bill is
+                               // settleable in every subscription state
+                               // and never activates anything — the
+                               // suspended/cancelled and activation
+                               // wording is subscription-purpose only.
+                               // BILL-08 P1-3: non-subscription purposes
+                               // (commission or unknown) get the
+                               // settles-nothing-subscription wording.
+                               !InvoicePurposes.SubscriptionPurposes.Contains(i.Purpose)
+                                   ? (i.Status == InvoiceStatus.Void
+                                       ? "This bill was cancelled — reject or void this payment with the reason."
+                                       : p.Amount < i.Total - i.Paid
+                                           ? "Part payment on a commission bill: verifying settles part of it; the rest stays owed. The subscription itself is not changed."
+                                           : p.Amount > i.Total - i.Paid
+                                               ? "More than the commission bill: verifying settles it and records the extra as tenant credit for the next bill (or refundable). The subscription itself is not changed."
+                                               : "Commission bill: verifying settles it. The subscription itself is not changed, whatever its status.")
+                               : (s.Status == SubscriptionStatus.Suspended || s.Status == SubscriptionStatus.Cancelled)
                                    && p.Amount >= i.Total - i.Paid
                                    ? "Subscription is suspended or cancelled — reactivate it first; this payment stays waiting and can be verified after that."
                                    : (s.Status == SubscriptionStatus.Suspended || s.Status == SubscriptionStatus.Cancelled)
@@ -609,7 +672,8 @@ public sealed partial class SubscriptionService
                                            ? "Part payment: verifying settles part of the bill; the rest stays owed and the subscription activates when fully settled."
                                            : p.Amount > i.Total - i.Paid
                                                ? "More than the bill: verifying settles the bill and records the extra as tenant credit for the next bill (or refundable)."
-                                               : null))
+                                               : null,
+                               i.Purpose))
             .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
@@ -648,14 +712,17 @@ public sealed partial class SubscriptionService
         (page, pageSize) = NormalizePage(page, pageSize);
         var query = _db.Payments.AsNoTracking().Where(x => x.TenantId == tenantId);
         var total = await query.CountAsync(ct);
-        var items = await query.OrderByDescending(x => x.SubmittedAtUtc).Skip((page - 1) * pageSize).Take(pageSize)
-            .Select(x => new ManualPaymentDto(x.Id, x.InvoiceId, x.Amount, x.Currency, x.Method, x.Reference, x.PaidAtUtc, x.Status, x.SubmittedAtUtc, x.Remarks, x.Source, null, null, null, x.RejectionReason, x.ProofUrl))
+        var items = await (from p in query
+                           join i in _db.Invoices.AsNoTracking() on p.InvoiceId equals i.Id
+                           orderby p.SubmittedAtUtc descending
+                           select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference, p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, null, null, null, p.RejectionReason, p.ProofUrl, null, null, null, null, null, i.Purpose))
+            .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
     }
 
-    private static ManualPaymentDto ToPaymentDto(ManualPayment row)
+    private static ManualPaymentDto ToPaymentDto(ManualPayment row, string? purpose = null)
         => new(row.Id, row.InvoiceId, row.Amount, row.Currency, row.Method, row.Reference, row.PaidAtUtc,
             row.Status, row.SubmittedAtUtc, row.Remarks, row.Source, RejectionReason: row.RejectionReason,
-            ProofUrl: row.ProofUrl);
+            ProofUrl: row.ProofUrl, Purpose: purpose);
 }

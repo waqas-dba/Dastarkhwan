@@ -69,6 +69,34 @@ public static class TenantNameEnricher
         };
     }
 
+    /// <summary>BILL-06 statement list (#13): cross-tenant summary
+    /// rows carry tenant identity, resolved per distinct tenant.</summary>
+    public static async Task<SubscriptionPage<CommissionStatementDto>> EnrichAsync(
+        SubscriptionPage<CommissionStatementDto> page, ITenantService tenants,
+        CancellationToken ct = default)
+    {
+        if (page.Items.Count == 0) return page;
+        var names = await ResolveAsync(page.Items.Select(x => x.TenantId), tenants, ct);
+        return page with
+        {
+            Items = page.Items.Select(row => names.TryGetValue(row.TenantId, out var name)
+                ? row with { TenantName = name }
+                : row).ToList()
+        };
+    }
+
+    /// <summary>BILL-06 statement detail (#14): same tenant
+    /// identity composition on the embedded summary.</summary>
+    public static async Task<CommissionStatementDetailDto> EnrichAsync(
+        CommissionStatementDetailDto detail, ITenantService tenants,
+        CancellationToken ct = default)
+    {
+        var names = await ResolveAsync(new[] { detail.Statement.TenantId }, tenants, ct);
+        return names.TryGetValue(detail.Statement.TenantId, out var name)
+            ? detail with { Statement = detail.Statement with { TenantName = name } }
+            : detail;
+    }
+
     /// <summary>The tenant-plane reads (current/history): every row is the
     /// caller's own tenant, so one GetCurrentAsync resolves the name.</summary>
     public static async Task<SubscriptionResult<SubscriptionSummaryDto>> EnrichCurrentAsync(

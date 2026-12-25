@@ -32,6 +32,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private readonly IEntitlementChangeNotifier? _entitlementChanges;
     private readonly ISubscriptionUsagePort? _usage;
     private readonly IRlsSystemScope? _rls;
+    private readonly CommissionReconciliationSnapshot? _reconciliation;
     private readonly IValidator<CreatePlanRequest> _createPlanValidator;
     private readonly IValidator<UpdateDraftPlanRequest> _updateDraftPlanValidator;
     private readonly IValidator<CreateFeatureRequest> _createFeatureValidator;
@@ -65,11 +66,13 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         IValidator<RecordCashPaymentRequest>? recordCashPaymentValidator = null,
         IValidator<ExtendGracePeriodRequest>? extendGracePeriodValidator = null,
         IValidator<UpsertPaymentInstructionRequest>? upsertPaymentInstructionValidator = null,
-        ISubscriptionUsagePort? usage = null, IRlsSystemScope? rls = null)
+        ISubscriptionUsagePort? usage = null, IRlsSystemScope? rls = null,
+        CommissionReconciliationSnapshot? reconciliation = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         _options = options ?? new SubscriptionOptions();
         _alerts = alerts; _logger = logger; _entitlementChanges = entitlementChanges; _usage = usage; _rls = rls;
+        _reconciliation = reconciliation;
         // Request-shape validators (FluentValidation Stage 4): optional so hand-built
         // instances (tools, tests) keep working with the module's own validators;
         // production composition supplies the registered instances (AddSubscription).
@@ -240,8 +243,9 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             ? null : Fail<T>(ForbiddenCode, ForbiddenMessage, 403);
     }
 
-    /// <summary>Any-of platform guard for the one read two platform
-    /// surfaces share (known-entitlement-keys). Same fail-closed
+    /// <summary>Any-of platform guard for reads two platform
+    /// surfaces share (known-entitlement-keys; commission
+    /// queue-counts under either money key, BILL-11 P1-1). Same fail-closed
     /// shape as <see cref="GuardPlatformAsync{T}"/>: no actor, no
     /// checker, or none of the named permissions all refuse.</summary>
     private async Task<SubscriptionResult<T>?> GuardPlatformAnyAsync<T>(
@@ -297,6 +301,17 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // under SQLite a constraint failure at save time is treated as an ordinary failure
     // and surfaces rather than being mapped to a conflict (D-036).
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
+
+    /// <summary>BILL-07 (§8.5.3): transaction that exists to hold
+    /// the per-tenant money advisory lock during invoice creation.
+    /// PostgreSQL only — off PostgreSQL the lock is a no-op
+    /// (sequential harness) and no explicit transaction is opened,
+    /// preserving the save/unique-race shape those paths had.</summary>
+    private async Task<Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction?>
+        BeginMoneyTransactionAsync(CancellationToken ct)
+        => _db.Database.ProviderName == NpgsqlProviderName
+            ? await _db.Database.BeginTransactionAsync(ct)
+            : null;
 
     private async Task<SubscriptionResult<T>> ExecuteWithAdvisoryLockAsync<T>(
         string lockKey, Func<CancellationToken, Task<SubscriptionResult<T>>> work, CancellationToken ct)
@@ -529,6 +544,13 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             .Where(x => x.SubscriptionId == row.Id
                 && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
                 && x.Paid < x.Total
+                // BILL-07 (§8.2): commission debt is never voided by a
+                // subscription ending — cancellation/expiry/plan-change
+                // voids subscription bills only, final commission debt
+                // stays collectible without reactivation. BILL-08
+                // P1-3: membership in the subscription-purpose set,
+                // so an unknown purpose is never voided either.
+                && InvoicePurposes.SubscriptionPurposes.Contains(x.Purpose)
                 && (purpose == null || x.Purpose == purpose))
             .ToListAsync(ct);
         foreach (var invoice in open.Where(x => periodStartAtOrAfter is null
@@ -916,6 +938,14 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         // so a reissue can only land on an episode that is legitimately
         // being billed again (including the sanctioned Expired-episode
         // renewal, whose void invoice this likewise stops returning).
+        // BILL-07 (§8.5.3 point (b)): every invoice-creation path
+        // holds the per-tenant money lock before the lookup and
+        // the credit application, inside the caller's transaction
+        // (lifecycle row tx / Renew / Assign / RequestPlan wraps).
+        // Commission issuance takes the same lock, so one
+        // overpayment-credit balance can never be spent twice
+        // across the two purposes.
+        await LockCreditBalanceAsync(subscription.TenantId, ct);
         var reissuePrefix = operationKey + ":reissue:";
         var existing = await _db.Invoices.IgnoreQueryFilters().Include(x => x.Lines)
             .Where(x => x.OperationKey == operationKey || x.OperationKey.StartsWith(reissuePrefix))

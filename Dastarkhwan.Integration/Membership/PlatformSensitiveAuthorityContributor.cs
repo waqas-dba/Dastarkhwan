@@ -22,6 +22,9 @@ public sealed class PlatformSensitiveAuthorityContributor : IAuthorityPolicyCont
         // 30-second access cache: a revoked operator loses them immediately (SEC-04). These
         // names are the same literals the subscription endpoints require.
         yield return "platform.subscriptions.manage";
+        // BILL-03: commission rate authority is money authority —
+        // fresh (uncached) check on every commission write (§10.2).
+        yield return "platform.commission.manage";
         yield return "platform.subscriptions.audit";
         yield return "subscription.manage";
         yield return "subscription.payments.submit";

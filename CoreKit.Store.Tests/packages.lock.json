@@ -222,6 +222,9 @@
       "corekit.delivery.contracts": {
         "type": "Project"
       },
+      "corekit.featureflags.contracts": {
+        "type": "Project"
+      },
       "corekit.shared": {
         "type": "Project"
       },
@@ -252,6 +255,7 @@
         "type": "Project",
         "dependencies": {
           "CoreKit.Access.Contracts": "[1.0.0, )",
+          "CoreKit.FeatureFlags.Contracts": "[1.0.0, )",
           "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Subscription.Contracts": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",

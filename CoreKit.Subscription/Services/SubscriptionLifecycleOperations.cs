@@ -459,9 +459,14 @@ public sealed partial class SubscriptionService
     {
         // Platform/system operation: cross-tenant by design (the lifecycle sweep runs
         // with no tenant context and must find the invoice whichever tenant owns it).
+        // BILL-07 (§8.4): payment-due/grace alerts are subscription
+        // acts; an overdue commission bill is visibility-only and
+        // never the invoice a grace alert counts down on.
         return await _db.Invoices.IgnoreQueryFilters()
             .Where(x => x.SubscriptionId == subscriptionId
-                && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue) && x.Paid < x.Total)
+                && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue) && x.Paid < x.Total
+                // BILL-08 P1-3: subscription-purpose set membership.
+                && InvoicePurposes.SubscriptionPurposes.Contains(x.Purpose))
             .OrderByDescending(x => x.IssuedAtUtc).FirstOrDefaultAsync(ct);
     }
 

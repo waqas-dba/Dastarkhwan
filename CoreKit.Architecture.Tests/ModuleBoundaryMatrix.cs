@@ -43,7 +43,9 @@ internal static class ModuleBoundaryMatrix
             ["CoreKit.Identity"] = new[] { "CoreKit.Identity.Contracts", "CoreKit.FeatureFlags.Contracts", "CoreKit.Shared" },
             ["CoreKit.Access"] = new[] { "CoreKit.Access.Contracts", "CoreKit.Shared" }, // shared Database options/policy kernel
             ["CoreKit.Tenant"] = new[] { "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
-            ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" }, // P1: shared IdempotencyFingerprint kernel
+            // FeatureFlags.Contracts joins as the fourth flag consumer
+            // (subscription.commission, BILL-04 D-174): evaluator + key only.
+            ["CoreKit.Subscription"] = new[] { "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.FeatureFlags.Contracts", "CoreKit.Shared" }, // P1: shared IdempotencyFingerprint kernel
             ["CoreKit.Store"] = new[] { "CoreKit.Store.Contracts", "CoreKit.Delivery.Contracts", "CoreKit.Subscription.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
             ["CoreKit.Delivery"] = new[] { "CoreKit.Delivery.Contracts", "CoreKit.Tenant.Contracts", "CoreKit.Access.Contracts", "CoreKit.Shared" },
             // D-149: Payments owns COD lifecycle; contracts-only outward.
@@ -137,6 +139,10 @@ internal static class ModuleBoundaryMatrix
                 "CoreKit.Tenant.Contracts/CoreKit.Tenant.Contracts.csproj",
                 // D-063 (RLS plan §5): contracts-only, for IRlsSystemScope.
                 "CoreKit.Access.Contracts/CoreKit.Access.Contracts.csproj",
+                // BILL-04: fourth feature-flag consumer
+                // (subscription.commission): contracts only,
+                // evaluator + registry key.
+                "CoreKit.FeatureFlags.Contracts/CoreKit.FeatureFlags.Contracts.csproj",
                 // P1: shared IdempotencyFingerprint kernel.
                 "CoreKit.Shared/CoreKit.Shared.csproj"
             },

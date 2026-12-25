@@ -9,7 +9,7 @@ namespace CoreKit.PostgresSecurity.Tests;
 
 /// <summary>
 /// Lane B assurance (2026-12-22): machine inventory of every policied
-/// table (90) across the twelve module schemas, with executed CRUD
+/// table (101) across the twelve module schemas, with executed CRUD
 /// probes as the restricted runtime role for each one — tenant A
 /// positive, tenant B negative (and vice versa), no context, unknown
 /// tenant guid, and malformed tenant GUC — plus platform/system legs.
@@ -97,7 +97,13 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
             .Select(t => t.Qualified).OrderBy(x => x, StringComparer.Ordinal).ToList();
 
         // Machine inventory: exactly the startup probe's contract.
-        Assert.Equal(90, policied.Count);
+        // 90 + SUB_CommissionRates (BILL-03) + 4 BILL-04 commission
+        // tables (enablements/accruals/exceptions split policies,
+        // sync states system-only) + SUB_CommissionAdjustments
+        // (BILL-05 split policies) + 5 BILL-06 commission tables
+        // (statements/tenant states/credits/applications split
+        // policies, refund drives system-only).
+        Assert.Equal(101, policied.Count);
         Assert.Equal(new[]
         {
             "identity.Identity_AccountDeletionRequests",
@@ -155,9 +161,9 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         }
 
         Assert.True(_failures.Count == 0,
-            $"{_failures.Count} all-policy-table RLS failure(s); seeded {seededTables}/90:\n"
+            $"{_failures.Count} all-policy-table RLS failure(s); seeded {seededTables}/101:\n"
             + string.Join("\n", _failures));
-        Assert.Equal(90 - SeedGapAllowlist.Count, seededTables);
+        Assert.Equal(101 - SeedGapAllowlist.Count, seededTables);
     }
 
     // ------------------------------------------------------------------
@@ -439,7 +445,15 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
                 if (fk.Columns.Length > 1
                     && fk.Columns.Any(c => !table.Columns.First(x => x.Name == c).NotNull)
                     && fk.Columns.Where(c => table.Columns.First(x => x.Name == c).NotNull)
-                        .All(c => c is "TenantId" or "StoreId" or "BranchId"))
+                        .All(c => c is "TenantId" or "StoreId" or "BranchId")
+                    // BILL-06 credit applications: the XOR shape
+                    // check requires StatementId+InvoiceId set
+                    // (issuance shape) with MoneyCorrectionId null,
+                    // so those two nullable composite legs must
+                    // synthesize same-tenant parents instead of
+                    // nulling like a current-version pointer.
+                    && !(table.Name == "SUB_CommissionCreditApplications"
+                        && column.Name is "StatementId" or "InvoiceId"))
                 {
                     // Composite FK with a nullable leg (current-version
                     // pointer shape): pointer null, other legs keep
@@ -504,7 +518,10 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
 
     private static bool IsOptionalForeignKey(string name) =>
         name.StartsWith("Parent", StringComparison.Ordinal)
-        || name is "CategoryId" or "RiderId" or "AssignedRiderId";
+        // BILL-06: invoice-line commission leg stays null on the
+        // synthesized Subscription line (shape check pin above).
+        || name is "CategoryId" or "RiderId" or "AssignedRiderId"
+            or "CommissionStatementId";
 
     private async Task<Dictionary<string, object?>> InsertReturningAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -576,6 +593,83 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         if (!column.NotNull && name is "PolygonJson" or "ActorSource")
             return null;
         if (table.Name == "STO_StoreQrs" && name == "BranchId")
+            return null;
+        // BILL-03 SUB_CommissionRates: the scope-shape check ties Scope
+        // to which key columns are set; synthesize a Branch row (both
+        // TenantId and BranchId are populated below) with an open
+        // interval, so seed and INSERT-probe rows satisfy the shape,
+        // interval and partial-unique constraints and RLS alone
+        // decides the probe outcomes.
+        if (table.Name == "SUB_CommissionRates" && name == "Scope")
+            return "Branch";
+        if (table.Name == "SUB_CommissionRates" && name == "EffectiveToUtc")
+            return null;
+        // BILL-04 SUB_CommissionEnablements: synthesize a CLOSED
+        // interval ending after every synthesized FromUtc, so the
+        // interval check and the one-open-per-tenant partial unique
+        // never mask RLS probe outcomes.
+        if (table.Name == "SUB_CommissionEnablements" && name == "ToUtc")
+            return new DateTimeOffset(2027, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        // BILL-04 SUB_CommissionAccruals: RateId is synthesized from
+        // a parent rate row, so the source must be a table-row leg
+        // for the RateId-shape check (null iff PlanVersion/
+        // RecoveryOverride) on every attempt.
+        if (table.Name == "SUB_CommissionAccruals" && name == "RateSource")
+            return "Branch";
+        // BILL-05 SUB_CommissionAdjustments: synthesize a
+        // ManualCredit row on every attempt. A RefundReversal row
+        // cannot seed here: the composite (TenantId, AccrualId) FK
+        // has a nullable leg, so the builder above nulls AccrualId
+        // (current-version pointer shape) and the reversal-links
+        // check then refuses every attempt. Manual shape needs
+        // Reason + IdempotencyKey (synthesized text), IsShadow
+        // false (BoolFor default) and OrderPaymentId null
+        // (refund-shape check), so pin those two and RLS alone
+        // decides probes. Reversal-row RLS legs are proven
+        // directly in CommissionAdjustmentPgTests.
+        if (table.Name == "SUB_CommissionAdjustments" && name == "Kind")
+            return "ManualCredit";
+        if (table.Name == "SUB_CommissionAdjustments" && name == "OrderPaymentId")
+            return null;
+        // BILL-06 SUB_CommissionStatements: synthesize a zero-net
+        // Canonical statement (totals foot at zero, NotRequired
+        // issuance, no invoice/source interval) so the totals/
+        // issuance/source shape checks pass and RLS alone
+        // decides probes. PeriodEnd pinned after every
+        // synthesized PeriodStart.
+        if (table.Name == "SUB_CommissionStatements")
+        {
+            if (name == "Kind") return "Canonical";
+            if (name == "Status") return "Issued";
+            if (name == "IssuanceState") return "NotRequired";
+            if (name == "PeriodEndUtc")
+                return new DateTimeOffset(2027, 6, 1, 0, 0, 0, TimeSpan.Zero);
+            if (name == "DueAtUtc") return null;
+            if (name is "GrossCommission" or "ReversalTotal"
+                or "ManualAdjustmentNet" or "PreCreditNetAmount"
+                or "CommissionCreditApplied" or "OverpaymentCreditApplied"
+                or "CreditEarned" or "AmountDueAtIssue")
+                return 0m;
+        }
+        // BILL-06 SUB_CommissionCredits: the only source kind;
+        // SourceStatementId nulls as a composite pointer leg
+        // (unique-where-not-null), Amount synthesizes positive.
+        if (table.Name == "SUB_CommissionCredits" && name == "SourceKind")
+            return "NegativeStatement";
+        // BILL-06 SUB_CommissionTenantStates: stored pattern
+        // cycle vocabulary (or null); Monthly keeps the check
+        // satisfied on every attempt.
+        if (table.Name == "SUB_CommissionTenantStates"
+            && name == "SlicePatternCycle")
+            return "Monthly";
+        // BILL-06 SUB_InvoiceLines commission shape: synthesize
+        // the existing Subscription line (no statement leg) so
+        // CK_SUB_InvoiceLines_CommissionShape passes and RLS
+        // alone decides probes; the commission shape itself is
+        // proven in CommissionStatementPgTests.
+        if (table.Name == "SUB_InvoiceLines" && name == "LineKind")
+            return "Subscription";
+        if (table.Name == "SUB_InvoiceLines" && name == "CommissionStatementId")
             return null;
 
         // Check-constraint vocabulary first for text columns.

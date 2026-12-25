@@ -50,6 +50,45 @@ public static class SubscriptionServiceCollectionExtensions
         // MVP-05 money corrections, same scoped service.
         services.AddScoped<ISubscriptionMoneyCorrectionService>(sp => sp.GetRequiredService<SubscriptionService>());
         services.AddScoped<ISubscriptionEntitlementReader, SubscriptionEntitlementReader>();
+        // BILL-03 commission rate configuration + resolution. The
+        // ICommissionScopeDirectory port is implemented by the
+        // composition root (Integration); without it tenant/branch
+        // rate operations fail closed with 503 in the service.
+        services.AddScoped<CommissionRateService>();
+        services.AddScoped<ICommissionRateService>(sp => sp.GetRequiredService<CommissionRateService>());
+        services.AddScoped<CommissionRateResolver>();
+        // BILL-04 commission enablement/accrual/exceptions (dark).
+        // The flag evaluator arrives from FeatureFlags composition,
+        // the order-facts port from Integration; either absent fails
+        // closed (flag off / facts unavailable), never open.
+        services.AddScoped<CommissionBillingService>();
+        services.AddScoped<ICommissionBillingService>(
+            sp => sp.GetRequiredService<CommissionBillingService>());
+        services.AddScoped<CommissionAccrualProcessor>();
+        services.AddScoped<ICommissionAccrualProcessor>(
+            sp => sp.GetRequiredService<CommissionAccrualProcessor>());
+        // BILL-05 manual adjustments (endpoints #19/#20 + detail).
+        // The refund-facts port arrives from Integration; absent,
+        // refund processing defers to the sweep cursor discipline
+        // (no cursor advances past unread refund rows).
+        services.AddScoped<CommissionAdjustmentService>();
+        services.AddScoped<ICommissionAdjustmentService>(
+            sp => sp.GetRequiredService<CommissionAdjustmentService>());
+        // BILL-06 statement reads + shadow preview (#13/#14/#22)
+        // and the trusted internal generator (generate-due
+        // endpoint + invoice issuance are BILL-07).
+        services.AddScoped<CommissionStatementService>();
+        services.AddScoped<ICommissionStatementService>(
+            sp => sp.GetRequiredService<CommissionStatementService>());
+        services.AddScoped<ICommissionStatementGenerator>(
+            sp => sp.GetRequiredService<CommissionStatementService>());
+        // BILL-08 tenant commission reads (§9.2): subscription.view
+        // re-checked in service, resolved-tenant only, filtered
+        // sets. Optional ports (scope directory, flag evaluator)
+        // arrive from Integration composition; absent scope
+        // directory fails branch validation closed, absent flag
+        // evaluator reads as paused, never as live processing.
+        services.AddScoped<ICommissionTenantService, CommissionTenantService>();
         // Notifications fan-out scan seam (trusted worker caller).
         services.AddScoped<ITenantAlertScanReader, TenantAlertScanReader>();
         // OB-02: onboarding readiness reads subscription state through its
@@ -58,6 +97,14 @@ public static class SubscriptionServiceCollectionExtensions
         // D-127 (B-20): the worker's last-sweep record, read by the platform
         // operations health endpoint. Singleton: one record per process,
         // written by the (singleton) hosted worker.
+        // BILL-11 reconciliation scan (§15): scoped scan over the
+        // module DbContext + facts/flag ports from composition,
+        // publishing to the singleton snapshot the queue-counts/
+        // attention health fields read. The lifecycle worker runs
+        // it on a 24h throttle; absent ports degrade honestly
+        // (missing-orders leg unknown, flag-off reads deferred).
+        services.AddSingleton<CommissionReconciliationSnapshot>();
+        services.AddScoped<CommissionReconciliationScan>();
         services.AddSingleton<SubscriptionLifecycleStatus>();
         services.AddHostedService<SubscriptionLifecycleWorker>();
         return services;

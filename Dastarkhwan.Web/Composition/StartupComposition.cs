@@ -301,7 +301,7 @@ public static class StartupComposition
                     // creating migrations; + reusable add-on groups
                     // (2026-12-16): CAT_ProductModifierGroups +
                     // CAT_BranchModifierOverrides, likewise.
-                    const int expectedPolicedTables = 90; // 77 base + 3 FeatureFlags + 2 Store customer-policy tables + 6 Notifications tables (5 scope tables + scan cursors) + 2 Google sign-in identity tables (external logins + pending registrations, system/platform-only); Identity_EmailOutboxMessages is unpolicied-by-design above
+                    const int expectedPolicedTables = 101; // 77 base + 3 FeatureFlags + 2 Store customer-policy tables + 6 Notifications tables (5 scope tables + scan cursors) + 2 Google sign-in identity tables (external logins + pending registrations, system/platform-only) + SUB_CommissionRates (BILL-03 split policies) + 4 BILL-04 commission tables (enablements/accruals/exceptions split policies + sync states system-only) + SUB_CommissionAdjustments (BILL-05 split policies) + 5 BILL-06 commission tables (statements/tenant states/credits/applications split policies, refund drives system-only); Identity_EmailOutboxMessages is unpolicied-by-design above
                     // Review R1-01: existence is not content. The five
                     // Access scope policies must carry the BRANCH leg
                     // (ScopeType='branch' AND EXISTS store.STO_Branches

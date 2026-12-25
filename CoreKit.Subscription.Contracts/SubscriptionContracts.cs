@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 namespace CoreKit.Subscription.Contracts;
 
 public enum SubscriptionStatus { Pending, Trialing, Active, PastDue, Suspended, Expired, Cancelled }
@@ -63,10 +66,84 @@ public sealed record FeatureInput(string Key, string Name, string? Description, 
 /// generated code. Existing plans keep their stored codes.</summary>
 public sealed record CreatePlanRequest(string? Code, string Name, string? Description, PlanVisibility Visibility,
     int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
-    int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements);
+    int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements,
+    // BILL-03 (D-174): the plan version's commission rate percent
+    // (0-100, at most 4dp; null = plan sets no rate, inherit platform;
+    // 0 = explicit free-commission plan). Writing a value that differs
+    // from the stored draft value additionally requires
+    // platform.commission.manage (draft-base SoD, BILL-02 §3.4).
+    decimal? CommissionRatePercent = null);
+
+/// <summary>Presence-aware optional decimal for request fields where
+/// "absent" and "explicit null" mean different things. The one current
+/// user is the plan draft commission rate (BILL-03 fix cycle): an
+/// absent field keeps the stored draft rate, so a client that does not
+/// know the field yet (the existing FE plan wizard) neither clears a
+/// rate a commission-key holder set nor trips the draft-base SoD gate
+/// on an ordinary price save; an explicit null clears it and an
+/// explicit value sets/changes it, both SoD-gated against the stored
+/// draft value. <c>default</c> is absent; the implicit conversion from
+/// <see cref="decimal"/>? marks present, so a C# caller passing a
+/// value or null explicitly is stating intent, while omitting the
+/// argument is absent. On the wire it is a plain JSON number or null:
+/// the converter runs only when the property is present in the JSON,
+/// so absence survives binding — a plain <see cref="decimal"/>? could
+/// not tell the two apart.</summary>
+[JsonConverter(typeof(OptionalDecimalJsonConverter))]
+public readonly record struct OptionalDecimal
+{
+    private OptionalDecimal(bool isPresent, decimal? value)
+    {
+        IsPresent = isPresent;
+        Value = value;
+    }
+
+    public bool IsPresent { get; }
+    public decimal? Value { get; }
+
+    public static OptionalDecimal Absent => default;
+    public static OptionalDecimal Of(decimal? value) => new(true, value);
+
+    public static implicit operator OptionalDecimal(decimal? value) => Of(value);
+    public static implicit operator OptionalDecimal(decimal value) => Of(value);
+}
+
+/// <summary>Wire shape of <see cref="OptionalDecimal"/>: a JSON number
+/// or null, both read as present; writing emits the value or null.
+/// Absence is expressed by the property not appearing at all, which
+/// System.Text.Json leaves as <c>default</c> (absent).</summary>
+public sealed class OptionalDecimalJsonConverter : JsonConverter<OptionalDecimal>
+{
+    // Explicit null is a stated intent (clear), not a missing value —
+    // the converter must see it instead of the binder substituting
+    // default, which would read as absent.
+    public override bool HandleNull => true;
+
+    public override OptionalDecimal Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        => reader.TokenType switch
+        {
+            JsonTokenType.Null => OptionalDecimal.Of(null),
+            JsonTokenType.Number => OptionalDecimal.Of(reader.GetDecimal()),
+            _ => throw new JsonException("Expected a number or null."),
+        };
+
+    public override void Write(Utf8JsonWriter writer, OptionalDecimal value, JsonSerializerOptions options)
+    {
+        if (value.Value is { } number) writer.WriteNumberValue(number);
+        else writer.WriteNullValue();
+    }
+}
+
 public sealed record UpdateDraftPlanRequest(string Name, string? Description, PlanVisibility Visibility,
     int DisplayOrder, bool Recommended, decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays,
-    int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements);
+    int GracePeriodDays, IReadOnlyList<EntitlementInput> Entitlements,
+    // BILL-03: presence-aware (see OptionalDecimal). Absent keeps the
+    // stored draft rate and needs only
+    // platform.subscriptions.manage, like resubmitting the stored
+    // value; explicit null clears and an explicit value sets/changes,
+    // and either difference from the stored draft value additionally
+    // requires platform.commission.manage.
+    OptionalDecimal CommissionRatePercent = default);
 /// <summary>Create a catalogue feature. Only keys the application
 /// actually reads (<see cref="KnownEntitlementKeys"/>) can be created
 /// (T6-01, owner 2026-12-13): an unknown/custom key is refused
@@ -91,7 +168,13 @@ public sealed record PlanDto(Guid Id, string Code, string Name, string? Descript
     IReadOnlyList<EntitlementInput> Entitlements, PlanVersionDto? DraftVersion = null,
     // Lane D: when the projected published version actually goes live, so
     // platform wording can distinguish "published, starts on X" from live.
-    DateTime? PublishedVersionEffectiveAtUtc = null);
+    DateTime? PublishedVersionEffectiveAtUtc = null,
+    // BILL-03 (D8): the projected version's commission rate percent —
+    // the SAME version that supplies price. On the anonymous catalogue
+    // that is the published-effective version, so a draft or scheduled
+    // future rate never leaks anonymously. Null = plan sets no rate
+    // (no commission line on public pricing).
+    decimal? CommissionRatePercent = null);
 /// <summary>One plan using a feature (any version, draft included).</summary>
 public sealed record FeaturePlanUsageDto(Guid PlanId, string Code, string Name);
 /// <summary>One catalogue feature. The trailing usage fields are additive:
@@ -218,7 +301,9 @@ public static class KnownEntitlementKeys
 }
 public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, PlanStatus Status,
     decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays, int GracePeriodDays,
-    DateTime? EffectiveAtUtc, IReadOnlyList<EntitlementInput> Entitlements);
+    DateTime? EffectiveAtUtc, IReadOnlyList<EntitlementInput> Entitlements,
+    // BILL-03: this version's commission rate percent (null = inherit).
+    decimal? CommissionRatePercent = null);
 /// <summary>One subscription episode. The trailing fields are additive
 /// (D-146C): TenantName is composed by the Integration endpoint layer from
 /// Tenant's contract (Subscription never resolves tenant names, mirroring
@@ -260,9 +345,58 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
 // an untouched choice never starts a trial.
 /// <summary>MVP-19: platform attention counts (pending/ageing payments,
 /// overdue dues, trial/grace ending in 7 days, active renewals due in
-/// 7 days, suspended).</summary>
+/// 7 days, suspended). platform.subscriptions.manage only (BILL-11
+/// P1-1 least-privilege shaping: a commission-only operator must not
+/// read subscription aggregates; the commission queue counts have
+/// their own either-key read, CommissionQueueCountsDto). The three
+/// commission-derived counts below carry true values for every
+/// subscriptions-guarded caller (BILL-11 P2-1: either-key
+/// commission reads sanction them; zeroing was a false zero).
+/// Counts only, no tenant rows.</summary>
 public sealed record PlatformAttentionDto(int PendingPayments, int AgeingPendingPayments,
-    int OverdueDues, int TrialOrGraceEndingSoon, int ActiveRenewalsDueSoon, int Suspended);
+    int OverdueDues, int TrialOrGraceEndingSoon, int ActiveRenewalsDueSoon, int Suspended,
+    // BILL-04 (D-174): commission queue visibility so exceptions and
+    // pending final statements cannot sit unseen. Additive trailing
+    // fields; older payloads read as zero.
+    int OpenCommissionExceptions = 0, int PendingCommissionFinalStatements = 0,
+    // BILL-07 (BILL-02 §8.2/§8.4): OverdueDues counts subscription-
+    // purpose dues only; overdue commission dues are their own count,
+    // never one unexplained combined number. Visibility/ageing only —
+    // overdue commission never suspends or moves subscription state.
+    int OverdueCommissionDues = 0,
+    // BILL-11 reconciliation health (§15, additive): the same
+    // health fields as CommissionQueueCountsDto, from the last
+    // worker scan snapshot. ReconciliationScannedAtUtc null =
+    // no scan has run in this process yet (counts are then
+    // unknown, not proven zero; MissingOrdersUnknown reads
+    // true, truncated false, deferred zero in that state);
+    // otherwise the snapshot is at most ~24h old in steady
+    // state (success-stamped 24h cadence, 1h failure retry —
+    // older only while scans keep failing, which the stamp
+    // shows). OpenExceptionsOver24h is clamped to the live
+    // OpenCommissionExceptions count at read, so the snapshot
+    // leg can never exceed the live leg. Counts/ages only, no
+    // tenant rows.
+    int OpenExceptionsOver24h = 0,
+    double? OldestOpenExceptionAgeHours = null,
+    int WaitingRefunds = 0,
+    double? OldestWaitingRefundAgeHours = null,
+    int ReconciliationIssues = 0,
+    int SweepFailures = 0,
+    int StatementGenerationStale = 0,
+    double? OldestUnstatementedAccrualAgeHours = null,
+    DateTime? ReconciliationScannedAtUtc = null,
+    // Partial-scan visibility (additive): the missing-orders
+    // leg's paging is bounded per tenant, so truncation and
+    // unknown are first-class states, never silent lower
+    // bounds. MissingOrdersDeferred = in-interval completions
+    // neither accrued nor excepted but not yet missing
+    // (flag-off catch-up, sweep not yet past them, recheck
+    // grace); aged deferred (>35d) also count inside
+    // ReconciliationIssues.
+    bool ReconciliationScanTruncated = false,
+    bool MissingOrdersUnknown = true,
+    int MissingOrdersDeferred = 0);
 
 /// <summary>One currency's money total. Totals are NEVER summed across
 /// currencies — each currency is its own line, always.</summary>
@@ -288,7 +422,91 @@ public sealed record PlatformOverviewDto(
     int PeriodDays, DateTime GeneratedAtUtc,
     IReadOnlyList<CurrencyTotalDto> InvoicedByCurrency,
     IReadOnlyList<CurrencyTotalDto> CollectedByCurrency,
-    IReadOnlyList<CurrencyTotalDto> OutstandingByCurrency);
+    IReadOnlyList<CurrencyTotalDto> OutstandingByCurrency,
+    // BILL-07 (BILL-02 §8.4): the three aggregates above are
+    // subscription-purpose only; commission money is split out here
+    // so combined outstanding is never one unexplained number.
+    // Null on older payloads.
+    IReadOnlyList<CurrencyTotalDto>? CommissionInvoicedByCurrency = null,
+    IReadOnlyList<CurrencyTotalDto>? CommissionOutstandingByCurrency = null,
+    // BILL-08: CollectedByCurrency is subscription-purpose only
+    // (approved payments verified in the window whose invoice is
+    // a plan bill); commission collections ride this split, so
+    // the three plan aggregates and the three commission
+    // aggregates each foot on their own. Non-subscription
+    // purposes count commission-side (fail-closed complement,
+    // P1-3). Null on older payloads.
+    IReadOnlyList<CurrencyTotalDto>? CommissionCollectedByCurrency = null,
+    // BILL-09 P1.5 (additive): the commission queue counts, same
+    // definitions and field names as PlatformAttentionDto —
+    // open exceptions (shadow included, platform queue either
+    // way, §5.1) and pending final statements by derivation
+    // (closed Live intervals with unstatemented owner rows or
+    // an unforced exception-blocked final, §2.2; never stored
+    // FinalStatementState). Zero on older payloads. BILL-11
+    // P1-1/P2-1: overview/attention are
+    // platform.subscriptions.manage only, and these counts carry
+    // true values for every caller who passes that guard; a
+    // commission-only operator reads the same counts from the
+    // either-key CommissionQueueCountsDto read instead.
+    int OpenCommissionExceptions = 0,
+    int PendingCommissionFinalStatements = 0);
+
+/// <summary>BILL-11 P1-1: the commission queue counts as their own
+/// platform commission read (GET
+/// /platform/subscriptions/commission/queue-counts), readable with
+/// EITHER platform money key (platform.subscriptions.manage OR
+/// platform.commission.manage, BILL-02 §10.2 either-key commission
+/// reads) — the least-privilege replacement for reading them off
+/// the subscriptions-only overview/attention aggregates.
+/// OpenExceptions = open commission exceptions, shadow included
+/// (§5.1); PendingFinalStatements = pending final statements by
+/// set-based derivation (§2.2; never stored FinalStatementState).
+/// Identical predicates to the overview/attention count fields, so
+/// every caller reads the same values on every surface they can
+/// reach. BILL-11 (§15) additive health fields follow the two
+/// original fields unchanged: open-exception ageing, waiting
+/// refund drives, reconciliation issue total (missing/coexistence/
+/// footing/negative-credit/rate-overlap categories from the last
+/// worker scan; a lower bound if the order-facts port is
+/// unregistered), sweep stream failures, stale statement
+/// generation tenants, oldest unstatemented Live accrual age.
+/// Health values come from the last scan snapshot —
+/// ReconciliationScannedAtUtc null means no scan has run in this
+/// process yet (unknown, not proven zero; in that state
+/// MissingOrdersUnknown=true, ReconciliationScanTruncated=false,
+/// MissingOrdersDeferred=0 — gate on the null stamp first);
+/// otherwise the snapshot is at most ~24h old in steady state
+/// (success-stamped 24h cadence, failed scans retry after 1h,
+/// so older only while scans keep failing). OpenExceptionsOver24h
+/// is clamped to the live OpenExceptions count at read and
+/// OldestOpenExceptionAgeHours reads null when no exception is
+/// currently open, so snapshot legs never contradict the live
+/// count. ReconciliationScanTruncated=true means the bounded
+/// per-tenant paging did not examine the whole missing-orders
+/// window (counts are lower bounds); MissingOrdersUnknown=true
+/// means the missing leg could not be determined (no scan yet,
+/// order-facts port unregistered, or tenants left unscanned by
+/// the paging budget); MissingOrdersDeferred counts
+/// in-interval completions neither accrued nor excepted but not
+/// yet missing (flag-off catch-up, sweep not yet past them,
+/// 24h recheck grace), with aged deferred (&gt;35d) also counted
+/// inside ReconciliationIssues. Counts/ages only, no tenant
+/// names or PII.</summary>
+public sealed record CommissionQueueCountsDto(
+    int OpenExceptions, int PendingFinalStatements,
+    int OpenExceptionsOver24h = 0,
+    double? OldestOpenExceptionAgeHours = null,
+    int WaitingRefunds = 0,
+    double? OldestWaitingRefundAgeHours = null,
+    int ReconciliationIssues = 0,
+    int SweepFailures = 0,
+    int StatementGenerationStale = 0,
+    double? OldestUnstatementedAccrualAgeHours = null,
+    DateTime? ReconciliationScannedAtUtc = null,
+    bool ReconciliationScanTruncated = false,
+    bool MissingOrdersUnknown = true,
+    int MissingOrdersDeferred = 0);
 
 public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = false);
 public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
@@ -327,10 +545,50 @@ public sealed record RecordCashPaymentRequest(Guid InvoiceId, decimal Amount, st
 /// into grace for the granted days. Reason is required and is recorded on the audit
 /// entry.</summary>
 public sealed record ExtendGracePeriodRequest(int AdditionalDays, string Reason);
-public sealed record InvoiceLineDto(string Description, decimal Quantity, decimal UnitPrice, decimal Amount);
+/// <summary>Invoice purposes (BILL-02 §8.2, BILL-07): the one
+/// vocabulary every settlement path branches on. Only the three
+/// subscription purposes may mutate subscription status/period/
+/// trial/grace/agreed price/plan version when settled; a Commission
+/// invoice settles invoice/payment/credit only and stays settleable
+/// in every subscription state. Unknown purposes fail closed as
+/// non-subscription (no activation side effects).</summary>
+public static class InvoicePurposes
+{
+    public const string Initial = "Initial";
+    public const string Renewal = "Renewal";
+    public const string PlanChange = "PlanChange";
+    public const string Commission = "Commission";
+
+    public static bool IsSubscriptionPurpose(string? purpose)
+        => purpose is Initial or Renewal or PlanChange;
+    public static bool IsCommission(string? purpose) => purpose == Commission;
+
+    /// <summary>The subscription-purpose set for EF predicates
+    /// (BILL-08 P1-3): subscription legs test membership in this
+    /// set, never <c>Purpose != Commission</c> — an unknown purpose
+    /// (legacy/corrupt row, future kind) must fail closed as
+    /// non-subscription everywhere: never voided by a subscription
+    /// ending, never the renewal/grace/entitlement invoice, never
+    /// counted as plan money, and treated like commission for
+    /// separation-of-duties and void refusal. A database check
+    /// constraint (CK_SUB_Invoices_Purpose) pins the vocabulary;
+    /// this set is the code-side wall if a row ever predates it.</summary>
+    public static readonly string[] SubscriptionPurposes =
+        { Initial, Renewal, PlanChange };
+}
+
+public sealed record InvoiceLineDto(string Description, decimal Quantity, decimal UnitPrice, decimal Amount,
+    // BILL-07 additive (§9.5): Subscription | Commission line kind and
+    // the statement a commission line aggregates; defaults keep older
+    // constructions/payloads truthful for subscription lines.
+    string LineKind = "Subscription", Guid? CommissionStatementId = null);
 public sealed record InvoiceDto(Guid Id, string Number, Guid SubscriptionId, DateTime IssuedAtUtc, DateTime DueAtUtc,
     DateTime PeriodStartUtc, DateTime PeriodEndUtc, string Currency, decimal Subtotal, decimal Total, decimal Paid,
-    decimal Outstanding, InvoiceStatus Status, IReadOnlyList<InvoiceLineDto> Lines);
+    decimal Outstanding, InvoiceStatus Status, IReadOnlyList<InvoiceLineDto> Lines,
+    // BILL-07 additive (§9.5): Initial | Renewal | PlanChange |
+    // Commission (InvoicePurposes). Null only on older payloads; the
+    // service always populates it.
+    string? Purpose = null);
 /// <summary>One open invoice on the platform payments-due report (D-040): what a tenant
 /// still owes the platform, across all tenants, most overdue first. AmountDue is
 /// Total − Paid; IsOverdue and DaysOverdue are evaluated against the due date at query
@@ -374,7 +632,11 @@ public sealed record ManualPaymentDto(Guid Id, Guid InvoiceId, decimal Amount, s
     // cannot settle yet — a payment never sits pending unexplained.
     SubscriptionStatus? SubscriptionStatus = null,
     decimal? InvoiceTotal = null, decimal? InvoiceOutstanding = null,
-    string? NextStep = null);
+    string? NextStep = null,
+    // BILL-07 additive (§9.5): the invoice's purpose
+    // (InvoicePurposes), populated wherever the invoice is known so
+    // operators/clients can label a commission bill as such.
+    string? Purpose = null);
 /// <summary>Platform-maintained instructions telling tenants how to pay by a given method
 /// (account title/number for a transfer, wallet number for JazzCash/Easypaisa). One row
 /// per method; Method carries the canonical PaymentMethod name (D-037).</summary>
@@ -572,6 +834,13 @@ public interface IPlatformSubscriptionService
         int periodDays = 30, CancellationToken ct = default)
         => Task.FromResult(SubscriptionResult<PlatformOverviewDto>.Fail(
             "subscription.not_found", "Platform overview is not available.", 404));
+    /// <summary>BILL-11 P1-1 commission queue counts: either
+    /// platform money key, counts only. Default body keeps fakes
+    /// compiling; SubscriptionService implements the real read.</summary>
+    Task<SubscriptionResult<CommissionQueueCountsDto>> GetCommissionQueueCountsAsync(
+        CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<CommissionQueueCountsDto>.Fail(
+            "subscription.not_found", "Commission queue counts are not available.", 404));
     Task<SubscriptionPage<DuePaymentDto>> ListDuePaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<PaymentInstructionDto>> UpsertPaymentInstructionAsync(UpsertPaymentInstructionRequest request, CancellationToken ct = default);
     /// <summary>Deletes one payment instruction outright (D-146C) — distinct
@@ -716,6 +985,11 @@ public static class SubscriptionPermissionNames
     public const string PlatformManage = "platform.subscriptions.manage";
     /// <summary>Platform scope: read the subscription audit history.</summary>
     public const string PlatformAudit = "platform.subscriptions.audit";
+    /// <summary>Platform scope (BILL-03, D-174): set/clear/schedule
+    /// commission rates and change a plan draft's commission rate.
+    /// Separate from PlatformManage so a settlement/support operator
+    /// can hold one without the other (SoD, BILL-02 §10).</summary>
+    public const string PlatformCommissionManage = "platform.commission.manage";
     /// <summary>FeatureFlags-owned platform permission, named here
     /// only as the alternative reader of the known-entitlement-key
     /// registry: flag administration must see which entitlement keys
@@ -770,7 +1044,13 @@ public enum SubscriptionAlertKind
     TrialEnding,
     PlanActive,
     SubscriptionExpired,
-    SubscriptionSuspended
+    SubscriptionSuspended,
+    // BILL-04 (D-174): first open commission exception for a Live
+    // tenant. Tenant copy (BILL-10 renders by kind): "Some orders
+    // are waiting for a commission rate. Dastarkhwan has been told.
+    // You do not need to do anything." Shadow exceptions alert
+    // nobody tenant-side.
+    CommissionExceptionWaiting
 }
 
 /// <summary>

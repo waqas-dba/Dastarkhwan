@@ -80,6 +80,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
     private readonly IBranchTableResolver? _tableNames;
     private readonly IDeliveryService? _delivery;
     private readonly IOrderCodLifecyclePort? _cod;
+    private readonly IOrderCompletionNotifier? _completionNotifier;
+    private readonly IOrderRefundNotifier? _refundNotifier;
     private readonly ILogger<OrderService>? _logger;
     private readonly IBranchAccessGuard? _branchGuard;
     private readonly AnonymousOrderAntiSpamGuard _antiSpam;
@@ -150,6 +152,17 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         IOrderCodLifecyclePort? cod = null,
         ILogger<OrderService>? logger = null,
         IBranchAccessGuard? branchGuard = null,
+        // BILL-04: post-commit commission accrual notification
+        // (Integration adapter over Subscription). Optional trailing
+        // port; absent, completion stands and Subscription's
+        // reconciliation sweep over completion history still accrues.
+        IOrderCompletionNotifier? completionNotifier = null,
+        // BILL-05: post-commit commission refund-reversal
+        // notification (Integration adapter over Subscription),
+        // all order types. Optional trailing port; absent, the
+        // refund stands and Subscription's sweep over refund
+        // payment rows still posts the reversal.
+        IOrderRefundNotifier? refundNotifier = null,
         // S-02: layered anonymous anti-spam. Production composition
         // (AddOrders) supplies the SINGLETON guard so counters outlive one
         // request; the default keeps hand-built instances (tests, tools)
@@ -195,6 +208,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         _cod = cod;
         _logger = logger;
         _branchGuard = branchGuard;
+        _completionNotifier = completionNotifier;
+        _refundNotifier = refundNotifier;
         _antiSpam = antiSpam ?? new AnonymousOrderAntiSpamGuard();
     }
 
@@ -277,6 +292,49 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             _logger?.LogWarning(ex,
                 "COD reopen after refund failed for order {OrderId} of tenant {TenantId}; " +
                 "the refund stands and Payments reconciles on its next touch.",
+                orderId, tenantId);
+        }
+    }
+
+    /// <summary>BILL-04: the completion transition has already
+    /// committed when this runs, so commission accrual notification
+    /// is non-fatal — a failure must neither 500 a completion that
+    /// succeeded nor lose the accrual: Subscription's sweep over
+    /// completion history heals it, and exactly-once lives in its
+    /// unique constraints, so duplicate delivery is harmless.</summary>
+    private async Task OnOrderCompletedNonFatalAsync(
+        Guid tenantId, Guid orderId, DateTime completedAtUtc, CancellationToken ct)
+    {
+        if (_completionNotifier is null) return;
+        try { await _completionNotifier.OnOrderCompletedAsync(tenantId, orderId, completedAtUtc, ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogWarning(ex,
+                "Commission completion notification failed for order {OrderId} of tenant {TenantId}; " +
+                "the completion stands and the commission sweep heals accrual.",
+                orderId, tenantId);
+        }
+    }
+
+    /// <summary>BILL-05: the refund has already committed when
+    /// this runs, so commission reversal notification is non-fatal
+    /// — a failure must neither 500 a refund that succeeded nor
+    /// lose the reversal: Subscription's sweep over refund payment
+    /// rows heals it, and exactly-once lives in its
+    /// UNIQUE(OrderPaymentId), so duplicate delivery (including
+    /// the idempotent-replay re-offer) is harmless. All order
+    /// types: commission applies to every channel, unlike the
+    /// Delivery-only COD reopen above.</summary>
+    private async Task OnOrderRefundedCommissionNonFatalAsync(
+        Guid tenantId, Guid orderId, Guid orderPaymentId, CancellationToken ct)
+    {
+        if (_refundNotifier is null) return;
+        try { await _refundNotifier.OnOrderRefundedAsync(tenantId, orderId, orderPaymentId, ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogWarning(ex,
+                "Commission refund notification failed for order {OrderId} of tenant {TenantId}; " +
+                "the refund stands and the commission sweep heals the reversal.",
                 orderId, tenantId);
         }
     }
@@ -2362,6 +2420,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             StageNotification(order, OrderNotificationKind.OrderRejected);
         if (to == OrderStatus.Ready)
             StageNotification(order, OrderNotificationKind.OrderReady);
+        var transitionAtUtc = UtcNow;
         _db.OrderStatusHistory.Add(new OrderStatusHistory
         {
             Id = Guid.NewGuid(),
@@ -2371,7 +2430,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             ActorUserId = ActorId,
             ActorKind = OrderActorKind.Staff,
             Reason = string.IsNullOrWhiteSpace(request.Reason) ? null : request.Reason.Trim(),
-            CreatedAtUtc = UtcNow,
+            CreatedAtUtc = transitionAtUtc,
         });
         try
         {
@@ -2385,6 +2444,8 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         }
         if (to is OrderStatus.Cancelled or OrderStatus.Rejected)
             await OnOrderCancelledNonFatalAsync(order.TenantId, order.Id, ct);
+        if (to == OrderStatus.Completed)
+            await OnOrderCompletedNonFatalAsync(order.TenantId, order.Id, transitionAtUtc, ct);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
     }
 
@@ -2626,11 +2687,13 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
 
         var refundCommit = false;
         var refundHookNeeded = false;
+        Guid? commissionRefundPaymentId = null;
         var refundResult = await OrderPaymentIdempotency.RunTenantKeyLockedAsync(
             _db, order.TenantId, request.IdempotencyKey, async () =>
         {
             refundCommit = false;
             refundHookNeeded = false;
+            commissionRefundPaymentId = null;
             // Idempotent replay (§14, refunds): the (order, key) unique index
             // spans collections and refunds alike, so any existing row with this
             // key decides — a matching REFUND row replays; anything else is a
@@ -2653,6 +2716,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 // Flagged, not run: the hook fires after the locked
                 // transaction commits/rolls back, never inside it.
                 refundHookNeeded = order.OrderType == OrderType.Delivery;
+                commissionRefundPaymentId = existing.Id;
                 return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
             }
 
@@ -2686,9 +2750,10 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                 }
             }
 
+            var refundPaymentId = Guid.NewGuid();
             _db.OrderPayments.Add(new OrderPayment
             {
-                Id = Guid.NewGuid(),
+                Id = refundPaymentId,
                 OrderId = order.Id,
                 Method = request.Method,
                 Amount = request.Amount,
@@ -2753,6 +2818,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
                         return Fail<OrderDetailDto>("orders.idempotency_conflict",
                             "Idempotency key was already used with different payment details.", 409);
                     refundHookNeeded = orderType == OrderType.Delivery;
+                    commissionRefundPaymentId = winner.Id;
                     return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(orderId, ct));
                 }
                 if (reopeningClosedSession && refundSession is not null
@@ -2762,6 +2828,7 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
             }
             refundCommit = true;
             refundHookNeeded = order.OrderType == OrderType.Delivery;
+            commissionRefundPaymentId = refundPaymentId;
             return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
         }, () => refundCommit, ct);
         if (!refundResult.IsSuccess) return refundResult;
@@ -2769,6 +2836,11 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         // Delivered/Complete gates refuse until the cash is re-collected.
         if (refundHookNeeded)
             await OnOrderRefundedNonFatalAsync(order.TenantId, order.Id, ct);
+        // BILL-05: commission reversal for every order type,
+        // independently non-fatal from the COD leg above.
+        if (commissionRefundPaymentId is { } refundedPaymentId)
+            await OnOrderRefundedCommissionNonFatalAsync(
+                order.TenantId, order.Id, refundedPaymentId, ct);
         return OrdersResult<OrderDetailDto>.Success(await LoadDetailAsync(order.Id, ct));
     }
 

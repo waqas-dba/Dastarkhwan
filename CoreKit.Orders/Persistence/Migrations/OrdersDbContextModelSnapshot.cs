@@ -744,6 +744,9 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.HasIndex("OrderId", "IdempotencyKey")
                         .IsUnique();
 
+                    b.HasIndex("Status", "CreatedAtUtc", "Id")
+                        .HasDatabaseName("IX_ORD_OrderPayments_CommissionSweep");
+
                     b.ToTable("ORD_OrderPayments", "orders", t =>
                         {
                             t.HasCheckConstraint("CK_ORD_OrderPayments_Amount", "CAST(\"Amount\" AS NUMERIC) > 0");
@@ -799,6 +802,9 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("OrderId");
+
+                    b.HasIndex("ToStatus", "CreatedAtUtc", "OrderId")
+                        .HasDatabaseName("IX_ORD_OrderStatusHistory_CommissionSweep");
 
                     b.ToTable("ORD_OrderStatusHistory", "orders");
                 });

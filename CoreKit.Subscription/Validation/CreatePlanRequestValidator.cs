@@ -75,6 +75,16 @@ public sealed class CreatePlanRequestValidator : AbstractValidator<CreatePlanReq
 
         RuleForEach(request => request.Entitlements)
             .SetValidator(new EntitlementInputValidator());
+
+        // BILL-03: the plan commission rate obeys the same percent
+        // shape as a rate-table write (0-100, at most 4dp) when set;
+        // null means the plan sets no rate. Who may CHANGE the stored
+        // draft value is the service-layer SoD check, not shape.
+        RuleFor(request => request.CommissionRatePercent)
+            .Must(rate => rate is null || rate is >= 0m and <= 100m)
+            .WithMessage(CommissionRatePercentRules.RangeMessage)
+            .Must(rate => rate is null || decimal.Round(rate.Value, 4) == rate.Value)
+            .WithMessage(CommissionRatePercentRules.PrecisionMessage);
     }
 
     // The service's NormalizeCurrency + length/letter check, as a predicate:

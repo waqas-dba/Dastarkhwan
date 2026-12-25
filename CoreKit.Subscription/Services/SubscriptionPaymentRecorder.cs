@@ -165,7 +165,8 @@ internal sealed class SubscriptionPaymentRecorder
             }
             return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment) with
             {
-                TenantId = tenantId, InvoiceNumber = invoice.Number, PlanName = planName
+                TenantId = tenantId, InvoiceNumber = invoice.Number, PlanName = planName,
+                Purpose = invoice.Purpose
             });
         });
     }

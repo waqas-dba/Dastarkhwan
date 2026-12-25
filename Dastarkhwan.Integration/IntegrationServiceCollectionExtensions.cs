@@ -82,6 +82,14 @@ public static class IntegrationServiceCollectionExtensions
             p.Add("subscription.manage", "Request subscription changes and renewals", AccessPermissionScope.TenantOnly);
             p.Add("subscription.payments.submit", "Submit a manual subscription payment", AccessPermissionScope.TenantOnly);
             p.Add("platform.subscriptions.manage", "Manage subscription plans and tenant agreements", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
+            // BILL-03 (D-174): commission rate authority, separate from
+            // subscriptions management so a support/settlement operator
+            // can hold one without the other (SoD, BILL-02 §10.1).
+            // platformAdministratorGrant follows every existing platform
+            // key — a false grant risks locking the solo owner out of
+            // rate configuration entirely; the administrator holding
+            // both is the recorded residual risk, carried by audit.
+            p.Add("platform.commission.manage", "Manage commission rates charged to businesses", AccessPermissionScope.PlatformOnly, platformAdministratorGrant: true);
             // Orders erasure (B-21(a), D-128): a platform-scope name like the
             // subscriptions one — declared here because it is platform-only,
             // not part of the tenant-facing orders.* set the Web host
@@ -253,6 +261,46 @@ public static class IntegrationServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberRemoved>, TenantMemberRemovedToNotificationsRevoke>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserGoneToNotificationsRevoke>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeactivated>, IdentityUserGoneToNotificationsRevoke>());
+        // BILL-03: commission scope-existence port over Tenant's lookup
+        // + Store's branch-scope reader (bool only; missing legs fail
+        // closed as 503 inside CommissionRateService).
+        services.TryAddScoped<ICommissionScopeDirectory>(sp =>
+            new CommissionScopeDirectory(
+                sp.GetService<ITenantIdLookup>(),
+                sp.GetService<IStoreBranchScopeReader>(),
+                sp.GetService<IStoreBranchFactsReader>()));
+        // BILL-11 branch directory (id + name only) over the
+        // same Store readers, for either-key branch-rate work.
+        services.TryAddScoped<ICommissionBranchDirectory>(sp =>
+            new CommissionScopeDirectory(
+                sp.GetService<ITenantIdLookup>(),
+                sp.GetService<IStoreBranchScopeReader>(),
+                sp.GetService<IStoreBranchFactsReader>()));
+        // BILL-04: commission order-facts port (Subscription ->
+        // Orders reader) + completion notifier (Orders ->
+        // Subscription accrual processor), both entering RLS system
+        // scope for the cross-tenant read / accrual write. Missing
+        // legs fail closed inside the bridges/services.
+        services.TryAddScoped<ICommissionOrderFactsPort>(sp =>
+            new CommissionOrderFactsBridge(
+                sp.GetService<IOrderCommissionFactsReader>(),
+                sp.GetService<IRlsSystemScope>(),
+                sp.GetService<IOrderCommissionRefundReader>()));
+        // BILL-05: refund-facts port over the same bridge class +
+        // refund notifier (Orders -> Subscription reversal leg).
+        services.TryAddScoped<ICommissionRefundFactsPort>(sp =>
+            new CommissionOrderFactsBridge(
+                sp.GetService<IOrderCommissionFactsReader>(),
+                sp.GetService<IRlsSystemScope>(),
+                sp.GetService<IOrderCommissionRefundReader>()));
+        services.TryAddScoped<IOrderCompletionNotifier>(sp =>
+            new OrderCompletionNotifierBridge(
+                sp.GetService<ICommissionAccrualProcessor>(),
+                sp.GetService<IRlsSystemScope>()));
+        services.TryAddScoped<IOrderRefundNotifier>(sp =>
+            new OrderRefundNotifierBridge(
+                sp.GetService<ICommissionAccrualProcessor>(),
+                sp.GetService<IRlsSystemScope>()));
         services.TryAddScoped<ISubscriptionUsagePort>(sp =>
             new SubscriptionUsageBridge(sp.GetService<IStoreUsageReader>(),
                 sp.GetService<ICatalogUsageReader>(),

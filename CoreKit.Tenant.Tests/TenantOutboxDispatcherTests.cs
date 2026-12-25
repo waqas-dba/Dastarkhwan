@@ -160,7 +160,10 @@ public sealed class TenantOutboxDispatcherTests : IDisposable
 
         var row = Assert.Single(Rows());
         Assert.Equal(TenantOutboxStatus.Pending, row.Status);
-        Assert.Contains("boom", row.LastError);
+        // Sanitized since ce10912: handler/type only, the raw exception message
+        // (which can carry secrets/PII) must never reach LastError.
+        Assert.Equal("InvalidOperationException: delivery failed", row.LastError);
+        Assert.DoesNotContain("boom", row.LastError);
     }
 
     [Fact]

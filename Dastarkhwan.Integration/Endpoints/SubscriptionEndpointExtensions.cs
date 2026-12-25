@@ -1,12 +1,14 @@
 using CoreKit.Access.Endpoints;
 using CoreKit.FeatureFlags.Contracts;
 using CoreKit.Identity.Contracts;
+using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
 using Dastarkhwan.Integration.Authorization;
 using Dastarkhwan.Integration.Onboarding;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 
 namespace Dastarkhwan.Integration.Endpoints;
@@ -105,6 +107,32 @@ public static class SubscriptionEndpointExtensions
         group.MapPost("/payments/{paymentId:guid}/withdraw", async (Guid paymentId, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.WithdrawPaymentAsync(paymentId, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.payments.submit").RequireRateLimiting("tenant.write");
+        // BILL-08 tenant commission reads (§9.2 five endpoints):
+        // own tenant only (routes carry no tenant id),
+        // subscription.view — branch-manager templates do not hold
+        // it, so they have no commission surface (§10.3); the
+        // service re-checks. Branch names are composed here from
+        // Store facts (the TenantNameEnricher precedent); the
+        // Subscription DTOs carry ids only.
+        group.MapGet("/commission/summary", async (ICommissionTenantService service, CancellationToken ct) =>
+            ToHttp(await service.GetSummaryAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/commission/effective-rate", async (Guid? branchId, ICommissionTenantService service, CancellationToken ct) =>
+            ToHttp(await service.GetEffectiveRateAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/commission/statements", async (int? page, int? pageSize, ICommissionTenantService service, CancellationToken ct) =>
+            ToHttp(await service.ListStatementsAsync(page ?? 1, pageSize ?? 20, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/commission/statements/{statementId:guid}", async (Guid statementId, ICommissionTenantService service, IStoreBranchFactsReader branchFacts, ICurrentTenant tenant, CancellationToken ct) =>
+            ToHttp(await CommissionBranchNameEnricher.EnrichTenantStatementDetailAsync(
+                await service.GetStatementAsync(statementId, ct),
+                branchFacts, tenant, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapGet("/commission/accruals", async (Guid? statementId, Guid? branchId, int? page, int? pageSize, ICommissionTenantService service, IStoreBranchFactsReader branchFacts, ICurrentTenant tenant, CancellationToken ct) =>
+            ToHttp(await CommissionBranchNameEnricher.EnrichTenantAccrualPageAsync(
+                await service.ListAccrualsAsync(statementId, branchId, page ?? 1, pageSize ?? 20, ct),
+                branchFacts, tenant, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
         // G-08: non-billing operations-entitled surface. Authenticated
         // tenant membership only (the tenant middleware resolves the
         // tenant; the service requires an actor) — deliberately NO
@@ -213,6 +241,12 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/{tenantId:guid}/invoices", async (Guid tenantId, int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListInvoicesAsync(tenantId, page ?? 1, pageSize ?? 50, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // BILL-11 P1-1 least-privilege shaping: attention/overview
+        // are platform.subscriptions.manage only (a commission-only
+        // operator must not read subscription aggregates; D7 role
+        // split). Their commission-derived count fields populate
+        // only when the caller also holds
+        // platform.commission.manage — the service re-checks both.
         group.MapGet("/attention", async (ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.GetPlatformAttentionAsync(ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
@@ -221,6 +255,17 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/overview", async (int? days, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.GetPlatformOverviewAsync(days ?? 30, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // BILL-11 P1-1: the commission queue counts (open
+        // exceptions §5.1 shadow-included, pending finals §2.2 by
+        // derivation) as their own either-key platform commission
+        // read (§10.2), so a commission operator sees the queue
+        // without the subscriptions key and without subscription
+        // aggregates. Counts only; the service re-checks any-of.
+        group.MapGet("/commission/queue-counts",
+            async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetCommissionQueueCountsAsync(ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
         group.MapGet("/payments/pending", async (int? page, int? pageSize, ISubscriptionService service, ITenantService tenants, CancellationToken ct) =>
             Results.Ok(await TenantNameEnricher.EnrichAsync(
                 await service.ListPendingPaymentsAsync(page ?? 1, pageSize ?? 50, ct), tenants, ct)))
@@ -276,6 +321,216 @@ public static class SubscriptionEndpointExtensions
         group.MapDelete("/payment-instructions/{id:guid}", async (Guid id, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.DeletePaymentInstructionAsync(id, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // BILL-03 commission rates (#1-#9, D-174): reads either platform
+        // key, writes platform.commission.manage only; the service
+        // re-checks in-layer and proves tenant/branch scope through
+        // ICommissionScopeDirectory (unknown scope = 404, no row, no
+        // audit). ?history=true returns the paginated rate history
+        // (ended + cancelled rows included) instead of current+scheduled.
+        group.MapGet("/commission/default-rate", async (bool? history, int? page, int? pageSize,
+                ICommissionRateService service, CancellationToken ct) =>
+            history == true
+                ? ToHttp(await service.GetDefaultRateHistoryAsync(page ?? 1, pageSize ?? 20, ct))
+                : ToHttp(await service.GetDefaultRateAsync(ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapPut("/commission/default-rate", async (SetCommissionRateRequest request,
+                ICommissionRateService service, CancellationToken ct) =>
+            ToHttp(await service.SetDefaultRateAsync(request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapDelete("/commission/default-rate", async ([FromBody] ClearCommissionRateRequest request,
+                ICommissionRateService service, CancellationToken ct) =>
+            ToHttp(await service.ClearDefaultRateAsync(request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapGet("/{tenantId:guid}/commission-rate", async (Guid tenantId, bool? history, int? page, int? pageSize,
+                ICommissionRateService service, CancellationToken ct) =>
+            history == true
+                ? ToHttp(await service.GetTenantRateHistoryAsync(tenantId, page ?? 1, pageSize ?? 20, ct))
+                : ToHttp(await service.GetTenantRateAsync(tenantId, ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapPut("/{tenantId:guid}/commission-rate", async (Guid tenantId, SetCommissionRateRequest request,
+                ICommissionRateService service, CancellationToken ct) =>
+            ToHttp(await service.SetTenantRateAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapDelete("/{tenantId:guid}/commission-rate", async (Guid tenantId, [FromBody] ClearCommissionRateRequest request,
+                ICommissionRateService service, CancellationToken ct) =>
+            ToHttp(await service.ClearTenantRateAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        // BILL-11 branch directory for branch-by-branch rates:
+        // id + name only for one tenant, either platform money
+        // key (a commission-only operator must be able to list
+        // branches without subscriptions/support reads). The
+        // service re-checks the key and proves tenant scope.
+        group.MapGet("/{tenantId:guid}/commission/branches",
+            async (Guid tenantId, ICommissionRateService service,
+                CancellationToken ct) =>
+            ToHttp(await service.GetTenantBranchesAsync(tenantId, ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapGet("/{tenantId:guid}/branches/{branchId:guid}/commission-rate",
+            async (Guid tenantId, Guid branchId, bool? history, int? page, int? pageSize,
+                ICommissionRateService service, CancellationToken ct) =>
+            history == true
+                ? ToHttp(await service.GetBranchRateHistoryAsync(tenantId, branchId, page ?? 1, pageSize ?? 20, ct))
+                : ToHttp(await service.GetBranchRateAsync(tenantId, branchId, ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapPut("/{tenantId:guid}/branches/{branchId:guid}/commission-rate",
+            async (Guid tenantId, Guid branchId, SetCommissionRateRequest request,
+                ICommissionRateService service, CancellationToken ct) =>
+            ToHttp(await service.SetBranchRateAsync(tenantId, branchId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapDelete("/{tenantId:guid}/branches/{branchId:guid}/commission-rate",
+            async (Guid tenantId, Guid branchId, [FromBody] ClearCommissionRateRequest request,
+                ICommissionRateService service, CancellationToken ct) =>
+            ToHttp(await service.ClearBranchRateAsync(tenantId, branchId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        // BILL-04 commission enablement/accrual/exceptions
+        // (#10-#12, #16-#18, #21 + accrual detail, D-174): reads
+        // either platform key, writes platform.commission.manage
+        // only; the service re-checks in-layer and proves
+        // tenant/branch scope through ICommissionScopeDirectory.
+        // Born dark: the subscription.commission flag gates accrual
+        // creation and Live enablement server-side. Tenant-facing
+        // commission surfaces are BILL-08/10 and do not exist yet.
+        group.MapGet("/commission/effective-rate",
+            async (Guid tenantId, Guid? branchId, DateTime? atUtc, Guid? planVersionId,
+                ICommissionBillingService service, CancellationToken ct) =>
+            ToHttp(await service.GetEffectiveRateAsync(tenantId, branchId, atUtc, planVersionId, ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapPost("/{tenantId:guid}/commission/enable",
+            async (Guid tenantId, EnableCommissionRequest request,
+                ICommissionBillingService service, CancellationToken ct) =>
+            ToHttp(await service.EnableAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapPost("/{tenantId:guid}/commission/disable",
+            async (Guid tenantId, DisableCommissionRequest request,
+                ICommissionBillingService service, CancellationToken ct) =>
+            ToHttp(await service.DisableAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapGet("/commission/exceptions",
+            async (Guid? tenantId, string? status, int? page, int? pageSize,
+                ICommissionBillingService service, CancellationToken ct) =>
+            ToHttp(await service.ListExceptionsAsync(
+                tenantId, status, page ?? 1, pageSize ?? 20, ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapPost("/commission/exceptions/{exceptionId:guid}/recover",
+            async (Guid exceptionId, RecoverCommissionExceptionRequest request,
+                ICommissionBillingService service, CancellationToken ct) =>
+            ToHttp(await service.RecoverExceptionAsync(exceptionId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapPost("/commission/exceptions/{exceptionId:guid}/waive",
+            async (Guid exceptionId, WaiveCommissionExceptionRequest request,
+                ICommissionBillingService service, CancellationToken ct) =>
+            ToHttp(await service.WaiveExceptionAsync(exceptionId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapGet("/{tenantId:guid}/commission/accruals",
+            async (Guid tenantId, Guid? statementId, Guid? branchId, bool? shadow,
+                int? page, int? pageSize,
+                ICommissionBillingService service, CancellationToken ct) =>
+            ToHttp(await service.ListAccrualsAsync(
+                tenantId, statementId, branchId, shadow, page ?? 1, pageSize ?? 20, ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapGet("/{tenantId:guid}/commission/accruals/{accrualId:guid}",
+            async (Guid tenantId, Guid accrualId,
+                ICommissionBillingService service, CancellationToken ct) =>
+            ToHttp(await service.GetAccrualAsync(tenantId, accrualId, ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        // BILL-05 commission adjustments (#19/#20 + detail, D-174):
+        // manual credit/debit creation is platform.commission.manage
+        // only; reads either platform key; the service re-checks
+        // in-layer and proves tenant/branch scope. Refund reversals
+        // are system facts recorded by hook/sweep, never a payload.
+        group.MapPost("/{tenantId:guid}/commission-adjustments",
+            async (Guid tenantId, CreateCommissionAdjustmentRequest request,
+                ICommissionAdjustmentService service, CancellationToken ct) =>
+            ToHttp(await service.CreateManualAdjustmentAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapGet("/{tenantId:guid}/commission-adjustments",
+            async (Guid tenantId, string? kind, Guid? accrualId, Guid? orderId,
+                bool? shadow, bool? pending, int? page, int? pageSize,
+                ICommissionAdjustmentService service, CancellationToken ct) =>
+            ToHttp(await service.ListAdjustmentsAsync(
+                tenantId, kind, accrualId, orderId, shadow, pending,
+                page ?? 1, pageSize ?? 20, ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapGet("/{tenantId:guid}/commission-adjustments/{adjustmentId:guid}",
+            async (Guid tenantId, Guid adjustmentId,
+                ICommissionAdjustmentService service, CancellationToken ct) =>
+            ToHttp(await service.GetAdjustmentAsync(tenantId, adjustmentId, ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        // BILL-06 commission statements + preview (#13/#14/#22,
+        // D-174): reads either platform key; the service
+        // re-checks in-layer and proves tenant scope. Preview is
+        // non-claiming (shadow rows never claimed/invoiced).
+        group.MapGet("/commission/statements",
+            async (Guid? tenantId, int? page, int? pageSize,
+                ICommissionStatementService service, ITenantService tenants,
+                CancellationToken ct) =>
+            {
+                var result = await service.ListStatementsAsync(
+                    tenantId, page ?? 1, pageSize ?? 20, ct);
+                return result.IsSuccess
+                    ? Results.Ok(await TenantNameEnricher.EnrichAsync(
+                        result.Value!, tenants, ct))
+                    : ToHttp(result);
+            })
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapGet("/commission/statements/{statementId:guid}",
+            async (Guid statementId,
+                ICommissionStatementService service, ITenantService tenants,
+                IStoreBranchFactsReader branchFacts,
+                CancellationToken ct) =>
+            {
+                var result = await service.GetStatementAsync(statementId, ct);
+                if (!result.IsSuccess) return ToHttp(result);
+                // BILL-11: band branch names composed here,
+                // degrading to null on enrichment failure or a
+                // deleted branch — never a 500 on the money read.
+                var detail = await CommissionBranchNameEnricher
+                    .EnrichPlatformStatementDetailAsync(
+                        result.Value!, branchFacts, ct);
+                return Results.Ok(await TenantNameEnricher.EnrichAsync(
+                    detail, tenants, ct));
+            })
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapGet("/{tenantId:guid}/commission/preview",
+            async (Guid tenantId, string? mode,
+                ICommissionStatementService service, CancellationToken ct) =>
+            ToHttp(await service.PreviewAsync(
+                tenantId, mode ?? "Live", ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        // BILL-07 generate-due (#15) + stranded-credit conversion
+        // (#23), D-174. #15 is a platform.commission.manage write
+        // under platform RLS scope (RequirePlatformScopePermission
+        // sets the system scope the refund-drive marker table
+        // needs); the service re-checks the key and proves tenant
+        // scope. Natural dedupe: repeated/concurrent generation
+        // returns the existing statements, never a second
+        // statement/invoice/credit spend. #23 needs BOTH platform
+        // keys (chained filters + service re-check).
+        group.MapPost("/{tenantId:guid}/commission/statements/generate-due",
+            async (Guid tenantId, CommissionGenerateDueRequest request,
+                ICommissionStatementService service, CancellationToken ct) =>
+            ToHttp(await service.GenerateDueAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.commission.manage");
+        group.MapPost("/{tenantId:guid}/commission-credit/convert-to-refund",
+            async (Guid tenantId, CommissionCreditConversionRequest request,
+                ICommissionStatementService service, CancellationToken ct) =>
+            ToHttp(await service.ConvertCommissionCreditAsync(
+                tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage")
+            .RequirePlatformScopePermission("platform.commission.manage");
         group.MapGet("/audit", async (Guid? tenantId, int? page, int? pageSize, string? operation,
                 ISubscriptionService service, IUserContactReader contacts, ITenantService tenants,
                 CancellationToken ct) =>

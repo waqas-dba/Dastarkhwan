@@ -12,6 +12,11 @@
          lifecycle worker enters the RLS system scope through Access's public
          contract, never through the CoreKit.Access implementation project. -->
     <ProjectReference Include="..\CoreKit.Access.Contracts\CoreKit.Access.Contracts.csproj" />
+    <!-- BILL-04 fourth feature-flag consumer (subscription.commission,
+         D-174): contracts only, evaluator + registry key. The accrual
+         gate evaluates it server-side; commission is not an
+         entitlement and the flag never gates payment integrity. -->
+    <ProjectReference Include="..\CoreKit.FeatureFlags.Contracts\CoreKit.FeatureFlags.Contracts.csproj" />
     <ProjectReference Include="..\CoreKit.Shared\CoreKit.Shared.csproj" />
     <PackageReference Include="FluentValidation.DependencyInjectionExtensions" Version="12.0.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.13" />

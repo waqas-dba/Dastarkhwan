@@ -69,6 +69,17 @@ public sealed class UpdateDraftPlanRequestValidator : AbstractValidator<UpdateDr
 
         RuleForEach(request => request.Entitlements)
             .SetValidator(new EntitlementInputValidator());
+
+        // BILL-03: the plan commission rate obeys the same percent
+        // shape as a rate-table write (0-100, at most 4dp) when a value
+        // is submitted; absent (keep stored) and explicit null (clear)
+        // carry no shape. Who may CHANGE the stored draft value is
+        // the service-layer SoD check, not shape.
+        RuleFor(request => request.CommissionRatePercent)
+            .Must(rate => rate.Value is null || rate.Value is >= 0m and <= 100m)
+            .WithMessage(CommissionRatePercentRules.RangeMessage)
+            .Must(rate => rate.Value is null || decimal.Round(rate.Value.Value, 4) == rate.Value.Value)
+            .WithMessage(CommissionRatePercentRules.PrecisionMessage);
     }
 
     private static bool IsThreeLetterCurrency(string? currency)

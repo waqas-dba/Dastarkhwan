@@ -121,17 +121,24 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
 
     /// <summary>Serializes credit-balance spends for one tenant inside
     /// the caller's transaction (same advisory key as payment
-    /// submission), so two concurrent invoice creations / corrections
-    /// cannot spend the same balance twice. No-op outside a
-    /// transaction or off PostgreSQL (SQLite tests are sequential;
-    /// invoice operation-key uniqueness still arbitrates same-bill
-    /// races there).</summary>
+    /// submission, BILL-02 §8.5.3), so two concurrent invoice
+    /// creations / corrections / commission issuances cannot spend
+    /// the same balance twice. BILL-07: on PostgreSQL a missing
+    /// ambient transaction is a programming error and fails closed
+    /// — an unlocked credit spend is never silently allowed (the
+    /// former no-op). Off PostgreSQL (SQLite harness, sequential)
+    /// it is a no-op; operation-key uniqueness still arbitrates
+    /// same-bill races there. Re-acquiring inside one transaction
+    /// is harmless.</summary>
     private async Task LockCreditBalanceAsync(Guid tenantId, CancellationToken ct)
     {
-        if (_db.Database.ProviderName == NpgsqlProviderName
-            && _db.Database.CurrentTransaction is not null)
-            await _db.Database.ExecuteSqlInterpolatedAsync(
-                $"SELECT pg_advisory_xact_lock(hashtextextended({$"subscription:tenant:{tenantId:N}"}, 0))", ct);
+        if (_db.Database.ProviderName != NpgsqlProviderName) return;
+        if (_db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException(
+                "Credit-balance mutation requires an ambient transaction "
+                + "so the per-tenant money lock can be held (BILL-02 §8.5.3).");
+        await _db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT pg_advisory_xact_lock(hashtextextended({$"subscription:tenant:{tenantId:N}"}, 0))", ct);
     }
 
     /// <summary>All credit-balance ledger rows for a tenant+currency,
@@ -287,6 +294,12 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
     private async Task<bool> ActivateForCreditSettledInvoiceAsync(
         TenantSubscription subscription, SubscriptionInvoice invoice, CancellationToken ct)
     {
+        // BILL-07 purpose contract (§8.2): the credit-activation twin
+        // is inside the contract — a commission invoice born Paid by
+        // applied credit activates nothing, ever. Only subscription
+        // purposes may move status/period/trial/grace/pending change/
+        // agreed price/plan version here.
+        if (!InvoicePurposes.IsSubscriptionPurpose(invoice.Purpose)) return false;
         if (invoice.Total <= 0m || invoice.Paid < invoice.Total) return false;
         if (subscription.Status is SubscriptionStatus.Cancelled or SubscriptionStatus.Suspended)
             return false;
@@ -365,6 +378,23 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
         return true;
     }
 
+    /// <summary>BILL-07 SoD (BILL-02 §8.2/§10.2): grant credit, void
+    /// payment and record refund on a COMMISSION invoice require
+    /// BOTH platform.subscriptions.manage (already guarded by the
+    /// caller) and platform.commission.manage, fresh-checked in-layer
+    /// before any mutation. Subscription invoices are unchanged.
+    /// BILL-08 P1-3: the test is non-subscription, not
+    /// equals-Commission — an unknown purpose fails closed into
+    /// the both-keys rule, never into the single-key path.
+    /// Returns the refusal to return, or null when the act may
+    /// proceed.</summary>
+    private async Task<SubscriptionResult<MoneyCorrectionDto>?>
+        GuardCommissionCorrectionAsync(string? invoicePurpose, CancellationToken ct)
+        => !InvoicePurposes.IsSubscriptionPurpose(invoicePurpose)
+            ? await GuardPlatformAsync<MoneyCorrectionDto>(
+                SubscriptionPermissionNames.PlatformCommissionManage, ct)
+            : null;
+
     private SubscriptionResult<MoneyCorrectionDto>? RequireReason(string? reason)
         => CleanReason(reason) is null
             ? Fail<MoneyCorrectionDto>("subscription.validation",
@@ -384,6 +414,20 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                 return Fail<MoneyCorrectionDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
             if (invoice.Status == InvoiceStatus.Void)
                 return Fail<MoneyCorrectionDto>("subscription.invoice_void", "This invoice is already cancelled.", 409);
+            // BILL-07 (§8.2): a commission invoice is never voidable —
+            // claimed accruals and applied credit have no unclaim/
+            // reversal model; errors correct forward via manual
+            // adjustment, grant credit or recorded refund. Checked
+            // before the applied-credit restore leg touches anything.
+            // BILL-08 P1-3: non-subscription purposes fail closed
+            // into the same refusal — only Initial/Renewal/
+            // PlanChange bills are voidable here.
+            if (!InvoicePurposes.IsSubscriptionPurpose(invoice.Purpose))
+                return Fail<MoneyCorrectionDto>("subscription.commission_invoice_not_voidable",
+                    "A commission bill cannot be cancelled. Correct it with a commission adjustment, credit, or a recorded refund instead.", 409);
+            // §8.5.3 point (d): the credit-balance read below runs
+            // under the per-tenant money lock.
+            await LockCreditBalanceAsync(tenantId, innerCt);
             // Paid standing only as applied overpayment credit is not
             // real money on the bill: voiding returns it to the credit
             // balance instead of refusing with no payment to void.
@@ -463,6 +507,7 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
         if (await GuardPlatformAsync<MoneyCorrectionDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (RequireReason(request?.Reason) is { } noReason) return noReason;
         Guid tenantId = Guid.Empty;
+        string? invoicePurpose = null;
         var result = await RunCorrectionAsync(async innerCt =>
         {
             var payment = await _db.Payments.IgnoreQueryFilters()
@@ -477,6 +522,42 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                 .FirstOrDefaultAsync(x => x.Id == payment.InvoiceId && x.TenantId == payment.TenantId, innerCt);
             if (invoice is null)
                 return Fail<MoneyCorrectionDto>("subscription.invoice_not_found", "Payment invoice was not found.", 409);
+            // BILL-08 P1-2: the per-tenant money lock is taken
+            // BEFORE the both-keys guard and its clawback leg.
+            // Commission issuance spends overpayment excess under
+            // this same lock (§8.5.3), so a guard checked outside
+            // it could pass single-key while a concurrent issuance
+            // was applying this payment's excess to a commission
+            // invoice — and the clawback below would then reopen
+            // that commission bill without the commission key.
+            // Inside the lock the applied-credit set is stable:
+            // issuance either committed before us (the guard sees
+            // its CreditApplied row and refuses single-key) or
+            // waits behind us (and then finds the excess reversed,
+            // never applied). BILL-07 SoD (§8.2): voiding a
+            // payment on a commission invoice — or one whose
+            // overpayment excess was applied to a commission (or
+            // unknown-purpose, P1-3) invoice the clawback leg
+            // would reopen — requires both platform keys, checked
+            // before mutation.
+            await LockCreditBalanceAsync(payment.TenantId, innerCt);
+            if (await GuardCommissionCorrectionAsync(invoice.Purpose, innerCt) is { } denied)
+                return denied;
+            if (payment.Status == ManualPaymentStatus.Approved)
+            {
+                var clawbackPurposes = await _db.MoneyCorrections.IgnoreQueryFilters().AsNoTracking()
+                    .Where(x => x.PaymentId == payment.Id && x.InvoiceId != null
+                        && x.InvoiceId != invoice.Id
+                        && x.Kind == MoneyCorrectionKind.CreditApplied)
+                    .Select(x => x.InvoiceId!.Value).Distinct().ToListAsync(innerCt);
+                if (clawbackPurposes.Count > 0 && await _db.Invoices.IgnoreQueryFilters()
+                        .AnyAsync(x => clawbackPurposes.Contains(x.Id)
+                            && !InvoicePurposes.SubscriptionPurposes.Contains(x.Purpose), innerCt)
+                    && await GuardCommissionCorrectionAsync(
+                        InvoicePurposes.Commission, innerCt) is { } clawbackDenied)
+                    return clawbackDenied;
+            }
+            invoicePurpose = invoice.Purpose;
             var before = $"{InvoiceFacts(invoice)}; payment {CorrectionMoney(payment.Amount, payment.Currency)} {payment.Status}";
             var reversed = 0m;
             var excessReversed = 0m;
@@ -495,7 +576,8 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                 // excess already applied to a later invoice is taken
                 // back off that invoice (CreditClawedBack, reopening
                 // it) — voided money must not keep paying later bills.
-                await LockCreditBalanceAsync(payment.TenantId, innerCt);
+                // The money lock already stands (taken before the
+                // both-keys guard above, P1-2).
                 var ledger = await CreditLedgerAsync(payment.TenantId, payment.Currency, innerCt);
                 excessReversed = CreditRemainingFor(ledger, payment.Id);
                 if (excessReversed > 0m)
@@ -554,7 +636,9 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
             await AddAuditAsync(payment.TenantId, "payment.voided", "payment", payment.Id, request.Reason, innerCt);
             return SubscriptionResult<MoneyCorrectionDto>.Success(ToCorrectionDto(row));
         }, notifyTenant: false, tenantId, ct);
-        if (result.IsSuccess) NotifyEntitlementChanged(result.Value!.TenantId);
+        // §8.2: commission corrections change no entitlement.
+        if (result.IsSuccess && InvoicePurposes.IsSubscriptionPurpose(invoicePurpose))
+            NotifyEntitlementChanged(result.Value!.TenantId);
         return result;
     }
 
@@ -563,14 +647,25 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
     {
         if (await GuardPlatformAsync<MoneyCorrectionDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (RequireReason(request?.Reason) is { } noReason) return noReason;
-        if (request is null || request.Amount <= 0m)
-            return Fail<MoneyCorrectionDto>("subscription.validation", "Credit amount must be more than zero.");
-        return await RunCorrectionAsync(async innerCt =>
+        if (request is null || request.Amount <= 0m
+            || decimal.Round(request.Amount, 2) != request.Amount)
+            return Fail<MoneyCorrectionDto>("subscription.validation",
+                "Credit amount must be more than zero with at most two decimal places.");
+        string? invoicePurpose = null;
+        var result = await RunCorrectionAsync(async innerCt =>
         {
             var invoice = await _db.Invoices.IgnoreQueryFilters()
                 .FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, innerCt);
             if (invoice is null)
                 return Fail<MoneyCorrectionDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
+            invoicePurpose = invoice.Purpose;
+            // BILL-07 SoD (§8.2): grant credit on a commission invoice
+            // (incl. the final-debt write-off path) requires both keys.
+            if (await GuardCommissionCorrectionAsync(invoice.Purpose, innerCt) is { } denied)
+                return denied;
+            // §8.5.3 point (d): grant credit serializes on the money
+            // lock with every other credit-balance mutation.
+            await LockCreditBalanceAsync(tenantId, innerCt);
             var outstanding = invoice.Total - invoice.Paid;
             if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding <= 0m)
                 return Fail<MoneyCorrectionDto>("subscription.invoice_settled",
@@ -604,7 +699,12 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                 $"{InvoiceFacts(invoice)}; credit of {CorrectionMoney(request.Amount, invoice.Currency)} granted (no money moved)");
             await AddAuditAsync(tenantId, "payment.credit_granted", "payment", payment.Id, request.Reason, innerCt);
             return SubscriptionResult<MoneyCorrectionDto>.Success(ToCorrectionDto(row));
-        }, notifyTenant: true, tenantId, ct);
+        }, notifyTenant: false, tenantId, ct);
+        // §8.2: fully credited commission invoice is Paid with no
+        // activation and no entitlement signal.
+        if (result.IsSuccess && InvoicePurposes.IsSubscriptionPurpose(invoicePurpose))
+            NotifyEntitlementChanged(tenantId);
+        return result;
     }
 
     public async Task<SubscriptionResult<MoneyCorrectionDto>> RecordRefundAsync(
@@ -612,8 +712,11 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
     {
         if (await GuardPlatformAsync<MoneyCorrectionDto>(SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
         if (RequireReason(request?.Reason) is { } noReason) return noReason;
-        if (request is null || request.Amount <= 0m)
-            return Fail<MoneyCorrectionDto>("subscription.validation", "Refund amount must be more than zero.");
+        if (request is null || request.Amount <= 0m
+            || decimal.Round(request.Amount, 2) != request.Amount)
+            return Fail<MoneyCorrectionDto>("subscription.validation",
+                "Refund amount must be more than zero with at most two decimal places.");
+        string? invoicePurpose = null;
         var result = await RunCorrectionAsync(async innerCt =>
         {
             var payment = await _db.Payments.IgnoreQueryFilters()
@@ -633,6 +736,12 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                 .FirstOrDefaultAsync(x => x.Id == payment.InvoiceId && x.TenantId == payment.TenantId, innerCt);
             if (invoice is null)
                 return Fail<MoneyCorrectionDto>("subscription.invoice_not_found", "Payment invoice was not found.", 409);
+            invoicePurpose = invoice.Purpose;
+            // BILL-07 SoD (§8.2): record refund on a commission
+            // invoice requires both keys; allocation/credit legs move
+            // Paid only, never the subscription.
+            if (await GuardCommissionCorrectionAsync(invoice.Purpose, innerCt) is { } denied)
+                return denied;
             // The unspent overpayment excess is refundable too, and is
             // handed back FIRST: the settled bill stays settled until
             // the excess is exhausted, only then does a refund reopen it.
@@ -672,7 +781,8 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
             await AddAuditAsync(payment.TenantId, "payment.refunded", "payment", payment.Id, request.Reason, innerCt);
             return SubscriptionResult<MoneyCorrectionDto>.Success(ToCorrectionDto(row));
         }, notifyTenant: false, Guid.Empty, ct);
-        if (result.IsSuccess) NotifyEntitlementChanged(result.Value!.TenantId);
+        if (result.IsSuccess && InvoicePurposes.IsSubscriptionPurpose(invoicePurpose))
+            NotifyEntitlementChanged(result.Value!.TenantId);
         return result;
     }
 
@@ -742,7 +852,8 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                            orderby p.SubmittedAtUtc descending
                            select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference,
                                p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number,
-                               null, p.RejectionReason, p.ProofUrl, null, null, i.Total, i.Total - i.Paid, null))
+                               null, p.RejectionReason, p.ProofUrl, null, null, i.Total, i.Total - i.Paid, null,
+                               i.Purpose))
             .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);

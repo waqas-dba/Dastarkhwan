@@ -18,6 +18,13 @@ public sealed partial class SubscriptionService
         // the former ValidatePlanInput checks did.
         if (await FirstValidationErrorAsync(_createPlanValidator, request, ct) is { } validation)
             return Fail<PlanDto>("subscription.validation", validation);
+        // BILL-03 SoD (draft-base rule, BILL-02 §3.4): the initial
+        // draft's stored base is null, so creating a plan WITH a
+        // commission rate additionally requires
+        // platform.commission.manage; null needs subscriptions only.
+        if (request.CommissionRatePercent is not null
+            && await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformCommissionManage, ct) is { } commissionDenied)
+            return commissionDenied;
         // T7 (owner 2026-12-13): the plan code is auto-generated from the
         // name — request.Code is ignored (kept in the contract only for
         // backward compatibility). Collisions take the next -2, -3, …
@@ -38,7 +45,8 @@ public sealed partial class SubscriptionService
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId
             };
             var version = CreateVersion(plan.Id, 1, request.Name, request.Description, request.MonthlyPrice,
-                request.AnnualPrice, request.Currency, request.TrialDays, request.GracePeriodDays);
+                request.AnnualPrice, request.Currency, request.TrialDays, request.GracePeriodDays,
+                request.CommissionRatePercent);
             var error = await AddEntitlementsAsync(version, request.Entitlements, ct);
             if (error is not null) return Fail<PlanDto>("subscription.invalid_entitlement", error);
             plan.Versions.Add(version);
@@ -134,6 +142,22 @@ public sealed partial class SubscriptionService
             return Fail<PlanDto>("subscription.plan_archived", "This plan is archived and its draft can no longer be edited.", 409);
         var draft = plan.Versions.SingleOrDefault(x => x.Status == PlanStatus.Draft);
         if (draft is null) return Fail<PlanDto>("subscription.draft_missing", "Create a draft version before editing this plan.", 409);
+        // BILL-03 SoD (draft-base rule, BILL-02 §3.4): compare against
+        // the value stored on THIS draft, never the published version.
+        // Absent keeps the stored rate (a client that does not send
+        // the field — the existing FE wizard — neither clears it nor
+        // trips this gate); resubmitting the stored value (whole-form
+        // resave of a rate a commission-key holder set) likewise needs
+        // subscriptions only. Any stated difference — set, change, or
+        // explicit-null clear — additionally requires
+        // platform.commission.manage.
+        var storedRate = draft.CommissionRatePercent;
+        var submittedRate = request.CommissionRatePercent.IsPresent
+            ? request.CommissionRatePercent.Value
+            : storedRate;
+        if (submittedRate != storedRate
+            && await GuardPlatformAsync<PlanDto>(SubscriptionPermissionNames.PlatformCommissionManage, ct) is { } commissionDenied)
+            return commissionDenied;
 
         plan.Name = request.Name.Trim(); plan.Description = CleanDescription(request.Description);
         plan.Visibility = request.Visibility;
@@ -141,10 +165,18 @@ public sealed partial class SubscriptionService
         draft.Name = plan.Name; draft.Description = plan.Description; draft.MonthlyPrice = request.MonthlyPrice;
         draft.AnnualPrice = request.AnnualPrice; draft.Currency = NormalizeCurrency(request.Currency);
         draft.TrialDays = request.TrialDays; draft.GracePeriodDays = request.GracePeriodDays;
+        draft.CommissionRatePercent = submittedRate;
         draft.ConcurrencyStamp = Guid.NewGuid();
         var error = await ReplaceDraftEntitlementsAsync(draft, request.Entitlements, ct);
         if (error is not null) return Fail<PlanDto>("subscription.invalid_entitlement", error);
-        await AddAuditAsync(null, "plan.draft_updated", "plan", plan.Id, null, ct);
+        // A draft rate change is a money fact: the draft_updated audit
+        // row carries before/after in its reason (the publish audit's
+        // shape). An unchanged or absent rate leaves the reason null,
+        // exactly as before BILL-03 — no history spam on price saves.
+        await AddAuditAsync(null, "plan.draft_updated", "plan", plan.Id,
+            submittedRate != storedRate
+                ? $"Commission rate changed from {CommissionRateText(storedRate)} to {CommissionRateText(submittedRate)}."
+                : null, ct);
         await _db.SaveChangesAsync(ct);
         return SubscriptionResult<PlanDto>.Success(await ToPlanDtoAsync(plan, ct, includeDraft: true));
     }
@@ -160,8 +192,12 @@ public sealed partial class SubscriptionService
         if (plan.Versions.Any(x => x.Status == PlanStatus.Draft)) return Fail<PlanDto>("subscription.draft_exists", "This plan already has a draft version.", 409);
         var source = plan.Versions.OrderByDescending(x => x.VersionNumber).FirstOrDefault();
         if (source is null) return Fail<PlanDto>("subscription.version_missing", "Plan has no version to copy.", 409);
+        // BILL-03: the next draft copies the commission rate — it must
+        // never silently lose it (that copied value is also the SoD
+        // base for the first draft save, §3.4).
         var draft = CreateVersion(plan.Id, source.VersionNumber + 1, source.Name, source.Description,
-            source.MonthlyPrice, source.AnnualPrice, source.Currency, source.TrialDays, source.GracePeriodDays);
+            source.MonthlyPrice, source.AnnualPrice, source.Currency, source.TrialDays, source.GracePeriodDays,
+            source.CommissionRatePercent);
         foreach (var e in source.Entitlements)
             draft.Entitlements.Add(new PlanEntitlement { PlanVersionId = draft.Id, FeatureKey = e.FeatureKey,
                 BooleanValue = e.BooleanValue, NumericValue = e.NumericValue, Unlimited = e.Unlimited });
@@ -215,7 +251,14 @@ public sealed partial class SubscriptionService
         draft.Status = PlanStatus.Published; draft.PublishedAtUtc = UtcNow; draft.EffectiveAtUtc = effective;
         draft.PublishedBy = ActorId; draft.ConcurrencyStamp = Guid.NewGuid();
         if (plan.Status != PlanStatus.Inactive) plan.Status = PlanStatus.Published;
-        await AddAuditAsync(null, "plan.version_published", "plan-version", draft.Id, null, ct);
+        // Publish needs subscriptions only whatever the draft rate
+        // (it could only have entered the draft through a both-keys
+        // save or the copy rule); the audit row still records the
+        // published rate value (BILL-02 §3.4).
+        await AddAuditAsync(null, "plan.version_published", "plan-version", draft.Id,
+            draft.CommissionRatePercent is not null
+                ? $"Commission rate {CommissionRateText(draft.CommissionRatePercent)}."
+                : "No plan commission rate (shops inherit the platform default).", ct);
         await _db.SaveChangesAsync(ct);
         return SubscriptionResult<PlanDto>.Success(await ToPlanDtoAsync(plan, ct));
     }
@@ -435,10 +478,12 @@ public sealed partial class SubscriptionService
     }
 
     private SubscriptionPlanVersion CreateVersion(Guid planId, int number, string name, string? description,
-        decimal monthly, decimal annual, string currency, int trialDays, int graceDays)
+        decimal monthly, decimal annual, string currency, int trialDays, int graceDays,
+        decimal? commissionRatePercent = null)
         => new() { Id = Guid.NewGuid(), PlanId = planId, VersionNumber = number, Name = name.Trim(),
             Description = CleanDescription(description), MonthlyPrice = monthly, AnnualPrice = annual,
             Currency = NormalizeCurrency(currency), TrialDays = trialDays, GracePeriodDays = graceDays,
+            CommissionRatePercent = commissionRatePercent,
             Status = PlanStatus.Draft, CreatedAtUtc = UtcNow };
 
     // Loads every ACTIVE feature referenced by the inputs in ONE query (D-031), keyed by
@@ -571,7 +616,11 @@ public sealed partial class SubscriptionService
             plan.Status, plan.DisplayOrder, plan.Recommended, version?.Id, version?.VersionNumber,
             version?.MonthlyPrice, version?.AnnualPrice, version?.Currency, version?.TrialDays, version?.GracePeriodDays,
             entitlements, includeDraft && draft is not null ? ToPlanVersionDto(draft, featureDisplay) : null,
-            version?.EffectiveAtUtc);
+            version?.EffectiveAtUtc,
+            // BILL-03 (D8): from the same projected version as price —
+            // published-effective on the anonymous catalogue, so draft
+            // and scheduled rates never leak (T70).
+            version?.CommissionRatePercent);
     }
 
     private async Task<PlanDto> ToPlanDtoAsync(SubscriptionPlan plan, CancellationToken ct, bool includeDraft = false)
@@ -588,7 +637,7 @@ public sealed partial class SubscriptionService
             plan.Status, plan.DisplayOrder, plan.Recommended, version?.Id, version?.VersionNumber,
             version?.MonthlyPrice, version?.AnnualPrice, version?.Currency, version?.TrialDays, version?.GracePeriodDays,
             entitlements, includeDraft && draft is not null ? ToPlanVersionDto(draft, draftDisplay) : null,
-            version?.EffectiveAtUtc);
+            version?.EffectiveAtUtc, version?.CommissionRatePercent);
     }
 
     private static PlanVersionDto ToPlanVersionDto(SubscriptionPlanVersion version,
@@ -600,11 +649,20 @@ public sealed partial class SubscriptionService
                     new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited, EntitlementSources.Plan),
                     featureDisplay is not null && featureDisplay.TryGetValue(x.FeatureKey, out var f) ? f.Name : x.Feature?.Name,
                     featureDisplay is not null && featureDisplay.TryGetValue(x.FeatureKey, out var fu) ? fu.Unit : x.Feature?.Unit,
-                    featureDisplay is not null && featureDisplay.TryGetValue(x.FeatureKey, out var ft) ? ft.Type : x.Feature?.Type)).ToArray());
+                    featureDisplay is not null && featureDisplay.TryGetValue(x.FeatureKey, out var ft) ? ft.Type : x.Feature?.Type)).ToArray(),
+            version.CommissionRatePercent);
 
     private static FeatureDto ToFeatureDto(SubscriptionFeature feature)
         => new(feature.Key, feature.Name, feature.Description, feature.Type, feature.Unit, feature.PubliclyDisplayed, feature.UnlimitedAllowed, feature.Active, feature.Mandatory,
             IsKnownKey: KnownEntitlementKeys.IsKnown(feature.Key));
+
+    // Audit wording for a plan commission rate value (BILL-03): the
+    // percent as entered, or the plain no-rate state. Null is inherit,
+    // never rendered as 0%.
+    private static string CommissionRateText(decimal? rate)
+        => rate is { } value
+            ? value.ToString("0.####", CultureInfo.InvariantCulture) + "%"
+            : "no rate";
 
     private static string? CleanDescription(string? value)
     {

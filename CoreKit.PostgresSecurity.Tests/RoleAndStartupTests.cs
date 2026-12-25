@@ -41,7 +41,15 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             Assert.Equal(12, bySchema["access"]);
             // MVP-05: SUB_MoneyCorrections (tenant-direct) takes subscription 7 → 8.
             // MVP-15: SUB_TenantAlertReads (tenant-direct) takes it 8 → 9.
-            Assert.Equal(9, bySchema["subscription"]);
+            // BILL-03: SUB_CommissionRates split policies (SELECT +
+            // INSERT/UPDATE/DELETE system-or-platform) take it 9 → 13.
+            // BILL-04: enablements/accruals/exceptions split policies
+            // (4 each) + sync-states system-only (1) take it 13 → 26.
+            // BILL-05: adjustments split policies take it 26 → 30.
+            // BILL-06: statements/tenant-states/credits/applications
+            // split policies (4 each) + refund-drives system-only
+            // (1) take it 30 → 47.
+            Assert.Equal(47, bySchema["subscription"]);
             // D-134 (A-02): STO_StoreQrs (child-via-parent over STO_Stores)
             // takes store 9 → 10.
             // Completion program (A5a/A5b): STO_StorefrontConfigs and
@@ -121,7 +129,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // (eleventh schema, flags) = 80; Store customer policies add two = 82.
         // Notifications (twelfth schema): 5 scope tables + scan cursors = 88;
         // Google sign-in external logins + pending registrations = 90.
-        Assert.Equal(90L, (long)(await forced.ExecuteScalarAsync())!); // +2 Google sign-in identity tables
+        Assert.Equal(101L, (long)(await forced.ExecuteScalarAsync())!); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables,  +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables
     }
 
     [Fact]
@@ -228,7 +236,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // startup validators, platform posture, CanConnect + zero pending
         // migrations for EACH of the twelve contexts, the TOTP/MFA gates,
         // the RLS activation probe (runtime role not superuser/BYPASSRLS;
-        // 90 policied tables ENABLE+FORCE+policy with GUC-bound legs and
+        // 101 policied tables ENABLE+FORCE+policy with GUC-bound legs and
         // full command coverage; named unpolicied-by-design exclusions;
         // branch legs), and finally feature-flag registry synchronization
         // under system scope. Any shortfall throws and fails this fact.

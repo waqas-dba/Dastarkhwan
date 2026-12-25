@@ -256,6 +256,11 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.ActorKind).HasConversion<string>().HasMaxLength(16);
             e.Property(x => x.Reason).HasMaxLength(500);
             e.HasIndex(x => x.OrderId);
+            // BILL-04 commission sweep stream: completion rows by
+            // (ToStatus, CreatedAtUtc, OrderId) keyset. Additive
+            // index only; no column or behaviour change.
+            e.HasIndex(x => new { x.ToStatus, x.CreatedAtUtc, x.OrderId })
+                .HasDatabaseName("IX_ORD_OrderStatusHistory_CommissionSweep");
         });
         b.Entity<OrderPayment>(e =>
         {
@@ -273,6 +278,10 @@ public sealed class OrdersDbContext : DbContext
             // Payment idempotency (§14): one payment per (order, key).
             e.HasIndex(x => new { x.OrderId, x.IdempotencyKey }).IsUnique();
             e.HasIndex(x => x.OrderId);
+            // BILL-04/05 commission refund sweep projection:
+            // refund rows by (Status, CreatedAtUtc, Id) keyset.
+            e.HasIndex(x => new { x.Status, x.CreatedAtUtc, x.Id })
+                .HasDatabaseName("IX_ORD_OrderPayments_CommissionSweep");
         });
         b.Entity<OrderNotification>(e =>
         {

@@ -67,6 +67,15 @@ public static class OrdersServiceCollectionExtensions
         services.AddScoped<IOrderPaymentFactsReader, OrderPaymentFactsReader>();
         // D-173: trusted print snapshot for CoreKit.Printing's order port.
         services.AddScoped<IOrderPrintSnapshotReader, OrderPrintSnapshotReader>();
+        // BILL-04: trusted commission facts for Subscription's
+        // accrual (Integration adapter); completion notification
+        // port is implemented by Integration, optional here.
+        services.AddScoped<OrderCommissionFactsReader>();
+        services.AddScoped<IOrderCommissionFactsReader>(
+            sp => sp.GetRequiredService<OrderCommissionFactsReader>());
+        // BILL-05: refund leg on the same reader class.
+        services.AddScoped<IOrderCommissionRefundReader>(
+            sp => sp.GetRequiredService<OrderCommissionFactsReader>());
         services.AddScoped<IOrderService>(sp => sp.GetRequiredService<OrderService>());
         services.AddScoped<CoreKit.Orders.Contracts.ITenantDataPurge>(sp => sp.GetRequiredService<OrderService>());
         services.AddScoped<IOrderPublicService>(sp => sp.GetRequiredService<OrderService>());

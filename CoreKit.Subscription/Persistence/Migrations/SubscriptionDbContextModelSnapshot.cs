@@ -23,6 +23,853 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionAccrual", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("AccruedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Channel")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<decimal>("CommissionAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<DateTime>("CompletedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<bool>("IsShadow")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("OrderId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("OrderNumber")
+                        .IsRequired()
+                        .HasMaxLength(48)
+                        .HasColumnType("character varying(48)");
+
+                    b.Property<decimal>("OrderTotal")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<string>("OrderType")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid?>("PlanVersionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("RateId")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("RatePercent")
+                        .HasPrecision(9, 4)
+                        .HasColumnType("numeric(9,4)");
+
+                    b.Property<string>("RateSource")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<Guid?>("StatementId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("StatementedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("StoreId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("SubscriptionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasAlternateKey("TenantId", "Id")
+                        .HasName("AK_SUB_CommissionAccruals_Tenant_Id");
+
+                    b.HasIndex("OrderId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionAccruals_OrderId");
+
+                    b.HasIndex("RateId");
+
+                    b.HasIndex("StatementId");
+
+                    b.HasIndex("TenantId", "CompletedAtUtc")
+                        .HasDatabaseName("IX_SUB_CommissionAccruals_UnstatementedLive")
+                        .HasFilter("\"StatementId\" IS NULL AND \"IsShadow\" = false");
+
+                    b.HasIndex("TenantId", "StatementId");
+
+                    b.HasIndex("TenantId", "SubscriptionId");
+
+                    b.HasIndex("TenantId", "BranchId", "CompletedAtUtc");
+
+                    b.ToTable("SUB_CommissionAccruals", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionAccruals_CommissionAmount", "CAST(\"CommissionAmount\" AS numeric) >= 0");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionAccruals_OrderTotal", "CAST(\"OrderTotal\" AS numeric) >= 0");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionAccruals_RateIdShape", "(\"RateSource\" IN ('RecoveryOverride', 'PlanVersion')) = (\"RateId\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionAccruals_RatePercent", "CAST(\"RatePercent\" AS numeric) >= 0 AND CAST(\"RatePercent\" AS numeric) <= 100");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionAccruals_RateSource", "\"RateSource\" IN ('Branch', 'Tenant', 'PlanVersion', 'Platform', 'RecoveryOverride')");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionAdjustment", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AccrualId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ActorId")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<Guid?>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal?>("CumulativeRefundedAfter")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<decimal?>("CumulativeReversedAfter")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<string>("IdempotencyFingerprint")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("IdempotencyKey")
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)");
+
+                    b.Property<bool>("IsShadow")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<Guid?>("OrderId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("OrderPaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<decimal?>("RefundedAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<Guid?>("StatementId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("StatementedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasAlternateKey("TenantId", "Id")
+                        .HasName("AK_SUB_CommissionAdjustments_Tenant_Id");
+
+                    b.HasIndex("AccrualId");
+
+                    b.HasIndex("OrderPaymentId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionAdjustments_OrderPaymentId")
+                        .HasFilter("\"OrderPaymentId\" IS NOT NULL");
+
+                    b.HasIndex("StatementId");
+
+                    b.HasIndex("TenantId")
+                        .HasDatabaseName("IX_SUB_CommissionAdjustments_UnstatementedLive")
+                        .HasFilter("\"StatementId\" IS NULL AND \"IsShadow\" = false");
+
+                    b.HasIndex("TenantId", "AccrualId");
+
+                    b.HasIndex("TenantId", "CreatedAtUtc");
+
+                    b.HasIndex("TenantId", "IdempotencyKey")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionAdjustments_Tenant_IdempotencyKey")
+                        .HasFilter("\"IdempotencyKey\" IS NOT NULL");
+
+                    b.HasIndex("TenantId", "StatementId");
+
+                    b.ToTable("SUB_CommissionAdjustments", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionAdjustments_Amount", "CAST(\"Amount\" AS numeric) >= 0");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionAdjustments_Kind", "\"Kind\" IN ('RefundReversal', 'ManualCredit', 'ManualDebit')");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionAdjustments_ManualShape", "\"Kind\" = 'RefundReversal' OR (\"Reason\" IS NOT NULL AND \"IdempotencyKey\" IS NOT NULL AND \"IsShadow\" = false)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionAdjustments_RefundAmounts", "(\"RefundedAmount\" IS NULL OR CAST(\"RefundedAmount\" AS numeric) >= 0) AND (\"CumulativeRefundedAfter\" IS NULL OR CAST(\"CumulativeRefundedAfter\" AS numeric) >= 0) AND (\"CumulativeReversedAfter\" IS NULL OR CAST(\"CumulativeReversedAfter\" AS numeric) >= 0)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionAdjustments_RefundShape", "(\"Kind\" = 'RefundReversal') = (\"OrderPaymentId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionAdjustments_ReversalLinks", "\"Kind\" <> 'RefundReversal' OR (\"AccrualId\" IS NOT NULL AND \"BranchId\" IS NOT NULL AND \"OrderId\" IS NOT NULL AND \"RefundedAmount\" IS NOT NULL AND \"CumulativeRefundedAfter\" IS NOT NULL AND \"CumulativeReversedAfter\" IS NOT NULL)");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionCredit", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<string>("SourceKind")
+                        .IsRequired()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
+                    b.Property<Guid>("SourceStatementId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasAlternateKey("TenantId", "Id")
+                        .HasName("AK_SUB_CommissionCredits_Tenant_Id");
+
+                    b.HasIndex("SourceStatementId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionCredits_SourceStatementId");
+
+                    b.HasIndex("TenantId", "SourceStatementId");
+
+                    b.HasIndex("TenantId", "Currency", "CreatedAtUtc");
+
+                    b.ToTable("SUB_CommissionCredits", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionCredits_Amount", "CAST(\"Amount\" AS numeric) > 0");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionCredits_SourceKind", "\"SourceKind\" = 'NegativeStatement'");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionCreditApplication", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("CreditId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("InvoiceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("MoneyCorrectionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("StatementId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasAlternateKey("TenantId", "Id")
+                        .HasName("AK_SUB_CommissionCreditApplications_Tenant_Id");
+
+                    b.HasIndex("CreditId");
+
+                    b.HasIndex("MoneyCorrectionId", "CreditId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionCreditApplications_ConversionCredit")
+                        .HasFilter("\"MoneyCorrectionId\" IS NOT NULL");
+
+                    b.HasIndex("TenantId", "CreditId");
+
+                    b.HasIndex("TenantId", "InvoiceId");
+
+                    b.HasIndex("TenantId", "MoneyCorrectionId");
+
+                    b.HasIndex("TenantId", "StatementId");
+
+                    b.HasIndex("TenantId", "StatementId", "CreditId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionCreditApplications_StatementCredit")
+                        .HasFilter("\"StatementId\" IS NOT NULL");
+
+                    b.ToTable("SUB_CommissionCreditApplications", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionCreditApplications_Amount", "CAST(\"Amount\" AS numeric) > 0");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionCreditApplications_Shape", "((\"StatementId\" IS NOT NULL AND \"InvoiceId\" IS NOT NULL AND \"MoneyCorrectionId\" IS NULL) OR (\"StatementId\" IS NULL AND \"InvoiceId\" IS NULL AND \"MoneyCorrectionId\" IS NOT NULL))");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionEnablement", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("ClosedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ClosedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("FinalForceRequested")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("FinalStatementState")
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
+                    b.Property<DateTime>("FromUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Mode")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("ToUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasAlternateKey("TenantId", "Id")
+                        .HasName("AK_SUB_CommissionEnablements_Tenant_Id");
+
+                    b.HasIndex("TenantId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionEnablements_Tenant_Open")
+                        .HasFilter("\"ToUtc\" IS NULL");
+
+                    b.HasIndex("TenantId", "FromUtc");
+
+                    b.ToTable("SUB_CommissionEnablements", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionEnablements_FinalState", "\"FinalStatementState\" IS NULL OR \"FinalStatementState\" IN ('Pending', 'PendingFlag', 'PendingExceptions')");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionEnablements_Interval", "\"ToUtc\" IS NULL OR \"ToUtc\" > \"FromUtc\"");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionEnablements_Mode", "\"Mode\" IN ('Shadow', 'Live')");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionException", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Channel")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<DateTime>("CompletedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Currency")
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<DateTime>("FirstSeenAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("IsShadow")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime>("LastSeenAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("OrderId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("OrderNumber")
+                        .HasMaxLength(48)
+                        .HasColumnType("character varying(48)");
+
+                    b.Property<decimal?>("OrderTotal")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<string>("OrderType")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid?>("PlanVersionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ResolutionFingerprint")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ResolutionIdempotencyKey")
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)");
+
+                    b.Property<string>("ResolutionKind")
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
+                    b.Property<string>("ResolutionNote")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<Guid?>("ResolvedAccrualId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("ResolvedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ResolvedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid?>("StoreId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("SubscriptionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("OrderId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionExceptions_OrderId");
+
+                    b.HasIndex("Status", "FirstSeenAtUtc")
+                        .HasDatabaseName("IX_SUB_CommissionExceptions_OpenQueue")
+                        .HasFilter("\"Status\" = 'Open'");
+
+                    b.HasIndex("TenantId", "ResolvedAccrualId");
+
+                    b.HasIndex("TenantId", "Status");
+
+                    b.ToTable("SUB_CommissionExceptions", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionExceptions_AttemptCount", "\"AttemptCount\" >= 0");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionExceptions_Reason", "\"Reason\" IN ('NoRateConfigured', 'CurrencyMismatch', 'OrderFactsMissing')");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionExceptions_ResolutionKind", "\"ResolutionKind\" IS NULL OR \"ResolutionKind\" IN ('EffectiveRate', 'RecoveryOverride', 'Waived', 'ResolvedByAccrual')");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionExceptions_Status", "\"Status\" IN ('Open', 'Resolved', 'Waived')");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionRate", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("BranchId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("CancelledAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("EffectiveFromUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("EffectiveToUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("RatePercent")
+                        .HasPrecision(9, 4)
+                        .HasColumnType("numeric(9,4)");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<string>("Scope")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid?>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Scope")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionRates_Platform_Open")
+                        .HasFilter("\"Scope\" = 'Platform' AND \"EffectiveToUtc\" IS NULL AND \"CancelledAtUtc\" IS NULL");
+
+                    b.HasIndex("TenantId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionRates_Tenant_Open")
+                        .HasFilter("\"Scope\" = 'Tenant' AND \"EffectiveToUtc\" IS NULL AND \"CancelledAtUtc\" IS NULL");
+
+                    b.HasIndex("Scope", "EffectiveFromUtc");
+
+                    b.HasIndex("TenantId", "BranchId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionRates_Branch_Open")
+                        .HasFilter("\"Scope\" = 'Branch' AND \"EffectiveToUtc\" IS NULL AND \"CancelledAtUtc\" IS NULL");
+
+                    b.HasIndex("TenantId", "EffectiveFromUtc");
+
+                    b.HasIndex("TenantId", "BranchId", "EffectiveFromUtc");
+
+                    b.ToTable("SUB_CommissionRates", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionRates_Interval", "\"EffectiveToUtc\" IS NULL OR \"EffectiveToUtc\" > \"EffectiveFromUtc\"");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionRates_RatePercent", "CAST(\"RatePercent\" AS numeric) >= 0 AND CAST(\"RatePercent\" AS numeric) <= 100");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionRates_Scope", "\"Scope\" IN ('Platform', 'Tenant', 'Branch')");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionRates_ScopeShape", "(\"Scope\" = 'Platform' AND \"TenantId\" IS NULL AND \"BranchId\" IS NULL) OR (\"Scope\" = 'Tenant' AND \"TenantId\" IS NOT NULL AND \"BranchId\" IS NULL) OR (\"Scope\" = 'Branch' AND \"TenantId\" IS NOT NULL AND \"BranchId\" IS NOT NULL)");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionRefundDrive", b =>
+                {
+                    b.Property<Guid>("OrderId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("LastError")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("OrderId");
+
+                    b.HasIndex("CreatedAtUtc", "OrderId");
+
+                    b.HasIndex("TenantId", "CreatedAtUtc");
+
+                    b.ToTable("SUB_CommissionRefundDrives", "subscription");
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionStatement", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("AccrualCount")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("AdjustmentCount")
+                        .HasColumnType("integer");
+
+                    b.Property<decimal>("AmountDueAtIssue")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<decimal>("CommissionCreditApplied")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("CreditEarned")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<DateTime?>("DueAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("GrossCommission")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<Guid?>("InvoiceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("IssuanceState")
+                        .IsRequired()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
+                    b.Property<DateTime>("IssuedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<decimal>("ManualAdjustmentNet")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<int>("OpenExceptionCountAtIssue")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("OperationKey")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<decimal>("OverpaymentCreditApplied")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<DateTime>("PeriodEndUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("PeriodStartUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("PreCreditNetAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<decimal>("ReversalTotal")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<Guid?>("SourceEnablementId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("SubscriptionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasAlternateKey("TenantId", "Id")
+                        .HasName("AK_SUB_CommissionStatements_Tenant_Id");
+
+                    b.HasIndex("InvoiceId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionStatements_InvoiceId")
+                        .HasFilter("\"InvoiceId\" IS NOT NULL");
+
+                    b.HasIndex("OperationKey")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionStatements_OperationKey");
+
+                    b.HasIndex("SourceEnablementId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionStatements_FinalPerInterval")
+                        .HasFilter("\"Kind\" = 'Final' AND \"SourceEnablementId\" IS NOT NULL");
+
+                    b.HasIndex("TenantId", "InvoiceId");
+
+                    b.HasIndex("TenantId", "PeriodEndUtc");
+
+                    b.HasIndex("TenantId", "SourceEnablementId");
+
+                    b.HasIndex("TenantId", "SubscriptionId", "PeriodStartUtc", "PeriodEndUtc")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionStatements_Tenant_Period");
+
+                    b.ToTable("SUB_CommissionStatements", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_AmountDueAtIssue", "(\"IssuanceState\" = 'NotRequired' AND CAST(\"CommissionCreditApplied\" AS numeric) = 0 AND CAST(\"OverpaymentCreditApplied\" AS numeric) = 0 AND CAST(\"AmountDueAtIssue\" AS numeric) = 0) OR (\"IssuanceState\" = 'PendingIssuance' AND CAST(\"CommissionCreditApplied\" AS numeric) = 0 AND CAST(\"OverpaymentCreditApplied\" AS numeric) = 0 AND CAST(\"AmountDueAtIssue\" AS numeric) = CAST(\"PreCreditNetAmount\" AS numeric)) OR (\"IssuanceState\" = 'Issued' AND CAST(\"CommissionCreditApplied\" AS numeric) + CAST(\"OverpaymentCreditApplied\" AS numeric) <= CAST(\"PreCreditNetAmount\" AS numeric) AND CAST(\"AmountDueAtIssue\" AS numeric) = CAST(\"PreCreditNetAmount\" AS numeric) - CAST(\"CommissionCreditApplied\" AS numeric) - CAST(\"OverpaymentCreditApplied\" AS numeric))");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_Amounts", "CAST(\"GrossCommission\" AS numeric) >= 0 AND CAST(\"ReversalTotal\" AS numeric) >= 0 AND CAST(\"CommissionCreditApplied\" AS numeric) >= 0 AND CAST(\"OverpaymentCreditApplied\" AS numeric) >= 0 AND CAST(\"CreditEarned\" AS numeric) >= 0 AND CAST(\"AmountDueAtIssue\" AS numeric) >= 0 AND \"AccrualCount\" >= 0 AND \"AdjustmentCount\" >= 0 AND \"OpenExceptionCountAtIssue\" >= 0");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_CreditEarned", "(CAST(\"PreCreditNetAmount\" AS numeric) < 0 AND CAST(\"CreditEarned\" AS numeric) = -CAST(\"PreCreditNetAmount\" AS numeric)) OR (CAST(\"PreCreditNetAmount\" AS numeric) >= 0 AND CAST(\"CreditEarned\" AS numeric) = 0)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_InvoiceShape", "(\"IssuanceState\" = 'Issued') = (\"InvoiceId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_IssuanceShape", "(CAST(\"PreCreditNetAmount\" AS numeric) > 0 AND \"IssuanceState\" IN ('PendingIssuance', 'Issued')) OR (CAST(\"PreCreditNetAmount\" AS numeric) <= 0 AND \"IssuanceState\" = 'NotRequired' AND \"InvoiceId\" IS NULL AND \"DueAtUtc\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_IssuanceState", "\"IssuanceState\" IN ('NotRequired', 'PendingIssuance', 'Issued')");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_Kind", "\"Kind\" IN ('Canonical', 'Final', 'SupplementalFinal')");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_Period", "\"PeriodEndUtc\" > \"PeriodStartUtc\"");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_SourceShape", "(\"Kind\" = 'Canonical') = (\"SourceEnablementId\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_Status", "\"Status\" = 'Issued'");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_TotalsFoot", "CAST(\"PreCreditNetAmount\" AS numeric) = CAST(\"GrossCommission\" AS numeric) - CAST(\"ReversalTotal\" AS numeric) + CAST(\"ManualAdjustmentNet\" AS numeric)");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionSyncState", b =>
+                {
+                    b.Property<string>("Stream")
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)");
+
+                    b.Property<int>("LastBatchCount")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("LastError")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<Guid?>("LastId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("LastTimestampUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Stream");
+
+                    b.ToTable("SUB_CommissionSyncStates", "subscription");
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionTenantState", b =>
+                {
+                    b.Property<Guid>("TenantId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("LastStatementPeriodEndUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("SlicePatternAnchorUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("SlicePatternCycle")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("TenantId");
+
+                    b.ToTable("SUB_CommissionTenantStates", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionTenantStates_Cycle", "\"SlicePatternCycle\" IS NULL OR \"SlicePatternCycle\" IN ('Monthly', 'Annual')");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Subscription.Domain.ManualPayment", b =>
                 {
                     b.Property<Guid>("Id")
@@ -361,6 +1208,8 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.ToTable("SUB_Invoices", "subscription", t =>
                         {
                             t.HasCheckConstraint("CK_SUB_Invoices_Balance", "CAST(\"Total\" AS numeric) >= 0 AND CAST(\"Paid\" AS numeric) >= 0 AND CAST(\"Paid\" AS numeric) <= CAST(\"Total\" AS numeric)");
+
+                            t.HasCheckConstraint("CK_SUB_Invoices_Purpose", "\"Purpose\" IN ('Initial', 'Renewal', 'PlanChange', 'Commission')");
                         });
                 });
 
@@ -374,6 +1223,9 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
 
+                    b.Property<Guid?>("CommissionStatementId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Description")
                         .IsRequired()
                         .HasMaxLength(300)
@@ -381,6 +1233,13 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.Property<Guid>("InvoiceId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("LineKind")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasDefaultValue("Subscription");
 
                     b.Property<decimal>("Quantity")
                         .HasPrecision(18, 4)
@@ -392,11 +1251,17 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("CommissionStatementId");
+
                     b.HasIndex("InvoiceId");
 
                     b.ToTable("SUB_InvoiceLines", "subscription", t =>
                         {
                             t.HasCheckConstraint("CK_SUB_InvoiceLines_Amounts", "\"Quantity\" > 0 AND \"UnitPrice\" >= 0 AND \"Amount\" >= 0");
+
+                            t.HasCheckConstraint("CK_SUB_InvoiceLines_CommissionShape", "(\"LineKind\" = 'Commission') = (\"CommissionStatementId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_SUB_InvoiceLines_LineKind", "\"LineKind\" IN ('Subscription', 'Commission')");
                         });
                 });
 
@@ -434,6 +1299,14 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Property<int>("Days")
                         .HasColumnType("integer");
 
+                    b.Property<string>("IdempotencyFingerprint")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("IdempotencyKey")
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)");
+
                     b.Property<Guid?>("InvoiceId")
                         .HasColumnType("uuid");
 
@@ -458,11 +1331,19 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasAlternateKey("TenantId", "Id")
+                        .HasName("AK_SUB_MoneyCorrections_Tenant_Id");
+
                     b.HasIndex("InvoiceId");
 
                     b.HasIndex("PaymentId");
 
                     b.HasIndex("TenantId", "CreatedAtUtc");
+
+                    b.HasIndex("TenantId", "IdempotencyKey")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_MoneyCorrections_Tenant_IdempotencyKey")
+                        .HasFilter("\"IdempotencyKey\" IS NOT NULL");
 
                     b.ToTable("SUB_MoneyCorrections", "subscription", t =>
                         {
@@ -564,6 +1445,10 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
 
+                    b.Property<decimal?>("CommissionRatePercent")
+                        .HasPrecision(9, 4)
+                        .HasColumnType("numeric(9,4)");
+
                     b.Property<Guid>("ConcurrencyStamp")
                         .IsConcurrencyToken()
                         .HasColumnType("uuid");
@@ -629,6 +1514,8 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.ToTable("SUB_PlanVersions", "subscription", t =>
                         {
+                            t.HasCheckConstraint("CK_SUB_PlanVersions_CommissionRate", "\"CommissionRatePercent\" IS NULL OR (CAST(\"CommissionRatePercent\" AS numeric) >= 0 AND CAST(\"CommissionRatePercent\" AS numeric) <= 100)");
+
                             t.HasCheckConstraint("CK_SUB_PlanVersions_Prices", "\"MonthlyPrice\" >= 0 AND \"AnnualPrice\" >= 0");
                         });
                 });
@@ -841,6 +1728,110 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.ToTable("SUB_Subscriptions", "subscription");
                 });
 
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionAccrual", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionRate", null)
+                        .WithMany()
+                        .HasForeignKey("RateId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionStatement", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "StatementId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("CoreKit.Subscription.Domain.TenantSubscription", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "SubscriptionId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionAdjustment", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionAccrual", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "AccrualId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionStatement", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "StatementId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionCredit", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionStatement", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "SourceStatementId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionCreditApplication", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionCredit", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "CreditId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("CoreKit.Subscription.Domain.SubscriptionInvoice", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "InvoiceId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("CoreKit.Subscription.Domain.SubscriptionMoneyCorrection", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "MoneyCorrectionId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionStatement", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "StatementId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionException", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionAccrual", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "ResolvedAccrualId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionStatement", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.SubscriptionInvoice", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "InvoiceId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionEnablement", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "SourceEnablementId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("CoreKit.Subscription.Domain.TenantSubscription", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "SubscriptionId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("CoreKit.Subscription.Domain.ManualPayment", b =>
                 {
                     b.HasOne("CoreKit.Subscription.Domain.SubscriptionInvoice", null)
@@ -882,6 +1873,11 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
             modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionInvoiceLine", b =>
                 {
+                    b.HasOne("CoreKit.Subscription.Domain.CommissionStatement", null)
+                        .WithMany()
+                        .HasForeignKey("CommissionStatementId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("CoreKit.Subscription.Domain.SubscriptionInvoice", "Invoice")
                         .WithMany("Lines")
                         .HasForeignKey("InvoiceId")

@@ -46,17 +46,34 @@ public sealed partial class SubscriptionService
             request.AgreedPrice ?? PriceFor(version, request.BillingCycle), trialDays, request.Reason);
         var overrideError = await ApplyOverridesAsync(row, request.Overrides ?? Array.Empty<EntitlementInput>(), ct);
         if (overrideError is not null) return Fail<SubscriptionSummaryDto>("subscription.invalid_override", overrideError);
-        _db.Subscriptions.Add(row);
-        if (row.Status == SubscriptionStatus.Pending || row.Status == SubscriptionStatus.Active)
-            await CreateInitialInvoiceAsync(row, ct);
-        await AddAuditAsync(row.TenantId, "subscription.assigned", "subscription", row.Id, request.Reason, ct);
-        try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        // BILL-07 (§8.5.3): invoice creation + credit application
+        // run in a transaction so CreateInvoiceAsync can hold the
+        // per-tenant money lock; the unique-race answer is read
+        // after rollback, exactly as before.
+        var assignStrategy = _db.Database.CreateExecutionStrategy();
+        var assignConflict = await assignStrategy.ExecuteAsync(async () =>
         {
-            // The filtered unique index (one current subscription per tenant) is the arbiter of races.
-            _db.ChangeTracker.Clear();
+            await using var tx = await BeginMoneyTransactionAsync(ct);
+            try
+            {
+                _db.Subscriptions.Add(row);
+                if (row.Status == SubscriptionStatus.Pending || row.Status == SubscriptionStatus.Active)
+                    await CreateInitialInvoiceAsync(row, ct);
+                await AddAuditAsync(row.TenantId, "subscription.assigned", "subscription", row.Id, request.Reason, ct);
+                await _db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
+                return false;
+            }
+            catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+            {
+                // The filtered unique index (one current subscription per tenant) is the arbiter of races.
+                if (tx is not null) await tx.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                return true;
+            }
+        });
+        if (assignConflict)
             return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
-        }
         NotifyEntitlementChanged(request.TenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
@@ -150,17 +167,33 @@ public sealed partial class SubscriptionService
 
         var trialDays = request.StartTrial && !await HasUsedTrialAsync(tenantId, ct) ? version.TrialDays : 0;
         var row = NewSubscription(tenantId, version, request.BillingCycle, UtcNow, PriceFor(version, request.BillingCycle), trialDays, null);
-        _db.Subscriptions.Add(row);
-        if (row.Status is SubscriptionStatus.Pending or SubscriptionStatus.Active)
-            await CreateInitialInvoiceAsync(row, ct);
-        await AddAuditAsync(tenantId, "subscription.requested", "subscription", row.Id, null, ct);
-        try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        // BILL-07 (§8.5.3): same transaction wrap as AssignAsync so
+        // the initial invoice's credit application holds the
+        // per-tenant money lock.
+        var requestStrategy = _db.Database.CreateExecutionStrategy();
+        var requestConflict = await requestStrategy.ExecuteAsync(async () =>
         {
-            // The filtered unique index (one current subscription per tenant) is the arbiter of races.
-            _db.ChangeTracker.Clear();
+            await using var tx = await BeginMoneyTransactionAsync(ct);
+            try
+            {
+                _db.Subscriptions.Add(row);
+                if (row.Status is SubscriptionStatus.Pending or SubscriptionStatus.Active)
+                    await CreateInitialInvoiceAsync(row, ct);
+                await AddAuditAsync(tenantId, "subscription.requested", "subscription", row.Id, null, ct);
+                await _db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
+                return false;
+            }
+            catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+            {
+                // The filtered unique index (one current subscription per tenant) is the arbiter of races.
+                if (tx is not null) await tx.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                return true;
+            }
+        });
+        if (requestConflict)
             return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
-        }
         NotifyEntitlementChanged(tenantId);
         return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
@@ -335,31 +368,50 @@ public sealed partial class SubscriptionService
         // Shape validation point (CancelSubscriptionRequestValidator is rule-free by design).
         if (await FirstValidationErrorAsync(_cancelSubscriptionValidator, request, ct) is { } validation)
             return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
-        var row = await CurrentSubscriptions().FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
-        if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
-        // B5: a Pending episode was never activated — there is no paid period
-        // to run out, so cancelling it is immediate whatever AtPeriodEnd says,
-        // and its initial invoice is voided below instead of standing as
-        // money due for a subscription that never started.
-        var wasPending = row.Status == SubscriptionStatus.Pending;
-        var effective = request.AtPeriodEnd && !wasPending
-            ? row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc : UtcNow;
-        if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no end date to cancel against.", 409);
-        row.CancelAtUtc = effective; row.CancellationReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
-        // A cancellation supersedes any scheduled plan change.
-        row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
-        row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null;
-        if (effective <= UtcNow) { row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = UtcNow; }
-        // B5: void the open invoices this cancellation makes unpayable —
-        // every open invoice of a never-activated Pending episode; otherwise
-        // invoices for periods starting at/after the cancellation date (a
-        // renewal invoice already issued for the post-cancellation period).
-        // An unpaid invoice for a period already consumed stays due.
-        await VoidOpenInvoicesAsync(row, wasPending ? null : effective, ct);
-        await AddAuditAsync(tenantId, "subscription.cancellation_requested", "subscription", row.Id, request.Reason, ct);
-        await _db.SaveChangesAsync(ct);
-        NotifyEntitlementChanged(tenantId);
-        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+        // BILL-08 P1-1 (BILL-07 review): the whole check-void-save
+        // sequence runs under the per-tenant advisory lock, exactly
+        // like CancelPendingPlanChangeAsync. Two reasons: (1)
+        // VoidOpenInvoicesAsync restores applied overpayment credit
+        // through RestoreAppliedCreditAsync, whose money lock
+        // fail-closes on PostgreSQL without an ambient transaction
+        // (§8.5.3) — unwrapped, cancelling with a future renewal
+        // invoice standing threw instead of voiding it; (2) the
+        // lock is the one SubmitPaymentAsync takes, so a payment
+        // submitted concurrently either lands first (and this
+        // cancellation expires it with the voided bill) or sees
+        // the void bill and refuses — never a PendingReview payment
+        // left standing on a Void invoice. The wrapper saves and
+        // commits on success; a failure result rolls back.
+        var result = await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+        {
+            var row = await CurrentSubscriptions().FirstOrDefaultAsync(x => x.TenantId == tenantId, innerCt);
+            if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
+            // B5: a Pending episode was never activated — there is no paid period
+            // to run out, so cancelling it is immediate whatever AtPeriodEnd says,
+            // and its initial invoice is voided below instead of standing as
+            // money due for a subscription that never started.
+            var wasPending = row.Status == SubscriptionStatus.Pending;
+            var effective = request.AtPeriodEnd && !wasPending
+                ? row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc : UtcNow;
+            if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no end date to cancel against.", 409);
+            row.CancelAtUtc = effective; row.CancellationReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
+            // A cancellation supersedes any scheduled plan change.
+            row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
+            row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null;
+            if (effective <= UtcNow) { row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = UtcNow; }
+            // B5: void the open invoices this cancellation makes unpayable —
+            // every open invoice of a never-activated Pending episode; otherwise
+            // invoices for periods starting at/after the cancellation date (a
+            // renewal invoice already issued for the post-cancellation period).
+            // An unpaid invoice for a period already consumed stays due.
+            // Commission (and unknown-purpose) debt is never voided
+            // here (P1-3) — final commission stays collectible.
+            await VoidOpenInvoicesAsync(row, wasPending ? null : effective, innerCt);
+            await AddAuditAsync(tenantId, "subscription.cancellation_requested", "subscription", row.Id, request.Reason, innerCt);
+            return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
+        }, ct);
+        if (result.IsSuccess) NotifyEntitlementChanged(tenantId);
+        return result;
     }
 
     // Plan & Bills B2 (owner-approved 2026-12-11): the escape hatch for a
@@ -617,8 +669,14 @@ public sealed partial class SubscriptionService
         if (subscription.CancelAtUtc is not null)
             return Fail<InvoiceDto>("subscription.cancellation_scheduled",
                 "This subscription is scheduled to cancel and cannot be renewed.", 409);
+        // BILL-07 (§8.2/§8.4): an open commission bill never blocks or
+        // substitutes for renewal — paying one never requires paying
+        // the other first.
         var openInvoice = await _db.Invoices.Include(x => x.Lines).Where(x => x.TenantId == tenantId
-                && x.SubscriptionId == subscription.Id && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue))
+                && x.SubscriptionId == subscription.Id && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
+                // BILL-08 P1-3: subscription-purpose set membership —
+                // an unknown-purpose bill never substitutes for renewal.
+                && InvoicePurposes.SubscriptionPurposes.Contains(x.Purpose))
             .OrderBy(x => x.IssuedAtUtc).FirstOrDefaultAsync(ct);
         if (openInvoice is not null) return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(openInvoice));
         var periodStart = subscription.CurrentPeriodEndsAtUtc ?? subscription.TrialEndsAtUtc ?? UtcNow;
@@ -664,15 +722,39 @@ public sealed partial class SubscriptionService
         }
         var periodEnd = AddCycle(periodStart, renewalCycle);
         var key = $"cycle:{subscription.Id:N}:{periodStart.Ticks}";
-        var invoice = await CreateInvoiceAsync(subscription, changedPlan ? "PlanChange" : "Renewal", key, periodStart, periodEnd, renewalPrice, ct,
-            billedPlanName: renewalPlanName, billedCycle: renewalCycle);
-        // Fully settled by applied overpayment credit at issuance:
-        // activate like a verified payment would (must-fix 2), else an
-        // Expired/PastDue tenant would owe nothing yet stay inactive.
-        var creditActivated = await ActivateForCreditSettledInvoiceAsync(subscription, invoice, ct);
-        await AddAuditAsync(tenantId, "subscription.renewal_requested", "invoice", invoice.Id, null, ct);
-        try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        // BILL-07 (§8.5.3): creation + credit application + save in
+        // one transaction under the per-tenant money lock (taken
+        // inside CreateInvoiceAsync). The unique-race winner is
+        // re-read after rollback — inside the aborted transaction
+        // it could not be read on PostgreSQL.
+        var renewStrategy = _db.Database.CreateExecutionStrategy();
+        var (renewInvoice, creditActivated, renewConflict) =
+            await renewStrategy.ExecuteAsync(async () =>
+        {
+            await using var tx = await BeginMoneyTransactionAsync(ct);
+            try
+            {
+                var invoice = await CreateInvoiceAsync(subscription, changedPlan ? "PlanChange" : "Renewal", key, periodStart, periodEnd, renewalPrice, ct,
+                    billedPlanName: renewalPlanName, billedCycle: renewalCycle);
+                // Fully settled by applied overpayment credit at issuance:
+                // activate like a verified payment would (must-fix 2), else an
+                // Expired/PastDue tenant would owe nothing yet stay inactive.
+                var activated = await ActivateForCreditSettledInvoiceAsync(subscription, invoice, ct);
+                await AddAuditAsync(tenantId, "subscription.renewal_requested", "invoice", invoice.Id, null, ct);
+                await _db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
+                return (Invoice: (SubscriptionInvoice?)invoice,
+                    Activated: activated, Conflict: false);
+            }
+            catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+            {
+                if (tx is not null) await tx.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                return (Invoice: (SubscriptionInvoice?)null,
+                    Activated: false, Conflict: true);
+            }
+        });
+        if (renewConflict)
         {
             // API-5 (D-066): a concurrent renewal (the lifecycle sweep or a second
             // RenewAsync) won the OperationKey unique index between the pre-insert
@@ -691,11 +773,13 @@ public sealed partial class SubscriptionService
                 .Where(x => (x.OperationKey == key || x.OperationKey.StartsWith(reissuePrefix))
                     && x.Status != InvoiceStatus.Void)
                 .OrderByDescending(x => x.IssuedAtUtc).FirstOrDefaultAsync(ct);
-            if (winner is null) throw;
+            if (winner is null)
+                return Fail<InvoiceDto>("subscription.concurrency_conflict",
+                    "The renewal changed concurrently; reload before saving again.", 409);
             return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(winner));
         }
         if (creditActivated) NotifyEntitlementChanged(tenantId);
-        return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(invoice));
+        return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(renewInvoice!));
     }
 
     public async Task<SubscriptionPage<InvoiceDto>> ListTenantInvoicesAsync(int page, int pageSize, CancellationToken ct = default)
@@ -801,7 +885,11 @@ public sealed partial class SubscriptionService
         var total = await query.CountAsync(ct);
         var items = await query.OrderByDescending(x => x.OccurredAtUtc).ThenByDescending(x => x.Id)
             .Skip((page - 1) * pageSize).Take(pageSize)
-            .Select(x => new TenantSubscriptionAuditDto(x.Id, x.Operation, x.EntityType, x.EntityId, x.Reason, x.OccurredAtUtc))
+            // BILL-03 (§10.3): commission audit reasons are internal
+            // operator notes (before/after facts + reason) and never
+            // reach the tenant projection; the operation itself shows.
+            .Select(x => new TenantSubscriptionAuditDto(x.Id, x.Operation, x.EntityType, x.EntityId,
+                x.Operation.StartsWith("commission.") ? null : x.Reason, x.OccurredAtUtc))
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
     }
@@ -981,5 +1069,7 @@ public sealed partial class SubscriptionService
     private static InvoiceDto ToInvoiceDto(SubscriptionInvoice row)
         => new(row.Id, row.Number, row.SubscriptionId, row.IssuedAtUtc, row.DueAtUtc, row.PeriodStartUtc,
             row.PeriodEndUtc, row.Currency, row.Subtotal, row.Total, row.Paid, row.Total - row.Paid, row.Status,
-            row.Lines.OrderBy(x => x.Id).Select(x => new InvoiceLineDto(x.Description, x.Quantity, x.UnitPrice, x.Amount)).ToArray());
+            row.Lines.OrderBy(x => x.Id).Select(x => new InvoiceLineDto(x.Description, x.Quantity, x.UnitPrice, x.Amount,
+                x.LineKind, x.CommissionStatementId)).ToArray(),
+            row.Purpose);
 }

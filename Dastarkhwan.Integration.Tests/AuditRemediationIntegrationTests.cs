@@ -1,6 +1,7 @@
 using CoreKit.Access.Contracts;
 using CoreKit.Tenant.Abstractions;
 using Dastarkhwan.Integration.Membership;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace Dastarkhwan.Integration.Tests;
@@ -15,6 +16,29 @@ public sealed class AuditRemediationIntegrationTests
         var permissions = new PlatformSensitiveAuthorityContributor()
             .GetFreshAuthorityPermissions().ToList();
         Assert.Contains("platform.orders.data_erasure", permissions);
+    }
+
+    /// <summary>BILL-12 P2 pin: commission money authority must stay
+    /// in the fresh-authority list AND registered through the real
+    /// composition, so a revoked platform.commission.manage key
+    /// fails immediately instead of riding the access cache
+    /// (mechanism proven generically by Access FreshAuthorityTests).</summary>
+    [Fact]
+    public void Commission_manage_requires_fresh_authority()
+    {
+        var permissions = new PlatformSensitiveAuthorityContributor()
+            .GetFreshAuthorityPermissions().ToList();
+        Assert.Contains("platform.commission.manage", permissions);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDastarkhwanIntegration();
+        using var provider = services.BuildServiceProvider();
+        var composed = provider
+            .GetServices<IAuthorityPolicyContributor>()
+            .SelectMany(c => c.GetFreshAuthorityPermissions())
+            .ToList();
+        Assert.Contains("platform.commission.manage", composed);
     }
 
     [Fact]

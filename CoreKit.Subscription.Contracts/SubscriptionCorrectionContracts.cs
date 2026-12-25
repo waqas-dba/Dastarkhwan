@@ -44,6 +44,14 @@ public enum MoneyCorrectionKind
     /// invoice because its source payment was voided. Balance-neutral:
     /// the application already spent the balance.</summary>
     CreditClawedBack,
+    /// <summary>BILL-06 schema / BILL-07 act (BILL-02 §8.5.4):
+    /// stranded commission credit converted to a recorded cash
+    /// refund after closure. Distinct from CreditRefunded, which
+    /// spends the OVERPAYMENT balance — this kind is excluded
+    /// from CreditBalanceKinds and every overpayment leg, and
+    /// pairs with commission-credit application rows naming it.
+    /// 24 chars: fits the existing Kind varchar(24).</summary>
+    CommissionCreditRefunded,
 }
 
 /// <summary>One recorded correction. Before/After are plain facts

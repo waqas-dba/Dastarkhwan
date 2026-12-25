@@ -76,7 +76,7 @@ public sealed class SubscriptionStateSummaryTests : IDisposable
         {
             Id = Guid.NewGuid(), TenantId = tenantId, SubscriptionId = subscriptionId,
             Number = "INV-" + Guid.NewGuid().ToString("N")[..8],
-            OperationKey = Guid.NewGuid().ToString("N"), Purpose = "initial",
+            OperationKey = Guid.NewGuid().ToString("N"), Purpose = InvoicePurposes.Initial,
             IssuedAtUtc = Now, DueAtUtc = Now.AddDays(7),
             PeriodStartUtc = Now, PeriodEndUtc = Now.AddDays(30),
             Subtotal = total, Total = total, Paid = paid, Status = status,

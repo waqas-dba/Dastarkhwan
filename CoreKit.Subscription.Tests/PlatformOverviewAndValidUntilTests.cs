@@ -78,7 +78,7 @@ public sealed class PlatformOverviewAndValidUntilTests : IDisposable
         {
             Id = Guid.NewGuid(), TenantId = sub.TenantId, SubscriptionId = sub.Id,
             Number = "INV-" + Guid.NewGuid().ToString("N")[..8],
-            OperationKey = Guid.NewGuid().ToString("N"), Purpose = "renewal",
+            OperationKey = Guid.NewGuid().ToString("N"), Purpose = InvoicePurposes.Renewal,
             IssuedAtUtc = issuedAt, DueAtUtc = issuedAt.AddDays(7),
             PeriodStartUtc = issuedAt, PeriodEndUtc = issuedAt.AddDays(30),
             Currency = currency, Subtotal = total, Total = total, Paid = paid, Status = status,
@@ -96,7 +96,7 @@ public sealed class PlatformOverviewAndValidUntilTests : IDisposable
         {
             Id = Guid.NewGuid(), TenantId = sub.TenantId, SubscriptionId = sub.Id,
             Number = "INV-" + Guid.NewGuid().ToString("N")[..8],
-            OperationKey = Guid.NewGuid().ToString("N"), Purpose = "renewal",
+            OperationKey = Guid.NewGuid().ToString("N"), Purpose = InvoicePurposes.Renewal,
             IssuedAtUtc = Now.AddDays(-60), DueAtUtc = Now.AddDays(-53),
             PeriodStartUtc = Now.AddDays(-60), PeriodEndUtc = Now.AddDays(-30),
             Currency = currency, Subtotal = amount, Total = amount, Paid = amount,

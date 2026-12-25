@@ -30,6 +30,13 @@ public sealed class SubscriptionPlanVersion
     public string Currency { get; set; } = "PKR";
     public int TrialDays { get; set; }
     public int GracePeriodDays { get; set; }
+    // BILL-03 (D-174): the plan leg of commission rate resolution —
+    // the ONLY plan-rate representation. Null = plan sets no rate
+    // (inherit platform); 0 = explicit free-commission plan. Percent
+    // 0-100, numeric(9,4). Frozen with the version at publish by the
+    // published-version immutability guard; existing shops move to a
+    // new rate only at renewal re-snapshot (version pinning).
+    public decimal? CommissionRatePercent { get; set; }
     public PlanStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public DateTime? EffectiveAtUtc { get; set; }
@@ -158,6 +165,14 @@ public sealed class SubscriptionInvoiceLine
     public decimal Quantity { get; set; }
     public decimal UnitPrice { get; set; }
     public decimal Amount { get; set; }
+    // BILL-06 (BILL-02 §7.4): Subscription lines are the existing
+    // shape; a commission invoice (BILL-07) has exactly one
+    // aggregated Commission line naming its statement. Branch ×
+    // rate-band detail renders from statement accruals, never
+    // stored as lines; reversals/credit are never negative lines
+    // (the Amount >= 0 check is untouched).
+    public string LineKind { get; set; } = "Subscription";
+    public Guid? CommissionStatementId { get; set; }
 }
 
 public sealed class ManualPayment
@@ -295,4 +310,10 @@ public sealed class SubscriptionMoneyCorrection
     public string After { get; set; } = null!;
     public Guid? ActorId { get; set; }
     public DateTime CreatedAtUtc { get; set; }
+    // BILL-06 schema (BILL-02 §8.5.4): stranded commission-credit
+    // conversion idempotency (BILL-07 act). Nullable; only the
+    // conversion sets them initially, existing correction paths
+    // are untouched. Partial unique (TenantId, IdempotencyKey).
+    public string? IdempotencyKey { get; set; }
+    public string? IdempotencyFingerprint { get; set; }
 }

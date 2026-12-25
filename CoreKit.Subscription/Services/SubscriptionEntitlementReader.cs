@@ -47,15 +47,22 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             return new SubscriptionStateSummaryDto(
                 SubscriptionStates.None, false, null, false, false);
 
+        // BILL-07 (§8.2/§8.4): billing flags describe the SUBSCRIPTION
+        // episode — an outstanding/pending commission bill never makes
+        // the subscription read unpaid or pending-review, and overdue
+        // commission has no entitlement consequence.
         var invoiceOutstanding = await db.Invoices.IgnoreQueryFilters().AsNoTracking()
             .AnyAsync(x => x.TenantId == tenantId && x.SubscriptionId == row.Id
                 && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
-                && x.Total > x.Paid, ct);
+                && x.Total > x.Paid
+                // BILL-08 P1-3: subscription-purpose set membership.
+                && InvoicePurposes.SubscriptionPurposes.Contains(x.Purpose), ct);
         var paymentPendingReview = await db.Payments.IgnoreQueryFilters().AsNoTracking()
             .AnyAsync(x => x.TenantId == tenantId
                 && x.Status == ManualPaymentStatus.PendingReview
                 && db.Invoices.IgnoreQueryFilters()
-                    .Any(i => i.Id == x.InvoiceId && i.SubscriptionId == row.Id), ct);
+                    .Any(i => i.Id == x.InvoiceId && i.SubscriptionId == row.Id
+                        && InvoicePurposes.SubscriptionPurposes.Contains(i.Purpose)), ct);
 
         var effective = SubscriptionService.EffectiveStatusOf(row, now);
         // The operations-entitled formula verbatim: PastDue is entitled

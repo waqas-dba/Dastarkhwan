@@ -333,6 +333,22 @@ public static class KnownFeatureFlags
     /// sign-in is not a plan feature.</summary>
     public const string IdentityGoogleSignIn = "identity.google_sign_in";
 
+    /// <summary>Commission billing (fourth consumer, BILL-04,
+    /// D-174). Subscription evaluates this key server-side at every
+    /// accrual creation (hook + reconciliation sweep) and as a Live
+    /// enablement precondition: born dark (Nobody) until platform
+    /// administration moves it to Preview (assigned shadow
+    /// businesses) or Released with the default on (everyone), and
+    /// the kill switch pauses accrual creation — eligibility is the
+    /// recorded enablement interval, so orders completing inside an
+    /// interval during a pause accrue on release, while orders
+    /// outside every interval never accrue. Already-issued
+    /// commission bills stay visible and payable while it is off:
+    /// the flag gates accrual creation and statement issuance only,
+    /// never payment integrity. No entitlement dependency:
+    /// commission is not a plan entitlement.</summary>
+    public const string SubscriptionCommission = "subscription.commission";
+
     public static IReadOnlyList<RegisteredFeatureFlag> All { get; } = new[]
     {
         new RegisteredFeatureFlag(
@@ -359,6 +375,14 @@ public static class KnownFeatureFlags
             EntitlementKeyDependency: null,
             SupportedEnvironments: new[] { "Development", "Staging", "Production" },
             IntroducedInRelease: "2026.12.21.1"),
+        new RegisteredFeatureFlag(
+            SubscriptionCommission,
+            "Commission billing",
+            "Controls working out commission on completed orders and issuing commission bills. Bills already issued stay visible and payable when this is off.",
+            "Subscription",
+            EntitlementKeyDependency: null,
+            SupportedEnvironments: new[] { "Development", "Staging", "Production" },
+            IntroducedInRelease: "2026.12.25.1"),
     };
 
     private static readonly IReadOnlyDictionary<string, RegisteredFeatureFlag> ByKey =

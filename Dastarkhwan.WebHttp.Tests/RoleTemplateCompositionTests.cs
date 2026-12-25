@@ -223,6 +223,22 @@ public sealed class RoleTemplateCompositionTests
     }
 
     [Fact]
+    public void Commission_tenant_reads_have_no_branch_manager_surface()
+    {
+        // BILL-08 (§10.3): tenant commission summary/statements/
+        // accruals sit behind subscription.view (tenant scope).
+        // Branch Manager (branch scope) must not hold it — no
+        // commission surface at branch level; Owner reads own
+        // commission through it.
+        Assert.False(Template("Branch Manager", "branch")
+            .Permissions.Contains("subscription.view"));
+        Assert.False(Template("Branch Manager", "branch")
+            .Permissions.Contains("subscription.payments.submit"));
+        AssertCanPerform(Template("Owner"),
+            ("see own commission", "subscription.view"));
+    }
+
+    [Fact]
     public void Catalogue_marks_only_the_unenforced_permissions_as_not_enforced()
     {
         // 01 §4.1: sales.*/products.* enforce nothing and must say so in

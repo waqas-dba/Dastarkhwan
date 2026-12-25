@@ -299,7 +299,7 @@ public sealed class FeatureFlagP1Tests
         // Two registered flags since notifications.push_delivery
         // joined as second consumer (owner 2026-12-21), both born
         // dark; this journey walks the printing entry.
-        Assert.Equal(3, KnownFeatureFlags.All.Count); // + identity.google_sign_in (2026-12-21)
+        Assert.Equal(4, KnownFeatureFlags.All.Count); // + subscription.commission (BILL-04, 2026-12-25)
         var entry = KnownFeatureFlags.All.Single(
             x => x.Key == KnownFeatureFlags.PrintingEnabled);
         Assert.Equal("printing.enabled", entry.Key);
@@ -322,8 +322,8 @@ public sealed class FeatureFlagP1Tests
         Assert.Equal(FeatureFlagLifecycle.Proposed, row.Lifecycle);
         Assert.False(row.DefaultEnabled);
         Assert.False(row.KillSwitch);
-        Assert.Equal(3, await h.Db().Features.CountAsync()); // + identity.google_sign_in
-        Assert.Equal(3, await h.Db().AuditLogs.CountAsync(
+        Assert.Equal(4, await h.Db().Features.CountAsync()); // + subscription.commission (BILL-04)
+        Assert.Equal(4, await h.Db().AuditLogs.CountAsync(
             x => x.Operation == "feature_flag.registered"));
 
         var service = h.Service(registry: registry);
@@ -385,7 +385,7 @@ public sealed class FeatureFlagP1Tests
         Assert.True(row.DefaultEnabled);
         Assert.False(row.KillSwitch);
         Assert.Equal(2, await h.Db().TenantOverrides.CountAsync());
-        Assert.Equal(3, await h.Db().AuditLogs.CountAsync(
+        Assert.Equal(4, await h.Db().AuditLogs.CountAsync(
             x => x.Operation == "feature_flag.registered"));
     }
 }

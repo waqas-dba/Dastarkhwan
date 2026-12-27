@@ -79,19 +79,30 @@ public sealed class CommissionAccrualPgTests : PgSecurityTestBase
             var waiveResult = await waive;
             var sweepResult = await sweep;
 
-            Assert.True(waiveResult.IsSuccess, waiveResult.Failure?.Message);
             Assert.Equal(0, sweepResult.Errors);
             var (accruals, status, kind) = await TerminalStateAsync(orderId);
             if (accruals == 1)
             {
                 // Sweep won: exception healed, waiver did not take.
+                // The waive either found the accrual standing beside
+                // the still-open exception and auto-closed it
+                // (success, ResolvedByAccrual), or arrived after the
+                // sweep had already closed the exception and was
+                // refused 409 — the RecoverVsWaiveRace shape. Both
+                // are clean exactly-one-terminal-fact outcomes;
+                // asserting unconditional waive success raced the
+                // sweep's close and flaked CI (test-postgres-security).
                 Assert.Equal("Resolved", status);
                 Assert.Contains(kind, new[] { "EffectiveRate", "ResolvedByAccrual" });
+                Assert.True(waiveResult.IsSuccess
+                    || waiveResult.Failure!.Code == "subscription.commission_exception_closed",
+                    waiveResult.Failure?.Message);
             }
             else
             {
                 Assert.Equal(0, accruals);
                 Assert.Equal("Waived", status);
+                Assert.True(waiveResult.IsSuccess, waiveResult.Failure?.Message);
             }
         }
     }

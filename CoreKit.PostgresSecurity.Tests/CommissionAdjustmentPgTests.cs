@@ -121,7 +121,22 @@ public sealed class CommissionAdjustmentPgTests : PgSecurityTestBase
         })).ToList();
         gate.Set();
         var results = await Task.WhenAll(tasks);
-        Assert.All(results, r => Assert.Equal("ReversalRecorded", r.Outcome));
+        // A hook naming one refund row drives EVERY refund row for
+        // the order (BILL-06 full drive; the caller-visible result
+        // is the named row's), so under concurrency the first drive
+        // can record all three reversals and the other callers
+        // truthfully see their named row AlreadyRecorded. Asserting
+        // every caller ReversalRecorded predated the full drive
+        // and flaked CI (test-postgres-security). Exactly-once is
+        // proven by the row assertions below; here: every caller
+        // decided cleanly, at least one recorded (the drive that
+        // posts the first row posts its named row first), and the
+        // three results name three distinct adjustment rows.
+        Assert.All(results, r => Assert.True(
+            r.Outcome is "ReversalRecorded" or "AlreadyRecorded", r.Outcome));
+        Assert.Contains(results, r => r.Outcome == "ReversalRecorded");
+        Assert.Equal(3, results.Select(r => r.AdjustmentId).Distinct().Count());
+        Assert.All(results, r => Assert.NotNull(r.AdjustmentId));
 
         await using var sub = SubContext();
         var rows = await sub.CommissionAdjustments.IgnoreQueryFilters()

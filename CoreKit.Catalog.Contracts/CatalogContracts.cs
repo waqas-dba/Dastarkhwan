@@ -170,7 +170,16 @@ public sealed record CatalogMenuDto(Guid Id, Guid TenantId, Guid StoreId, string
     // primary serving menu for every branch context (another published menu
     // wins selection there) — honesty about shadowing, no serving-model
     // change. Null when unpublished and when it serves everywhere it applies.
-    string? ServingWarning = null);
+    string? ServingWarning = null,
+    // Phase 4 (D5d, 2026-12-27): when the current draft first diverged from
+    // the live snapshot — the honest "unpublished changes since …" stamp.
+    // Null when the draft matches what is live, AND null when the age is
+    // unknown (the menu already carried unpublished changes before the
+    // stamp existed; the age is never invented). On an unpublished menu it
+    // is when the draft first gained content / was taken offline, so the
+    // owner can see how long the not-yet-live menu has been waiting; null
+    // there means untouched or unknown, never "just now".
+    DateTime? DraftChangedAtUtc = null);
 
 /// <summary>Creates an additional menu. The description is at most 100
 /// characters, like every Catalog description. The merchant never needs this
@@ -291,6 +300,46 @@ public sealed record CatalogPublishProblemDto(string Code, string Message, strin
     // optional; null when no single record is to blame.
     Guid? ProductId = null, Guid? MenuItemId = null, Guid? GroupId = null);
 
+/// <summary>How one entry of the publish change-summary relates the draft
+/// to what customers see now (Phase 4 D5d, 2026-12-27). Serialized as its
+/// name ("Added" / "Removed" / "Changed") on every surface.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CatalogPublishChangeKind
+{
+    Added = 1,
+    Removed = 2,
+    Changed = 3
+}
+
+/// <summary>
+/// One plain-words entry of the publish change-summary (Phase 4 D5d): a food
+/// (or, when IsSection, a group/category) that publishing would add, remove
+/// or change for customers, diffed server-side between the composed draft
+/// and the live snapshot — the same composition a publish would freeze, so
+/// turned-off foods/groups never appear as Added and a food customers see
+/// today that the draft no longer composes reads Removed. Name is the
+/// owner's own word for it (the draft name, or the live name for a removal);
+/// SectionName is its group on the side that has it (null = no group).
+/// OldPrice/NewPrice are the customer-facing price legs without a branch
+/// context — the discounted display price (lowest size when sized, plus the
+/// cheapest must-pick extra choices), exactly the "from" price the public
+/// menu shows; OldPriceIsFrom/NewPriceIsFrom say when that leg is a
+/// from-price (sizes or must-pick extras) rather than the one price. A null
+/// leg means no price resolves on that side (a problem publish would
+/// refuse, or a removal of an unpriced legacy item) — never zero invented.
+/// Details carries the plain sub-changes of a Changed food (renamed, moved
+/// group, sold out / back on sale, size added/removed/repriced, extra-choice
+/// group added/removed/changed, deal contents changed, …); null for Added
+/// and Removed, whose name + price leg say it all.
+/// </summary>
+public sealed record CatalogPublishChangeDto(
+    CatalogPublishChangeKind Kind, string Name,
+    string? SectionName = null, bool IsSection = false, bool IsDeal = false,
+    decimal? OldPrice = null, decimal? NewPrice = null,
+    bool OldPriceIsFrom = false, bool NewPriceIsFrom = false,
+    string Currency = "PKR",
+    IReadOnlyList<string>? Details = null);
+
 /// <summary>The pre-publish check (Menu Builder 2026-12-16): the same
 /// problems/warnings a publish would answer, plus the plain summary counts
 /// for the confirmation dialog. The counts are DRAFT totals, not sellable
@@ -298,12 +347,28 @@ public sealed record CatalogPublishProblemDto(string Code, string Message, strin
 /// placement, DealCount every distinct placed deal including turned-off
 /// ones — label them as draft totals, not as what will go live. Reading
 /// it changes nothing — publish stays the explicit operation, and a
-/// failed publish keeps the previous live snapshot exactly as before.</summary>
+/// failed publish keeps the previous live snapshot exactly as before.
+/// Phase 4 (D5d, 2026-12-27) adds the change-summary: Changes diffs the
+/// composed draft against the live snapshot (added/removed/changed foods
+/// and groups with price legs). When there is no usable live snapshot —
+/// never published, taken offline, or unreadable — customers see nothing
+/// from this menu, so every composed food/group reads Added. The list is
+/// bounded (first 100, Added then Changed then Removed, by name within a
+/// kind); TotalChangeCount is the exact total, so a truncated list is
+/// always stated, never silent. Changes can be empty while
+/// HasUnpublishedChanges is true (only the menu's own name/order or another
+/// non-customer-facing detail moved) — say "menu details changed", never
+/// "nothing changed". DraftChangedAtUtc is the same stamp the menu DTO
+/// carries: when the draft first diverged, null = matches live or unknown
+/// age (never invented).</summary>
 public sealed record CatalogPublishCheckDto(
     IReadOnlyList<CatalogPublishProblemDto> Problems,
     IReadOnlyList<string> Warnings,
     int SectionCount, int ItemCount, int DealCount,
-    bool HasUnpublishedChanges, bool IsPublished);
+    bool HasUnpublishedChanges, bool IsPublished,
+    IReadOnlyList<CatalogPublishChangeDto>? Changes = null,
+    int TotalChangeCount = 0,
+    DateTime? DraftChangedAtUtc = null);
 
 public sealed record CatalogAuditDto(Guid Id, Guid TenantId, string Operation, string EntityType,
     string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);

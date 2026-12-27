@@ -981,7 +981,14 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         menu.Name = CleanText(request.Name)!;
         menu.Description = CleanText(request.Description);
         menu.DisplayOrder = request.DisplayOrder;
-        TouchMenu(menu);
+        // Renaming/reordering an EMPTY never-published menu starts
+        // no draft age: nothing is waiting to go live yet, so the
+        // stamp would invent a waiting draft. The revision still
+        // bumps; the first real content stamps truly. An existing
+        // stamp (content came and went) is preserved, never cleared.
+        var emptyUnpublished = menu.PublishedSnapshotId is null
+            && !await _db.MenuItems.AnyAsync(x => x.MenuId == menu.Id, ct);
+        TouchMenu(menu, stampDraft: !emptyUnpublished);
         StageAudit(scope!.Store.StoreId, "catalog.menu_updated", "menu", menu.Id, null);
         if (await TrySaveAsync<CatalogMenuDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogMenuDto>.Success(await ToDtoAsync(menu, ct));
@@ -1146,6 +1153,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     {
         var isPublished = false;
         var hasUnpublished = false;
+        var draftMatchesLive = false;
         if (row.PublishedSnapshotId is { } snapshotId)
         {
             if (snapshots.TryGetValue(snapshotId, out var health) && health.IsHealthy
@@ -1154,16 +1162,27 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             {
                 isPublished = row.Status != CatalogMenuStatus.Archived;
                 hasUnpublished = isPublished && health.SourceDraftVersion != row.Version;
+                draftMatchesLive = health.SourceDraftVersion == row.Version;
             }
             else
             {
                 hasUnpublished = true;
             }
         }
+        // Phase 4 (D5d): the draft-age stamp, projected honestly — the
+        // legacy unknown-age sentinel reads null (unknown, never a year-1
+        // date), a draft that matches the live snapshot reads null even if
+        // a stale stamp somehow survived, and an archived menu (serves
+        // nothing, accepts no edits) carries no waiting-draft age.
+        var draftChangedAtUtc = row.Status == CatalogMenuStatus.Archived || draftMatchesLive
+            || row.DraftChangedAtUtc == CatalogMenu.DraftChangedAtUnknown
+            ? null
+            : row.DraftChangedAtUtc;
         return new CatalogMenuDto(row.Id, row.TenantId, row.StoreId, row.Name, row.Description,
             row.DisplayOrder, row.IsDefault, row.Status,
             isPublished, row.PublishedVersion, row.PublishedAtUtc, hasUnpublished,
-            row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
+            row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp,
+            DraftChangedAtUtc: draftChangedAtUtc);
     }
 
     /// <summary>Snapshot health for the given ids, in ONE query for the whole
@@ -1408,10 +1427,19 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
 
     /// <summary>Every menu-content mutation routes through here: the draft revision
     /// increments (that is what makes a later publish differ from the live
-    /// snapshot) alongside the standard touch.</summary>
-    private void TouchMenu(CatalogMenu row)
+    /// snapshot) alongside the standard touch. Phase 4 (D5d): the FIRST such
+    /// mutation after a publish (stamp cleared) records when the draft first
+    /// diverged; later edits keep that stamp, so the age is the age of the
+    /// oldest unpublished change, not the newest edit. A legacy
+    /// unknown-age sentinel is non-null and therefore preserved — an edit
+    /// today must not invent a young age for changes that predate the
+    /// column. The stamp rides the same row update (and concurrency token)
+    /// as the revision bump, so a concurrent editor loses with the usual
+    /// 409 and the winner's stamp stands.</summary>
+    private void TouchMenu(CatalogMenu row, bool stampDraft = true)
     {
         row.Version++;
+        if (stampDraft) row.DraftChangedAtUtc ??= UtcNow;
         row.UpdatedAtUtc = UtcNow;
         row.UpdatedBy = ActorId;
         row.ConcurrencyStamp = Guid.NewGuid();

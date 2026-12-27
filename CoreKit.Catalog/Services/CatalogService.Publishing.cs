@@ -106,6 +106,11 @@ public sealed partial class CatalogService
                 menu.PublishedSnapshotId = snapshot.Id;
                 menu.PublishedVersion = snapshot.PublishedVersion;
                 menu.PublishedAtUtc = now;
+                // Phase 4 (D5d): the draft now IS what is live — the
+                // divergence stamp (or legacy unknown-age sentinel) clears
+                // in the same transaction as the pointer flip, so the next
+                // edit stamps a fresh, true age.
+                menu.DraftChangedAtUtc = null;
                 menu.UpdatedAtUtc = now;
                 menu.UpdatedBy = ActorId;
                 menu.ConcurrencyStamp = Guid.NewGuid();
@@ -185,6 +190,14 @@ public sealed partial class CatalogService
 
         menu.PublishedSnapshotId = null;
         menu.PublishedAtUtc = null;
+        // Phase 4 (D5d): taking the menu offline makes the whole draft
+        // unpublished, so a clean menu stamps the moment it went offline
+        // (how long the not-yet-live menu has been waiting). A menu that
+        // already carried unpublished changes keeps its earlier stamp —
+        // those changes are still unpublished — and the legacy
+        // unknown-age sentinel is preserved, never replaced by a younger
+        // invented age.
+        menu.DraftChangedAtUtc ??= UtcNow;
         menu.UpdatedAtUtc = UtcNow;
         menu.UpdatedBy = ActorId;
         menu.ConcurrencyStamp = Guid.NewGuid();
@@ -410,9 +423,19 @@ public sealed partial class CatalogService
             : await _db.Products.AsNoTracking()
                 .CountAsync(x => distinctProductIds.Contains(x.Id) && x.IsDeal, ct);
         var dto = await ToDtoAsync(menu, ct);
+        // Phase 4 (D5d): the change-summary — the composed draft diffed
+        // against the live snapshot under this same View permission and
+        // tenant/store scope. No usable live snapshot = every composed
+        // food/group Added (customers see nothing from this menu yet).
+        var (changes, totalChanges) = composed.Content is null
+            ? (Array.Empty<CatalogPublishChangeDto>(), 0)
+            : DiffForPublish(composed.Content,
+                await LiveContentForDiffAsync(scope!, menu, ct),
+                await BranchNamesForDiffAsync(scope!, ct));
         return CatalogResult<CatalogPublishCheckDto>.Success(new CatalogPublishCheckDto(
             problems, warnings, sectionCount, itemProductIds.Count, dealCount,
-            dto.HasUnpublishedChanges, dto.IsPublished));
+            dto.HasUnpublishedChanges, dto.IsPublished,
+            changes, totalChanges, dto.DraftChangedAtUtc));
     }
 
     /// <summary>True when the composed menu would put a deal live

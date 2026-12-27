@@ -133,6 +133,26 @@ public sealed class CatalogMenu
     /// row carries the same number.</summary>
     public int PublishedVersion { get; set; }
     public DateTime? PublishedAtUtc { get; set; }
+    /// <summary>
+    /// When the current draft first diverged from the live snapshot (Phase 4
+    /// D5d, 2026-12-27) — the honest "unpublished changes since …" stamp.
+    /// Stamped by TouchMenu on the first draft mutation after a publish (or
+    /// after creation / taking the menu offline), kept across later edits,
+    /// cleared by publish. Null = the draft matches what is live, or the
+    /// menu is untouched. <see cref="DraftChangedAtUnknown"/> is the legacy
+    /// sentinel: the migration backfills it onto menus that ALREADY carried
+    /// unpublished changes before this column existed, so their age reads
+    /// unknown (null on every DTO) and a later edit never re-stamps a
+    /// younger, lying age over changes that predate the column; publishing
+    /// clears it like any stamp. Never expose the sentinel itself.
+    /// </summary>
+    public DateTime? DraftChangedAtUtc { get; set; }
+
+    /// <summary>The legacy unknown-age sentinel for
+    /// <see cref="DraftChangedAtUtc"/> (see its summary). A real stamp is
+    /// always a clock reading, so year 1 can never collide with one.</summary>
+    public static readonly DateTime DraftChangedAtUnknown =
+        DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }

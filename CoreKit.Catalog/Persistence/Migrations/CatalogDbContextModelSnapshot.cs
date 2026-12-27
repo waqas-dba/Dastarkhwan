@@ -424,6 +424,9 @@ namespace CoreKit.Catalog.Persistence.Migrations
                     b.Property<int>("DisplayOrder")
                         .HasColumnType("integer");
 
+                    b.Property<DateTime?>("DraftChangedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<bool>("IsDefault")
                         .HasColumnType("boolean");
 

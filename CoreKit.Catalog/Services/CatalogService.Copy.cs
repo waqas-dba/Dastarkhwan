@@ -222,6 +222,7 @@ public sealed partial class CatalogService
             CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         _db.Menus.Add(copy);
+        var copiedAnyItem = false;
         var sectionMap = new Dictionary<Guid, Guid>();
         foreach (var section in sections)
         {
@@ -257,6 +258,7 @@ public sealed partial class CatalogService
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId
             };
             _db.MenuItems.Add(itemCopy);
+            copiedAnyItem = true;
             foreach (var branchOverride in item.BranchOverrides)
                 _db.BranchItemOverrides.Add(new CatalogBranchItemOverride
                 {
@@ -265,6 +267,9 @@ public sealed partial class CatalogService
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 });
         }
+        // Phase 4 (D5d): a copy that carries foods is an unpublished draft
+        // from this moment; an empty copy has nothing waiting, so no stamp.
+        if (copiedAnyItem) copy.DraftChangedAtUtc = UtcNow;
         foreach (var branchId in branchIds)
             _db.MenuBranches.Add(new CatalogMenuBranch
             {

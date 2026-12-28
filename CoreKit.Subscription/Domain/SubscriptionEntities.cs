@@ -107,6 +107,15 @@ public sealed class TenantSubscription
     // a current-state field cleared when the trial converts or the period rolls over — this
     // marker is never cleared, so "has this tenant ever trialled" survives conversion (F-01).
     public DateTime? TrialStartedAtUtc { get; set; }
+    // CT fix cycle 1 (P1-3): durable trial-end / conversion instant.
+    // Mirrors the scheduled TrialEndsAtUtc while the trial runs
+    // (extension moves both), then freezes at conversion/rollover
+    // (earlier of scheduled end and the converting period start /
+    // settlement instant) and is NEVER cleared or moved by later
+    // renewals. Commission trial snapshots derive from this, so a
+    // late-processed order completed after the trial but before a
+    // renewal is not mislabelled trial by the moved period start.
+    public DateTime? TrialEndedAtUtc { get; set; }
     public DateTime? GraceEndsAtUtc { get; set; }
     public DateTime? CancelAtUtc { get; set; }
     public DateTime? CancelledAtUtc { get; set; }

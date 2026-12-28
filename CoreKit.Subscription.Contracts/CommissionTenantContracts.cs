@@ -65,7 +65,22 @@ public sealed record TenantCommissionSummaryDto(
     decimal OutstandingCommission, decimal OutstandingSubscription,
     decimal CommissionCreditBalance, decimal OverpaymentCreditBalance,
     int OpenExceptionCount, DateTime? NextStatementAtUtc,
-    bool Paused = false);
+    bool Paused = false,
+    // CT-07 (D-176): trial subtotals from the CT-02 snapshot.
+    // TrialAccruedUnbilled = live unstatemented trial accruals;
+    // TrialStatemented = trial gross already on statements.
+    // HasCommissionHistory drives tab visibility while dark:
+    // issued history/debt stays visible, no history + not Live
+    // means the tab is absent.
+    decimal TrialAccruedUnbilled = 0m, decimal TrialStatemented = 0m,
+    bool HasCommissionHistory = false, bool ConsentRecorded = false,
+    // Fix cycle 1 P1-2: ConsentRecorded is bound to the rate +
+    // source + branch-rate set shown now; a change flips
+    // ConsentNeedsReacknowledgement so the acknowledgement is
+    // reachable (Plan & bills overview) even while the Commission
+    // tab is absent dark. IsTrialing scopes that recovery card.
+    bool ConsentNeedsReacknowledgement = false,
+    bool IsTrialing = false);
 
 /// <summary>Tenant effective rate (§9.2, field-complete): the one
 /// rate that governs this tenant (or the named own branch) at
@@ -110,7 +125,9 @@ public sealed record TenantCommissionStatementDto(
     int AccrualCount, int AdjustmentCount, int OpenExceptionCountAtIssue,
     DateTime IssuedAtUtc, Guid? InvoiceId, string? InvoiceNumber,
     DateTime? DueAtUtc, decimal? InvoiceTotal, decimal? InvoicePaid,
-    decimal Outstanding, string IssuanceState);
+    decimal Outstanding, string IssuanceState,
+    decimal TrialGrossCommission = 0m, decimal NonTrialGrossCommission = 0m,
+    string? StatementNumber = null);
 
 /// <summary>Branch × rate-band detail from claimed accruals
 /// (§9.2). Source uses the tenant vocabulary (Plan, never
@@ -149,7 +166,7 @@ public sealed record TenantCommissionAccrualDto(
     Guid BranchId, string? BranchName, string Channel,
     DateTime CompletedAtUtc, decimal OrderTotal,
     decimal RatePercent, string RateSource, decimal CommissionAmount,
-    Guid? StatementId);
+    Guid? StatementId, bool IsTrialAtCompletion = false);
 
 /// <summary>
 /// Tenant commission reads (BILL-08, §9.2 five endpoints).
@@ -177,4 +194,18 @@ public interface ICommissionTenantService
     Task<SubscriptionResult<SubscriptionPage<TenantCommissionAccrualDto>>>
         ListAccrualsAsync(Guid? statementId, Guid? branchId,
             int page, int pageSize, CancellationToken ct = default);
+    /// <summary>CT-03 (D-176): the effective-rate disclosure as the
+    /// merchant must see it now + consent state.</summary>
+    Task<SubscriptionResult<TenantCommissionDisclosureDto>>
+        GetDisclosureAsync(CancellationToken ct = default);
+    /// <summary>CT-03: record merchant consent. Rate/source/text
+    /// are server-derived; the client sends only the kind.
+    /// Idempotent per (kind, wording version, rate, source,
+    /// branch-rate set) for the current episode — enforced by a
+    /// unique index, replay returns the standing record. The
+    /// Enablement kind is refused (reserved; a platform act can
+    /// never consent for the merchant).</summary>
+    Task<SubscriptionResult<CommissionDisclosureDto>>
+        RecordDisclosureAsync(RecordCommissionDisclosureRequest request,
+            CancellationToken ct = default);
 }

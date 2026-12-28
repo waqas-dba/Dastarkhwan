@@ -138,6 +138,48 @@ public sealed class CommissionBranchEnrichmentTests
             () => broken.ListBranchesAsync(TenantId));
     }
 
+    // Fix cycle 2: trial-activation branch rates carry names
+    // resolved inside each row's own tenant; a throwing reader
+    // degrades to null, never fails the readiness read.
+    [Fact]
+    public async Task TrialActivation_BranchNamesEnrichedPerRowTenant()
+    {
+        var activation = new CommissionTrialActivationDto(
+            new[]
+            {
+                new CommissionTrialActivationRowDto(
+                    TenantId, null, Guid.NewGuid(), "Trialing", T0,
+                    null, "Missing", "None", false,
+                    new[] { "MissingRate" }, false,
+                    BranchRates: new[]
+                    {
+                        new CommissionBranchRateDto(BranchId, null, 5m),
+                    }),
+            },
+            MissingRateCount: 1, ReadyCount: 0, FlagOnForAny: false,
+            GeneratedAtUtc: T0);
+
+        var reader = new FakeBranchFactsReader(
+            new Dictionary<Guid, string> { [BranchId] = "Main Branch" });
+        var enriched = await CommissionBranchNameEnricher
+            .EnrichTrialActivationAsync(
+                SubscriptionResult<CommissionTrialActivationDto>
+                    .Success(activation), reader);
+        Assert.True(enriched.IsSuccess);
+        Assert.Equal("Main Branch",
+            enriched.Value!.Rows[0].BranchRates![0].BranchName);
+        Assert.Equal(TenantId, reader.LastTenantId);
+
+        var degraded = await CommissionBranchNameEnricher
+            .EnrichTrialActivationAsync(
+                SubscriptionResult<CommissionTrialActivationDto>
+                    .Success(activation),
+                new ThrowingBranchFactsReader());
+        Assert.True(degraded.IsSuccess);
+        Assert.Null(degraded.Value!.Rows[0].BranchRates![0].BranchName);
+        Assert.Equal(5m, degraded.Value.Rows[0].BranchRates![0].RatePercent);
+    }
+
     private sealed class FakeTenant(Guid id) : ICurrentTenant
     {
         public bool IsResolved => true;

@@ -651,7 +651,17 @@ public sealed partial class SubscriptionService
             // grace and must leave a banked grant untouched for its first episode.
             var wasPastDue = subscription.Status == SubscriptionStatus.PastDue;
             subscription.Status = SubscriptionStatus.Active; subscription.CurrentPeriodStartsAtUtc = invoice.PeriodStartUtc;
-            subscription.CurrentPeriodEndsAtUtc = invoice.PeriodEndUtc; subscription.TrialEndsAtUtc = null;
+            subscription.CurrentPeriodEndsAtUtc = invoice.PeriodEndUtc;
+            // P1-3: freeze durable trial end at conversion (earlier
+            // of scheduled end and converting instant); renewals
+            // after this never move it.
+            if (subscription.TrialStartedAtUtc is { } trialStart)
+                subscription.TrialEndedAtUtc = FreezeTrialEnd(
+                    subscription.TrialEndedAtUtc ?? subscription.TrialEndsAtUtc,
+                    invoice.PeriodStartUtc > trialStart
+                        ? invoice.PeriodStartUtc : UtcNow,
+                    trialStart);
+            subscription.TrialEndsAtUtc = null;
             subscription.GraceEndsAtUtc = null;
             if (wasPastDue) subscription.GraceExtensionDays = 0;
             // A scheduled cancellation is revoked only by a payment that covers a period

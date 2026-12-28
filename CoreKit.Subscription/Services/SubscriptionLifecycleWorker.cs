@@ -46,6 +46,12 @@ public sealed class SubscriptionLifecycleWorker(
     /// are per-process; multiple instances each scan on this
     /// cadence independently.</summary>
     private static readonly TimeSpan ReconciliationInterval = TimeSpan.FromHours(24);
+
+    /// <summary>CT-05 (D-176): automatic statement generation
+    /// cadence. Slices are 30-day; a 15-minute throttle bounds the
+    /// candidate scan while keeping due statements prompt. First
+    /// pass after start is due immediately.</summary>
+    private static readonly TimeSpan StatementSweepInterval = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan ReconciliationRetryInterval = TimeSpan.FromHours(1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -54,6 +60,7 @@ public sealed class SubscriptionLifecycleWorker(
         // each time, up to MaxIdlePoll. It resets whenever work is found.
         var idle = TimeSpan.FromSeconds(30);
         DateTime? nextReconciliationAtUtc = null; // null = due now
+        DateTime? nextStatementSweepAtUtc = null; // CT-05: due now
         (int Count, double? OldestAgeHours)? lastWaitingLog = null;
         log.LogInformation("[WORKER] Service started | Name=SubscriptionLifecycleWorker");
 
@@ -176,6 +183,49 @@ public sealed class SubscriptionLifecycleWorker(
                     status?.RecordFailure(
                         (time ?? TimeProvider.System).GetUtcNow().UtcDateTime,
                         ex.GetType().Name);
+                }
+                // CT-05 (D-176): automatic statement generation —
+                // due canonical slices, pending interval finals and
+                // episode finals on expiry/cancellation, exactly-
+                // once via the generator protocol; manual
+                // generate-due retained. Own try + throttle: a
+                // sweep failure never fails the lifecycle pass, and
+                // flag-dark tenants generate nothing.
+                var sweepNowUtc = (time ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+                if (nextStatementSweepAtUtc is null
+                    || sweepNowUtc >= nextStatementSweepAtUtc)
+                {
+                    var statementSweep = scope.ServiceProvider
+                        .GetService<CommissionStatementSweepService>();
+                    if (statementSweep is not null)
+                    {
+                        try
+                        {
+                            var sweepResult = await statementSweep
+                                .RunAsync(200, stoppingToken);
+                            if (sweepResult.StatementsGenerated > 0
+                                || sweepResult.Errors > 0)
+                                log.LogInformation(
+                                    "[WORKER] Commission statement sweep | Tenants={Tenants} Generated={Generated} EpisodeFinals={EpisodeFinals} Blocked={Blocked} Errors={Errors}",
+                                    sweepResult.TenantsScanned,
+                                    sweepResult.StatementsGenerated,
+                                    sweepResult.EpisodeFinals,
+                                    sweepResult.Blocked, sweepResult.Errors);
+                            processed += sweepResult.StatementsGenerated;
+                        }
+                        catch (OperationCanceledException)
+                            when (stoppingToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            log.LogError(ex,
+                                "[WORKER] Commission statement sweep failed | ErrorType={ErrorType}; lifecycle pass stands, sweep retries on cadence.",
+                                ex.GetType().Name);
+                        }
+                    }
+                    nextStatementSweepAtUtc = sweepNowUtc + StatementSweepInterval;
                 }
                 // BILL-11 reconciliation scan (§15): daily throttle
                 // inside the worker, in its own try independent of

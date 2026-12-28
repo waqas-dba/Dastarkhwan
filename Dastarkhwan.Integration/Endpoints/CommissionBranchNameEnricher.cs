@@ -89,6 +89,71 @@ public static class CommissionBranchNameEnricher
         };
     }
 
+    /// <summary>Fix cycle 1 P1-2: branch names on the merchant
+    /// disclosure's branch special rates, same decoration rule.</summary>
+    public static async Task<SubscriptionResult<
+        TenantCommissionDisclosureDto>> EnrichDisclosureAsync(
+        SubscriptionResult<TenantCommissionDisclosureDto> result,
+        IStoreBranchFactsReader branchFacts, ICurrentTenant tenant,
+        CancellationToken ct = default)
+    {
+        if (!result.IsSuccess || result.Value is null
+            || result.Value.BranchRates is not { Count: > 0 }
+            || !tenant.IsResolved || tenant.Id is not { } tenantId)
+            return result;
+        var names = await BranchNamesAsync(branchFacts, tenantId,
+            result.Value.BranchRates.Select(x => x.BranchId), ct);
+        return SubscriptionResult<TenantCommissionDisclosureDto>.Success(
+            result.Value with
+            {
+                BranchRates = result.Value.BranchRates
+                    .Select(x => x with
+                    {
+                        BranchName = names.GetValueOrDefault(x.BranchId)
+                    }).ToList()
+            });
+    }
+
+    /// <summary>Fix cycle 2: branch names on the platform
+    /// trial-activation rows' branch special rates. Each row's
+    /// names resolve inside that row's own tenant (the list spans
+    /// tenants); same decoration rule — a throwing reader degrades
+    /// names to null, never fails the readiness read. Before this,
+    /// activation BranchName was always null on the wire while the
+    /// FE fixture showed a name the BE never sent.</summary>
+    public static async Task<SubscriptionResult<
+        CommissionTrialActivationDto>> EnrichTrialActivationAsync(
+        SubscriptionResult<CommissionTrialActivationDto> result,
+        IStoreBranchFactsReader branchFacts,
+        CancellationToken ct = default)
+    {
+        if (!result.IsSuccess || result.Value is null
+            || result.Value.Rows.All(
+                r => r.BranchRates is not { Count: > 0 }))
+            return result;
+        var rows = new List<CommissionTrialActivationRowDto>();
+        foreach (var row in result.Value.Rows)
+        {
+            if (row.BranchRates is not { Count: > 0 })
+            {
+                rows.Add(row);
+                continue;
+            }
+            var names = await BranchNamesAsync(branchFacts, row.TenantId,
+                row.BranchRates.Select(x => x.BranchId), ct);
+            rows.Add(row with
+            {
+                BranchRates = row.BranchRates
+                    .Select(x => x with
+                    {
+                        BranchName = names.GetValueOrDefault(x.BranchId)
+                    }).ToList()
+            });
+        }
+        return SubscriptionResult<CommissionTrialActivationDto>.Success(
+            result.Value with { Rows = rows });
+    }
+
     private static async Task<Dictionary<Guid, string>> BranchNamesAsync(
         IStoreBranchFactsReader branchFacts, Guid tenantId,
         IEnumerable<Guid> branchIds, CancellationToken ct)

@@ -97,7 +97,9 @@ public sealed record CommissionAccrualDto(Guid Id, Guid TenantId, Guid? StoreId,
     Guid? SubscriptionId, Guid? PlanVersionId, decimal OrderTotal, string Currency,
     decimal RatePercent, string RateSource, Guid? RateId, decimal CommissionAmount,
     DateTime CompletedAtUtc, DateTime AccruedAtUtc, bool IsShadow,
-    Guid? StatementId, DateTime? StatementedAtUtc);
+    Guid? StatementId, DateTime? StatementedAtUtc,
+    string? SubscriptionStatusAtCompletion = null,
+    bool IsTrialAtCompletion = false, int CalcVersion = 1);
 
 /// <summary>One commission exception: a completed in-interval order
 /// that could not accrue. Reason is NoRateConfigured |
@@ -113,7 +115,8 @@ public sealed record CommissionExceptionDto(Guid Id, Guid TenantId, Guid? Branch
     decimal? OrderTotal, string? Currency, DateTime CompletedAtUtc, bool IsShadow,
     Guid? SubscriptionId, Guid? PlanVersionId, string Reason, string Status,
     string? ResolutionKind, DateTime FirstSeenAtUtc, DateTime LastSeenAtUtc, int AttemptCount,
-    Guid? ResolvedAccrualId, Guid? ResolvedBy, DateTime? ResolvedAtUtc, string? ResolutionNote);
+    Guid? ResolvedAccrualId, Guid? ResolvedBy, DateTime? ResolvedAtUtc, string? ResolutionNote,
+    string? SubscriptionStatusAtCompletion = null, bool IsTrialAtCompletion = false);
 
 /// <summary>Recover one exception (per-exception owner-approved act,
 /// D2). Without RatePercent the rate re-resolves as at completion

@@ -234,6 +234,87 @@ internal sealed class CommissionStatementEngine
         return result with { BacklogIssued = backlogIssued };
     }
 
+    /// <summary>CT-05 (D-176): final statement on episode expiry/
+    /// cancellation. Claims [watermark, episodeEnd) as an
+    /// EpisodeFinal under the same locks/claim transaction as
+    /// every statement — exactly-once by operation key + period
+    /// unique + claim stamp; repeated sweeps re-derive to the
+    /// standing statement or a zero-row watermark advance. The
+    /// Live interval is NOT closed (accrual stays status-blind
+    /// for any order that still completes in-interval; late rows
+    /// claim on the next statement). Open exceptions completed
+    /// before episode end block, mirroring the interval final —
+    /// the sweep retries, the operator recovers/waives. Flag-off
+    /// generates nothing (born-dark: automation never enables
+    /// charging).</summary>
+    internal async Task<CommissionGenerationResult> GenerateEpisodeFinalAsync(
+        Guid tenantId, DateTime episodeEndUtc, Guid? actorId, CancellationToken ct)
+    {
+        var empty = Array.Empty<CommissionStatementDto>();
+        if (!await _core.FlagOnAsync(tenantId, ct))
+            return new CommissionGenerationResult(empty, 0, "pending_flag",
+                "subscription.commission_disabled");
+        var backlogIssued = await IssuePendingAsync(tenantId, actorId, ct);
+        // Due canonical slices first (they may already cover the
+        // episode end); the episode final then claims the remainder.
+        var due = await GenerateDueAsync(tenantId, actorId, ct);
+        var generated = due.Generated.ToList();
+        var skippedZero = due.SkippedZeroCount;
+        backlogIssued += due.BacklogIssued;
+        if (due.BlockedReason is not null)
+            return due with { BacklogIssued = backlogIssued };
+
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var context = await LoadContextAsync(tenantId, ct);
+            var interval = context.LiveIntervals.LastOrDefault(
+                x => x.FromUtc < episodeEndUtc
+                    && (x.ToUtc == null || x.ToUtc > (context.Watermark ?? x.FromUtc)));
+            if (interval is null)
+                return new CommissionGenerationResult(generated, skippedZero,
+                    "none", null, backlogIssued);
+            var start = context.Watermark is { } w && w > interval.FromUtc
+                ? w : interval.FromUtc;
+            if (start >= episodeEndUtc)
+                return new CommissionGenerationResult(generated, skippedZero,
+                    generated.Count > 0 ? "issued" : "none", null, backlogIssued);
+            var drained = new Dictionary<Guid, DateTime>();
+            var drainBlocked = await DrainAsync(tenantId, interval,
+                episodeEndUtc, drained, ct);
+            if (drainBlocked is not null)
+                return new CommissionGenerationResult(generated, skippedZero,
+                    "none", drainBlocked, backlogIssued);
+            var openExceptions = await CommissionStatementCore
+                .OpenLiveExceptions(_db, tenantId, episodeEndUtc)
+                .AnyAsync(x => x.CompletedAtUtc >= interval.FromUtc, ct);
+            if (openExceptions)
+                return new CommissionGenerationResult(generated, skippedZero,
+                    "pending_exceptions",
+                    "subscription.commission_pending_exceptions", backlogIssued);
+            var claim = await ClaimAsync(tenantId,
+                CommissionStatementKinds.EpisodeFinal, interval,
+                start, episodeEndUtc,
+                accrualCutoffUtc: episodeEndUtc,
+                adjustmentCutoffUtc: episodeEndUtc,
+                actorId, forceReason: "episode expiry/cancellation final (CT-05)",
+                pattern: null, ct);
+            switch (claim.Outcome)
+            {
+                case ClaimOutcome.Issued:
+                    generated.Add(claim.Statement!);
+                    return new CommissionGenerationResult(generated, skippedZero,
+                        "issued", null, backlogIssued);
+                case ClaimOutcome.SkippedZero:
+                    return new CommissionGenerationResult(generated,
+                        skippedZero + 1, "none", null, backlogIssued);
+                default:
+                    break; // race: re-derive
+            }
+        }
+        return new CommissionGenerationResult(generated, skippedZero,
+            "pending", "subscription.commission_claim_busy", backlogIssued);
+    }
+
     private async Task<(CommissionGenerationResult Result, string? Blocked)>
         GenerateFinalCoreAsync(Guid tenantId, Guid? actorId, bool force,
             string? reason, Dictionary<Guid, DateTime> drained, CancellationToken ct)
@@ -688,9 +769,25 @@ internal sealed class CommissionStatementEngine
                     .OpenLiveExceptions(_db, tenantId, accrualCutoffUtc)
                     .CountAsync(x => x.CompletedAtUtc >= interval.FromUtc, ct);
 
-                var operationKey = kind == CommissionStatementKinds.Canonical
-                    ? $"commission:{generating.Id:N}:{periodStartUtc.Ticks}"
-                    : $"commission:{generating.Id:N}:final:{periodEndUtc.Ticks}";
+                var operationKey = kind switch
+                {
+                    CommissionStatementKinds.Canonical =>
+                        $"commission:{generating.Id:N}:{periodStartUtc.Ticks}",
+                    CommissionStatementKinds.EpisodeFinal =>
+                        $"commission:{generating.Id:N}:episode-final:{periodEndUtc.Ticks}",
+                    _ => $"commission:{generating.Id:N}:final:{periodEndUtc.Ticks}",
+                };
+                // CT-08 (D-176): human statement number, per-tenant
+                // sequence assigned inside the claim transaction
+                // under the money lock; the unique index arbitrates
+                // any race the lock does not cover (SQLite), and
+                // the retry re-derives. A zero-row claim deletes
+                // its provisional row, so its number is reused by
+                // the next real statement — numbers name issued
+                // statements only, gapless per tenant.
+                var statementSeq = await _db.CommissionStatements
+                    .IgnoreQueryFilters().AsNoTracking()
+                    .CountAsync(x => x.TenantId == tenantId, ct) + 1;
                 var statement = new CommissionStatement
                 {
                     Id = Guid.NewGuid(),
@@ -707,14 +804,15 @@ internal sealed class CommissionStatementEngine
                     IssuanceState = CommissionStatementIssuanceStates.NotRequired,
                     IssuedAtUtc = now,
                     CreatedBy = actorId,
+                    StatementNumber = $"DK-COM-{now:yyyyMMdd}-{statementSeq:D4}",
                 };
                 _db.CommissionStatements.Add(statement);
                 await _db.SaveChangesAsync(ct);
 
-                var (accrualAmounts, adjustmentRows) = await ClaimRowsAsync(
+                var (accrualRows, adjustmentRows) = await ClaimRowsAsync(
                     tenantId, interval, statement.Id, now,
                     accrualCutoffUtc, adjustmentCutoffUtc, ct);
-                var claimedCount = accrualAmounts.Count + adjustmentRows.Count;
+                var claimedCount = accrualRows.Count + adjustmentRows.Count;
 
                 // Watermark + pattern advance in the same
                 // transaction, statement or zero-row skip alike.
@@ -740,7 +838,8 @@ internal sealed class CommissionStatementEngine
                 state.LastStatementPeriodEndUtc = kind switch
                 {
                     CommissionStatementKinds.Canonical => periodEndUtc,
-                    CommissionStatementKinds.Final =>
+                    CommissionStatementKinds.Final
+                        or CommissionStatementKinds.EpisodeFinal =>
                         state.LastStatementPeriodEndUtc is { } w && w > periodEndUtc
                             ? w : periodEndUtc,
                     // Supplemental: advance only with no Live
@@ -765,14 +864,21 @@ internal sealed class CommissionStatementEngine
                     return new ClaimResult(ClaimOutcome.SkippedZero, null);
                 }
 
+                var accrualAmounts = accrualRows.Select(x => x.Amount).ToList();
                 var (gross, reversals, manualNet, preCredit) =
                     CommissionStatementCore.Totals(accrualAmounts, adjustmentRows);
+                // CT-02 (D-176): trial split from the claimed set's
+                // snapshot flags; foots to gross by construction.
+                statement.TrialGrossCommission = accrualRows
+                    .Where(x => x.IsTrial).Sum(x => x.Amount);
+                statement.NonTrialGrossCommission =
+                    gross - statement.TrialGrossCommission;
                 statement.GrossCommission = gross;
                 statement.ReversalTotal = reversals;
                 statement.ManualAdjustmentNet = manualNet;
                 statement.PreCreditNetAmount = preCredit;
                 statement.CreditEarned = preCredit < 0 ? -preCredit : 0m;
-                statement.AccrualCount = accrualAmounts.Count;
+                statement.AccrualCount = accrualRows.Count;
                 statement.AdjustmentCount = adjustmentRows.Count;
                 statement.OpenExceptionCountAtIssue = openExceptionCount;
 
@@ -786,7 +892,7 @@ internal sealed class CommissionStatementEngine
                 if (preCredit > 0)
                     issuance = await PrepareIssuanceAsync(tenantId, generating,
                         statement.Id, periodStartUtc, periodEndUtc, preCredit,
-                        accrualAmounts.Count, now, ct);
+                        accrualRows.Count, now, ct);
                 statement.IssuanceState = preCredit > 0
                     ? CommissionStatementIssuanceStates.Issued
                     : CommissionStatementIssuanceStates.NotRequired;
@@ -815,6 +921,8 @@ internal sealed class CommissionStatementEngine
                 // refuses statement edits after commit; this is
                 // the same uncommitted insert being completed,
                 // and ExecuteUpdate does not pass SaveChanges).
+                var trialGross = statement.TrialGrossCommission;
+                var nonTrialGross = statement.NonTrialGrossCommission;
                 var creditEarned = statement.CreditEarned;
                 var amountDue = statement.AmountDueAtIssue;
                 var accrualCount = statement.AccrualCount;
@@ -828,6 +936,8 @@ internal sealed class CommissionStatementEngine
                     .Where(x => x.Id == statement.Id)
                     .ExecuteUpdateAsync(setters => setters
                         .SetProperty(x => x.GrossCommission, gross)
+                        .SetProperty(x => x.TrialGrossCommission, trialGross)
+                        .SetProperty(x => x.NonTrialGrossCommission, nonTrialGross)
                         .SetProperty(x => x.ReversalTotal, reversals)
                         .SetProperty(x => x.ManualAdjustmentNet, manualNet)
                         .SetProperty(x => x.PreCreditNetAmount, preCredit)
@@ -870,7 +980,7 @@ internal sealed class CommissionStatementEngine
                     + $"reversals {CommissionAccrualCore.Money(reversals)}, "
                     + $"manual net {CommissionAccrualCore.Money(manualNet)}, "
                     + $"pre-credit net {CommissionAccrualCore.Money(preCredit)} "
-                    + $"({accrualAmounts.Count} orders, {adjustmentRows.Count} adjustments, "
+                    + $"({accrualRows.Count} orders, {adjustmentRows.Count} adjustments, "
                     + $"{openExceptionCount} open exceptions)"
                     + (issuance is not null
                         ? $"; commission invoice {issuance.Invoice.Number} "
@@ -1234,7 +1344,7 @@ internal sealed class CommissionStatementEngine
     /// never a second statement double-counting rows the
     /// winner already claimed, on either the accrual or the
     /// adjustment leg.</summary>
-    private async Task<(List<decimal> AccrualAmounts,
+    private async Task<(List<(decimal Amount, bool IsTrial)> AccrualRows,
         List<(string Kind, decimal Amount)> Adjustments)> ClaimRowsAsync(
         Guid tenantId, CommissionEnablement interval, Guid statementId,
         DateTime now, DateTime accrualCutoffUtc, DateTime adjustmentCutoffUtc,
@@ -1245,7 +1355,7 @@ internal sealed class CommissionStatementEngine
             var accruals = await CommissionStatementCore.ClaimableAccruals(
                     _db, tenantId, interval, accrualCutoffUtc)
                 .AsNoTracking()
-                .Select(x => new { x.Id, x.CommissionAmount })
+                .Select(x => new { x.Id, x.CommissionAmount, x.IsTrialAtCompletion })
                 .ToListAsync(ct);
             var adjustments = await CommissionStatementCore.ClaimableAdjustments(
                     _db, tenantId, interval, adjustmentCutoffUtc)
@@ -1280,14 +1390,14 @@ internal sealed class CommissionStatementEngine
                         + $"{ids.Count} selected rows; a concurrent "
                         + "claim took the rest.");
             }
-            return (accruals.Select(x => x.CommissionAmount).ToList(),
+            return (accruals.Select(x => (x.CommissionAmount, x.IsTrialAtCompletion)).ToList(),
                 adjustments.Select(x => (x.Kind, x.Amount)).ToList());
         }
 
         // Open interval: ToUtc leg is DateTime.MaxValue (a typed
         // parameter; a nullable IS NULL leg is untypable, 42P18).
         var intervalTo = interval.ToUtc ?? DateTime.MaxValue;
-        var accrualAmounts = await _db.Database.SqlQuery<decimal>($"""
+        var accrualClaimRows = await _db.Database.SqlQuery<AccrualClaimRow>($"""
             UPDATE subscription."SUB_CommissionAccruals"
             SET "StatementId" = {statementId}, "StatementedAtUtc" = {now}
             WHERE "TenantId" = {tenantId} AND "IsShadow" = false
@@ -1295,8 +1405,10 @@ internal sealed class CommissionStatementEngine
               AND "CompletedAtUtc" >= {interval.FromUtc}
               AND "CompletedAtUtc" < {accrualCutoffUtc}
               AND "CompletedAtUtc" < {intervalTo}
-            RETURNING "CommissionAmount"
+            RETURNING "CommissionAmount", "IsTrialAtCompletion"
             """).ToListAsync(ct);
+        var accrualAmounts = accrualClaimRows
+            .Select(x => (x.CommissionAmount, x.IsTrialAtCompletion)).ToList();
 
         var adjustmentRows = await _db.Database.SqlQuery<AdjustmentClaimRow>($"""
             UPDATE subscription."SUB_CommissionAdjustments" adj
@@ -1336,6 +1448,12 @@ internal sealed class CommissionStatementEngine
     {
         public string Kind { get; set; } = null!;
         public decimal Amount { get; set; }
+    }
+
+    private sealed class AccrualClaimRow
+    {
+        public decimal CommissionAmount { get; set; }
+        public bool IsTrialAtCompletion { get; set; }
     }
 
     // ------------------------------------------------------------------

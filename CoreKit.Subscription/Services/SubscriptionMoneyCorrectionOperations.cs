@@ -388,6 +388,12 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
         subscription.Status = SubscriptionStatus.Active;
         subscription.CurrentPeriodStartsAtUtc = invoice.PeriodStartUtc;
         subscription.CurrentPeriodEndsAtUtc = invoice.PeriodEndUtc;
+        if (subscription.TrialStartedAtUtc is { } trialStart)
+            subscription.TrialEndedAtUtc = FreezeTrialEnd(
+                subscription.TrialEndedAtUtc ?? subscription.TrialEndsAtUtc,
+                invoice.PeriodStartUtc > trialStart
+                    ? invoice.PeriodStartUtc : UtcNow,
+                trialStart);
         subscription.TrialEndsAtUtc = null;
         subscription.GraceEndsAtUtc = null;
         if (wasPastDue) subscription.GraceExtensionDays = 0;

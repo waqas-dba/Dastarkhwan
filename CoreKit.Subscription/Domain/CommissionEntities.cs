@@ -118,6 +118,20 @@ public sealed class CommissionAccrual
     public bool IsShadow { get; set; }
     public Guid? StatementId { get; set; }
     public DateTime? StatementedAtUtc { get; set; }
+    /// <summary>CT-02 (D-176): subscription status snapshot at the
+    /// order's completion instant, derived at first processing from
+    /// the covering episode (trial window first, then cancellation,
+    /// then the episode status). Null when no episode covered
+    /// completion or the row predates CT-02. Never re-derived.</summary>
+    public string? SubscriptionStatusAtCompletion { get; set; }
+    /// <summary>CT-02: the order completed inside the episode's
+    /// trial window. This is the trial-vs-paid split key — it
+    /// survives TrialEndsAtUtc being cleared at conversion, which
+    /// is why it is stored, not derived at read time.</summary>
+    public bool IsTrialAtCompletion { get; set; }
+    /// <summary>CT-08: formula version (CommissionCalc). Pre-CT
+    /// rows backfill to 1, the only formula ever shipped.</summary>
+    public int CalcVersion { get; set; } = 1;
 }
 
 /// <summary>
@@ -168,6 +182,12 @@ public sealed class CommissionException
     /// conflicts instead of repricing.</summary>
     public string? ResolutionIdempotencyKey { get; set; }
     public string? ResolutionFingerprint { get; set; }
+    /// <summary>CT-02 (D-176): trial/status snapshot captured with
+    /// the episode at first attempt, immutable like the other
+    /// capture fields; recovery stamps it onto the accrual so a
+    /// recovered trial order still splits as trial.</summary>
+    public string? SubscriptionStatusAtCompletion { get; set; }
+    public bool IsTrialAtCompletion { get; set; }
 }
 
 /// <summary>
@@ -301,6 +321,52 @@ public sealed class CommissionStatement
     public DateTime IssuedAtUtc { get; set; }
     /// <summary>Null = lifecycle/system generation.</summary>
     public Guid? CreatedBy { get; set; }
+    /// <summary>CT-02 (D-176): gross split by the CT-02 trial
+    /// snapshot of the claimed accruals. Trial + NonTrial =
+    /// GrossCommission (DB-checked). Pre-CT statements backfill
+    /// NonTrial = Gross (their split is unreconstructable — the
+    /// honest label, never an invented trial figure).</summary>
+    public decimal TrialGrossCommission { get; set; }
+    public decimal NonTrialGrossCommission { get; set; }
+    /// <summary>CT-08: immutable human number
+    /// DK-COM-{yyyyMMdd}-{per-tenant seq}, assigned inside the
+    /// claim transaction under the money lock. Null on pre-CT
+    /// statements (never renumbered retroactively).</summary>
+    public string? StatementNumber { get; set; }
+}
+
+/// <summary>
+/// One commission disclosure/consent record (CT-03, D-176):
+/// append-only proof of the effective rate + approved wording the
+/// merchant was shown and acknowledged (trial start, enablement,
+/// or from the commission surface). Rate/source/text are
+/// server-derived at record time; RatePercent null means the
+/// missing-rate warning was shown. Tenant reads own rows;
+/// platform/system write on the merchant's behalf only through
+/// the tenant consent endpoint (actor stamped).
+/// </summary>
+public sealed class CommissionDisclosure
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid? SubscriptionId { get; set; }
+    /// <summary>TrialStart | Enablement | MerchantAcknowledgement.</summary>
+    public string Kind { get; set; } = null!;
+    public int DisclosureVersion { get; set; }
+    public decimal? RatePercent { get; set; }
+    /// <summary>Branch | Tenant | Plan | Platform | Missing.</summary>
+    public string? RateSource { get; set; }
+    /// <summary>None | ShadowHidden | Live as shown to merchant.</summary>
+    public string? EnablementMode { get; set; }
+    public string DisclosureText { get; set; } = null!;
+    /// <summary>Fix cycle 1 P1-2: canonical branch special-rate set
+    /// shown with this consent ("branchIdN:rate;..." sorted, empty
+    /// when none). Consent is bound to it: a branch rate appearing
+    /// or changing re-asks the merchant. Part of the unique
+    /// idempotency index.</summary>
+    public string BranchRatesSnapshot { get; set; } = "";
+    public Guid? ActorId { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
 }
 
 /// <summary>

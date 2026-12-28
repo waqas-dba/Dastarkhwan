@@ -20,6 +20,12 @@ public static class CommissionStatementKinds
     public const string Canonical = "Canonical";
     public const string Final = "Final";
     public const string SupplementalFinal = "SupplementalFinal";
+    /// <summary>CT-05 (D-176): final statement for an expired/
+    /// cancelled episode while the Live interval may still be
+    /// open. Distinct from Final (Live-interval close) so the
+    /// one-Final-per-interval rule and a later interval-close
+    /// final both still hold; late rows claim onward exactly once.</summary>
+    public const string EpisodeFinal = "EpisodeFinal";
 }
 
 public static class CommissionStatementIssuanceStates
@@ -51,7 +57,9 @@ public sealed record CommissionStatementDto(Guid Id, Guid TenantId, Guid Subscri
     decimal OverpaymentCreditApplied, decimal CreditEarned, decimal AmountDueAtIssue,
     int AccrualCount, int AdjustmentCount, int OpenExceptionCountAtIssue,
     string Status, string IssuanceState, Guid? InvoiceId, DateTime? DueAtUtc,
-    DateTime IssuedAtUtc, Guid? CreatedBy, string? TenantName = null);
+    DateTime IssuedAtUtc, Guid? CreatedBy, string? TenantName = null,
+    decimal TrialGrossCommission = 0m, decimal NonTrialGrossCommission = 0m,
+    string? StatementNumber = null);
 
 /// <summary>Branch × rate-band detail rendered from claimed
 /// accruals (never stored as invoice lines, §7.4). BranchName
@@ -244,5 +252,11 @@ public interface ICommissionStatementGenerator
     /// (audited on the statement audit row).</summary>
     Task<CommissionGenerationResult> GenerateFinalAsync(
         Guid tenantId, Guid? actorId, bool force, string? reason,
+        CancellationToken ct = default);
+    /// <summary>CT-05 (D-176): final statement for an expired/
+    /// cancelled episode ending at episodeEndUtc, exactly-once;
+    /// due slices generate first. Flag-off generates nothing.</summary>
+    Task<CommissionGenerationResult> GenerateEpisodeFinalAsync(
+        Guid tenantId, DateTime episodeEndUtc, Guid? actorId,
         CancellationToken ct = default);
 }

@@ -471,6 +471,11 @@ public sealed class CommissionStatementService
         CancellationToken ct = default)
         => _engine.GenerateFinalAsync(tenantId, actorId, force, reason, ct);
 
+    public Task<CommissionGenerationResult> GenerateEpisodeFinalAsync(
+        Guid tenantId, DateTime episodeEndUtc, Guid? actorId,
+        CancellationToken ct = default)
+        => _engine.GenerateEpisodeFinalAsync(tenantId, episodeEndUtc, actorId, ct);
+
     private async Task<SubscriptionResult<T>?> GuardReadAsync<T>(CancellationToken ct)
     {
         if (ActorId is null || _permissions is null)

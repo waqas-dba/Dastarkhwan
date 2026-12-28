@@ -361,6 +361,13 @@ public sealed partial class SubscriptionService
                             // B5: a future CancelAtUtc survives the rollover —
                             // renewal must not silently revoke a scheduled
                             // cancellation that falls inside the new period.
+                            // P1-3: freeze the durable trial end
+                            // before clearing the scheduled field;
+                            // later renewals never move it.
+                            if (row.TrialStartedAtUtc is { } tStart)
+                                row.TrialEndedAtUtc = FreezeTrialEnd(
+                                    row.TrialEndedAtUtc ?? row.TrialEndsAtUtc,
+                                    periodStart, tStart);
                             row.TrialEndsAtUtc = null; row.ConcurrencyStamp = Guid.NewGuid();
                             // Zero price OR a renewal bill already fully
                             // settled by applied overpayment credit

@@ -35,6 +35,11 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Property<Guid>("BranchId")
                         .HasColumnType("uuid");
 
+                    b.Property<int>("CalcVersion")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
                     b.Property<string>("Channel")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -53,6 +58,9 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         .HasColumnType("character varying(3)");
 
                     b.Property<bool>("IsShadow")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsTrialAtCompletion")
                         .HasColumnType("boolean");
 
                     b.Property<Guid>("OrderId")
@@ -98,6 +106,10 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.Property<Guid?>("SubscriptionId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("SubscriptionStatusAtCompletion")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
@@ -369,6 +381,77 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionDisclosure", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ActorId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("BranchRatesSnapshot")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
+                        .HasDefaultValue("");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DisclosureText")
+                        .IsRequired()
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.Property<int>("DisclosureVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("EnablementMode")
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<decimal?>("RatePercent")
+                        .HasPrecision(9, 4)
+                        .HasColumnType("numeric(9,4)");
+
+                    b.Property<string>("RateSource")
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<Guid?>("SubscriptionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantId", "CreatedAtUtc");
+
+                    b.HasIndex("TenantId", "SubscriptionId");
+
+                    b.HasIndex("TenantId", "Kind", "DisclosureVersion", "RatePercent", "RateSource", "SubscriptionId", "BranchRatesSnapshot")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionDisclosures_Consent")
+                        .HasAnnotation("Npgsql:NullsDistinct", false);
+
+                    b.ToTable("SUB_CommissionDisclosures", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_CommissionDisclosures_Kind", "\"Kind\" IN ('TrialStart', 'Enablement', 'MerchantAcknowledgement')");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionDisclosures_RatePercent", "\"RatePercent\" IS NULL OR (CAST(\"RatePercent\" AS numeric) >= 0 AND CAST(\"RatePercent\" AS numeric) <= 100)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionDisclosures_Version", "\"DisclosureVersion\" >= 1");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionEnablement", b =>
                 {
                     b.Property<Guid>("Id")
@@ -464,6 +547,9 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Property<bool>("IsShadow")
                         .HasColumnType("boolean");
 
+                    b.Property<bool>("IsTrialAtCompletion")
+                        .HasColumnType("boolean");
+
                     b.Property<DateTime>("LastSeenAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -525,6 +611,10 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.Property<Guid?>("SubscriptionId")
                         .HasColumnType("uuid");
+
+                    b.Property<string>("SubscriptionStatusAtCompletion")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
@@ -721,6 +811,10 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)");
 
+                    b.Property<decimal>("NonTrialGrossCommission")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
                     b.Property<int>("OpenExceptionCountAtIssue")
                         .HasColumnType("integer");
 
@@ -750,6 +844,10 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Property<Guid?>("SourceEnablementId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("StatementNumber")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -760,6 +858,10 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
+
+                    b.Property<decimal>("TrialGrossCommission")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
 
                     b.HasKey("Id");
 
@@ -786,6 +888,11 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                     b.HasIndex("TenantId", "SourceEnablementId");
 
+                    b.HasIndex("TenantId", "StatementNumber")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_CommissionStatements_StatementNumber")
+                        .HasFilter("\"StatementNumber\" IS NOT NULL");
+
                     b.HasIndex("TenantId", "SubscriptionId", "PeriodStartUtc", "PeriodEndUtc")
                         .IsUnique()
                         .HasDatabaseName("UX_SUB_CommissionStatements_Tenant_Period");
@@ -804,7 +911,7 @@ namespace CoreKit.Subscription.Persistence.Migrations
 
                             t.HasCheckConstraint("CK_SUB_CommissionStatements_IssuanceState", "\"IssuanceState\" IN ('NotRequired', 'PendingIssuance', 'Issued')");
 
-                            t.HasCheckConstraint("CK_SUB_CommissionStatements_Kind", "\"Kind\" IN ('Canonical', 'Final', 'SupplementalFinal')");
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_Kind", "\"Kind\" IN ('Canonical', 'Final', 'SupplementalFinal', 'EpisodeFinal')");
 
                             t.HasCheckConstraint("CK_SUB_CommissionStatements_Period", "\"PeriodEndUtc\" > \"PeriodStartUtc\"");
 
@@ -813,6 +920,8 @@ namespace CoreKit.Subscription.Persistence.Migrations
                             t.HasCheckConstraint("CK_SUB_CommissionStatements_Status", "\"Status\" = 'Issued'");
 
                             t.HasCheckConstraint("CK_SUB_CommissionStatements_TotalsFoot", "CAST(\"PreCreditNetAmount\" AS numeric) = CAST(\"GrossCommission\" AS numeric) - CAST(\"ReversalTotal\" AS numeric) + CAST(\"ManualAdjustmentNet\" AS numeric)");
+
+                            t.HasCheckConstraint("CK_SUB_CommissionStatements_TrialSplit", "CAST(\"TrialGrossCommission\" AS numeric) >= 0 AND CAST(\"NonTrialGrossCommission\" AS numeric) >= 0 AND CAST(\"TrialGrossCommission\" AS numeric) + CAST(\"NonTrialGrossCommission\" AS numeric) = CAST(\"GrossCommission\" AS numeric)");
                         });
                 });
 
@@ -1894,6 +2003,9 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
 
+                    b.Property<DateTime?>("TrialEndedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTime?>("TrialEndsAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -1987,6 +2099,15 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.HasOne("CoreKit.Subscription.Domain.CommissionStatement", null)
                         .WithMany()
                         .HasForeignKey("TenantId", "StatementId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.CommissionDisclosure", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.TenantSubscription", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "SubscriptionId")
                         .HasPrincipalKey("TenantId", "Id")
                         .OnDelete(DeleteBehavior.Restrict);
                 });

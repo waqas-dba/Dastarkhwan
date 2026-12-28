@@ -847,6 +847,7 @@ public sealed partial class SubscriptionService
                 .FirstOrDefaultAsync(x => x.TenantId == tenantId && x.Status == SubscriptionStatus.Trialing, innerCt);
             if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No active trial was found.", 404);
             row.TrialEndsAtUtc = (row.TrialEndsAtUtc ?? UtcNow).AddDays(additionalDays);
+            row.TrialEndedAtUtc = row.TrialEndsAtUtc;
             row.CurrentPeriodEndsAtUtc = row.TrialEndsAtUtc; row.ConcurrencyStamp = Guid.NewGuid();
             await AddAuditAsync(tenantId, "subscription.trial_extended", "subscription", row.Id, request.Reason, innerCt);
             return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
@@ -1278,6 +1279,7 @@ public sealed partial class SubscriptionService
             StartsAtUtc = startsAt, CurrentPeriodStartsAtUtc = startsAt,
             CurrentPeriodEndsAtUtc = trialEnd ?? AddCycle(startsAt, cycle), TrialEndsAtUtc = trialEnd,
             TrialStartedAtUtc = trialEnd.HasValue ? startsAt : (DateTime?)null,
+            TrialEndedAtUtc = trialEnd,
             CreatedBy = ActorId, ConcurrencyStamp = Guid.NewGuid()
         };
     }

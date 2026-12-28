@@ -46,6 +46,26 @@ public sealed class MigrationSnapshotTests
         Assert.Equal(FacetShape(BuildSnapshotModel()), FacetShape(BuildLiveFacetModel()));
     }
 
+    /// <summary>Fix cycle 2: the consent unique index is NULLS NOT
+    /// DISTINCT in the EF model AND the committed snapshot (not
+    /// only in the fix-cycle-1 migration's raw SQL), so a future
+    /// scaffold cannot silently recreate it without the clause
+    /// and let missing-rate consents duplicate.</summary>
+    [Fact]
+    public void ConsentUniqueIndex_NullsNotDistinct_InModelAndSnapshot()
+    {
+        foreach (var model in new[] { BuildLiveFacetModel(), BuildSnapshotModel() })
+        {
+            var entity = model.FindEntityType(
+                "CoreKit.Subscription.Domain.CommissionDisclosure");
+            Assert.NotNull(entity);
+            var index = entity!.GetIndexes().Single(i =>
+                i.GetDatabaseName() == "UX_SUB_CommissionDisclosures_Consent");
+            Assert.True(index.IsUnique);
+            Assert.False(index.GetAreNullsDistinct());
+        }
+    }
+
     [Fact]
     public void SubscriptionInvoice_HasLifecycleScanIndex_Status_DueAtUtc()
     {
@@ -102,7 +122,8 @@ public sealed class MigrationSnapshotTests
                         + $" null={p.IsNullable}")
                     .Concat(t.GetIndexes().Select(i =>
                         $"idx ({string.Join(",", i.Properties.Select(p => p.GetColumnName()))})"
-                        + $" unique={i.IsUnique} filter={i.GetFilter() ?? "-"}"))
+                        + $" unique={i.IsUnique} filter={i.GetFilter() ?? "-"}"
+                        + $" nullsDistinct={i.GetAreNullsDistinct()?.ToString() ?? "-"}"))
                     .Concat(t.GetCheckConstraints().Select(c => $"chk {c.Name} : {c.Sql}"))
                     .OrderBy(x => x, StringComparer.Ordinal)
                     .ToArray(),

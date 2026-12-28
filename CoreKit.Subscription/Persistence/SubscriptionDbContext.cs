@@ -67,6 +67,7 @@ public sealed class SubscriptionDbContext : DbContext
     public DbSet<CommissionCreditApplication> CommissionCreditApplications => Set<CommissionCreditApplication>();
     public DbSet<CommissionRefundDrive> CommissionRefundDrives => Set<CommissionRefundDrive>();
     public DbSet<CommissionSyncState> CommissionSyncStates => Set<CommissionSyncState>();
+    public DbSet<CommissionDisclosure> CommissionDisclosures => Set<CommissionDisclosure>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -487,6 +488,9 @@ public sealed class SubscriptionDbContext : DbContext
             e.Property(x => x.OrderTotal).HasPrecision(18, 2);
             e.Property(x => x.RatePercent).HasPrecision(9, 4);
             e.Property(x => x.CommissionAmount).HasPrecision(18, 2);
+            // CT-02/CT-08 (D-176): trial/status snapshot + calc version.
+            e.Property(x => x.SubscriptionStatusAtCompletion).HasMaxLength(32);
+            e.Property(x => x.CalcVersion).HasDefaultValue(1);
             e.HasAlternateKey(x => new { x.TenantId, x.Id })
                 .HasName("AK_SUB_CommissionAccruals_Tenant_Id");
             e.HasIndex(x => x.OrderId).IsUnique()
@@ -541,6 +545,7 @@ public sealed class SubscriptionDbContext : DbContext
             e.Property(x => x.Status).HasMaxLength(16).IsRequired();
             e.Property(x => x.ResolutionKind).HasMaxLength(24);
             e.Property(x => x.ResolutionNote).HasMaxLength(500);
+            e.Property(x => x.SubscriptionStatusAtCompletion).HasMaxLength(32);
             e.Property(x => x.ResolutionIdempotencyKey).HasMaxLength(120);
             e.Property(x => x.ResolutionFingerprint).HasMaxLength(64);
             e.HasIndex(x => x.OrderId).IsUnique()
@@ -643,7 +648,7 @@ public sealed class SubscriptionDbContext : DbContext
             e.ToTable("SUB_CommissionStatements", t =>
             {
                 t.HasCheckConstraint("CK_SUB_CommissionStatements_Kind",
-                    "\"Kind\" IN ('Canonical', 'Final', 'SupplementalFinal')");
+                    "\"Kind\" IN ('Canonical', 'Final', 'SupplementalFinal', 'EpisodeFinal')");
                 t.HasCheckConstraint("CK_SUB_CommissionStatements_SourceShape",
                     "(\"Kind\" = 'Canonical') = (\"SourceEnablementId\" IS NULL)");
                 t.HasCheckConstraint("CK_SUB_CommissionStatements_Period",
@@ -652,6 +657,13 @@ public sealed class SubscriptionDbContext : DbContext
                     "\"Status\" = 'Issued'");
                 t.HasCheckConstraint("CK_SUB_CommissionStatements_IssuanceState",
                     "\"IssuanceState\" IN ('NotRequired', 'PendingIssuance', 'Issued')");
+                // CT-02 (D-176): trial split foots to gross.
+                t.HasCheckConstraint("CK_SUB_CommissionStatements_TrialSplit",
+                    "CAST(\"TrialGrossCommission\" AS numeric) >= 0"
+                    + " AND CAST(\"NonTrialGrossCommission\" AS numeric) >= 0"
+                    + " AND CAST(\"TrialGrossCommission\" AS numeric)"
+                    + " + CAST(\"NonTrialGrossCommission\" AS numeric)"
+                    + " = CAST(\"GrossCommission\" AS numeric)");
                 t.HasCheckConstraint("CK_SUB_CommissionStatements_TotalsFoot",
                     "CAST(\"PreCreditNetAmount\" AS numeric) = CAST(\"GrossCommission\" AS numeric)"
                     + " - CAST(\"ReversalTotal\" AS numeric)"
@@ -717,6 +729,8 @@ public sealed class SubscriptionDbContext : DbContext
                          nameof(CommissionStatement.OverpaymentCreditApplied),
                          nameof(CommissionStatement.CreditEarned),
                          nameof(CommissionStatement.AmountDueAtIssue),
+                         nameof(CommissionStatement.TrialGrossCommission),
+                         nameof(CommissionStatement.NonTrialGrossCommission),
                      })
                 e.Property(money).HasPrecision(18, 2);
             e.HasAlternateKey(x => new { x.TenantId, x.Id })
@@ -735,6 +749,13 @@ public sealed class SubscriptionDbContext : DbContext
             e.HasIndex(x => x.InvoiceId).IsUnique()
                 .HasFilter("\"InvoiceId\" IS NOT NULL")
                 .HasDatabaseName("UX_SUB_CommissionStatements_InvoiceId");
+            // CT-08 (D-176): human statement number, per-tenant
+            // sequence — unique per tenant where set (two shops
+            // both legitimately hold ...-0001).
+            e.Property(x => x.StatementNumber).HasMaxLength(32);
+            e.HasIndex(x => new { x.TenantId, x.StatementNumber }).IsUnique()
+                .HasFilter("\"StatementNumber\" IS NOT NULL")
+                .HasDatabaseName("UX_SUB_CommissionStatements_StatementNumber");
             e.HasIndex(x => new { x.TenantId, x.PeriodEndUtc });
             e.HasOne<TenantSubscription>().WithMany()
                 .HasForeignKey(x => new { x.TenantId, x.SubscriptionId })
@@ -845,6 +866,53 @@ public sealed class SubscriptionDbContext : DbContext
             e.HasIndex(x => new { x.TenantId, x.CreatedAtUtc });
             e.HasIndex(x => new { x.CreatedAtUtc, x.OrderId });
         });
+        b.Entity<CommissionDisclosure>(e =>
+        {
+            // CT-03 (D-176): append-only consent records. Tenant
+            // reads own rows (EF filter + RLS split policies in the
+            // migration); writes only through the consent endpoint.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("SUB_CommissionDisclosures", t =>
+            {
+                t.HasCheckConstraint("CK_SUB_CommissionDisclosures_Kind",
+                    "\"Kind\" IN ('TrialStart', 'Enablement', 'MerchantAcknowledgement')");
+                t.HasCheckConstraint("CK_SUB_CommissionDisclosures_RatePercent",
+                    "\"RatePercent\" IS NULL OR (CAST(\"RatePercent\" AS numeric) >= 0 AND CAST(\"RatePercent\" AS numeric) <= 100)");
+                t.HasCheckConstraint("CK_SUB_CommissionDisclosures_Version",
+                    "\"DisclosureVersion\" >= 1");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Kind).HasMaxLength(32).IsRequired();
+            e.Property(x => x.RatePercent).HasPrecision(9, 4);
+            e.Property(x => x.RateSource).HasMaxLength(20);
+            e.Property(x => x.EnablementMode).HasMaxLength(20);
+            e.Property(x => x.DisclosureText).HasMaxLength(4000).IsRequired();
+            e.Property(x => x.BranchRatesSnapshot).HasMaxLength(2000)
+                .IsRequired().HasDefaultValue("");
+            e.HasIndex(x => new { x.TenantId, x.CreatedAtUtc });
+            // Fix cycle 1 P2: consent idempotency is a database
+            // fact, not a check-then-insert race. One standing
+            // record per (tenant, kind, wording, rate, source,
+            // episode, branch-rate set). Null rate/episode legs
+            // dedupe too: NULLS NOT DISTINCT, modelled here via
+            // AreNullsDistinct(false) (Npgsql 10 supports it) so
+            // the EF model/snapshot carry what the fix-cycle-1
+            // migration created by raw SQL — a future scaffold
+            // must not silently recreate the index without the
+            // clause. No new migration: the database already has
+            // exactly this index.
+            e.HasIndex(x => new
+            {
+                x.TenantId, x.Kind, x.DisclosureVersion, x.RatePercent,
+                x.RateSource, x.SubscriptionId, x.BranchRatesSnapshot,
+            }).IsUnique()
+                .AreNullsDistinct(false)
+                .HasDatabaseName("UX_SUB_CommissionDisclosures_Consent");
+            e.HasOne<TenantSubscription>().WithMany()
+                .HasForeignKey(x => new { x.TenantId, x.SubscriptionId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id })
+                .OnDelete(DeleteBehavior.Restrict);
+        });
         b.Entity<CommissionSyncState>(e =>
         {
             // BILL-04: sweep cursors. No tenant column and no tenant
@@ -859,6 +927,7 @@ public sealed class SubscriptionDbContext : DbContext
 
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
     {
+        DeriveStatementTrialSplit();
         EnsurePublishedVersionsAreImmutable();
         EnsureCommissionRatesAreAppendOnly();
         EnsureCommissionFinancialRowsAreAppendOnly();
@@ -867,10 +936,29 @@ public sealed class SubscriptionDbContext : DbContext
 
     public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
     {
+        DeriveStatementTrialSplit();
         await EnsurePublishedVersionsAreImmutableAsync(cancellationToken);
         EnsureCommissionRatesAreAppendOnly();
         EnsureCommissionFinancialRowsAreAppendOnly();
         return await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
+
+    // CT-02 (D-176): a statement inserted without a recorded trial
+    // split (split 0/0, gross above 0) is a pre-CT/legacy shape —
+    // its gross is non-trial by definition, matching the migration
+    // backfill. The engine always stamps the real split on claim;
+    // this only keeps the footing check honest for other inserts.
+    private void DeriveStatementTrialSplit()
+    {
+        foreach (var entry in ChangeTracker.Entries<CommissionStatement>()
+                     .Where(x => x.State == EntityState.Added))
+        {
+            var st = entry.Entity;
+            if (st.TrialGrossCommission == 0m
+                && st.NonTrialGrossCommission == 0m
+                && st.GrossCommission != 0m)
+                st.NonTrialGrossCommission = st.GrossCommission;
+        }
     }
 
     private void EnsurePublishedVersionsAreImmutable()
@@ -1084,6 +1172,13 @@ public sealed class SubscriptionDbContext : DbContext
                 throw new InvalidOperationException(
                     "Commission credit earns are append-only ledger facts and cannot be changed or deleted.");
         }
+        foreach (var entry in ChangeTracker.Entries<CommissionDisclosure>())
+        {
+            // CT-03: consent records are append-only proof.
+            if (entry.State is EntityState.Deleted or EntityState.Modified)
+                throw new InvalidOperationException(
+                    "Commission disclosure records are append-only consent proof and cannot be changed or deleted.");
+        }
         foreach (var entry in ChangeTracker.Entries<CommissionCreditApplication>())
         {
             if (entry.State is EntityState.Deleted or EntityState.Modified)
@@ -1183,6 +1278,8 @@ public sealed class SubscriptionDbContext : DbContext
                          nameof(CommissionException.SubscriptionId),
                          nameof(CommissionException.PlanVersionId),
                          nameof(CommissionException.FirstSeenAtUtc),
+                         nameof(CommissionException.SubscriptionStatusAtCompletion),
+                         nameof(CommissionException.IsTrialAtCompletion),
                      })
             {
                 var property = entry.Property(name);

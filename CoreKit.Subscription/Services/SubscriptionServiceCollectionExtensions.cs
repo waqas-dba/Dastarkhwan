@@ -91,6 +91,13 @@ public static class SubscriptionServiceCollectionExtensions
         // directory fails branch validation closed, absent flag
         // evaluator reads as paused, never as live processing.
         services.AddScoped<ICommissionTenantService, CommissionTenantService>();
+        // CT-04/CT-06 (D-176): platform dashboard/export +
+        // trial-start activation readiness (server aggregates).
+        services.AddScoped<ICommissionReportService, CommissionReportService>();
+        // CT-05 (D-176): automatic statement generation sweep,
+        // driven by the lifecycle worker; manual generate-due
+        // retained. Flag-off tenants generate nothing.
+        services.AddScoped<CommissionStatementSweepService>();
         // Notifications fan-out scan seam (trusted worker caller).
         services.AddScoped<ITenantAlertScanReader, TenantAlertScanReader>();
         // OB-02: onboarding readiness reads subscription state through its

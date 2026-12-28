@@ -16,7 +16,7 @@ popup / no timetable page + mandatory city/branch (D-166, hours leg amended
 2026-12-17 20:03 PKT), WhatsApp persist-first (D-167), permissive activation
 + truthful readiness and D-146F supersedes D-026 (D-168), lightweight
 suspicious-order queue (D-169), and the Dec 13–17 retrospective ruling index
-(D-170). D-171 (WhatsApp handoff entitlement + receipt snapshots, Q-02/Q-03) was minted in the storefront tree as D-165 and renumbered at final integration. D-172 (printer MVP) and D-173 (Printing module extraction, superseding D-172's no-new-module leg) have full text in root `decisions.md` and one-file index entries here (added 2026-12-20, MVP-08). D-174 (hybrid subscription + commission billing, Option A + D1–D9) has full text in root `decisions.md` (added 2026-12-25, BILL-02). D-175 (default plan auto-assignment at business creation + Kitchen board entitlement, reversing D-146F merchant selection) is recorded in this folder (2026-12-28). Next free number: **D-176**.
+(D-170). D-171 (WhatsApp handoff entitlement + receipt snapshots, Q-02/Q-03) was minted in the storefront tree as D-165 and renumbered at final integration. D-172 (printer MVP) and D-173 (Printing module extraction, superseding D-172's no-new-module leg) have full text in root `decisions.md` and one-file index entries here (added 2026-12-20, MVP-08). D-174 (hybrid subscription + commission billing, Option A + D1–D9) has full text in root `decisions.md` (added 2026-12-25, BILL-02). D-175 (default plan auto-assignment at business creation + Kitchen board entitlement, reversing D-146F merchant selection) is recorded in this folder (2026-12-28). D-176 (commission trial billing: collection Option A + CT-01…CT-10, D1 slices kept and flagged, tab hidden while dark) has full text in [D-176-commission-trial-billing-ct01-ct10](D-176-commission-trial-billing-ct01-ct10.md) (added 2026-12-28). Next free number: **D-177**.
 
 - [D-115-orders-verification-and-money-path](D-115-orders-verification-and-money-path.md)
 - [D-116-cross-cutting-fixes](D-116-cross-cutting-fixes.md)
@@ -81,3 +81,4 @@ suspicious-order queue (D-169), and the Dec 13–17 retrospective ruling index
 - [D-172-printer-module-mvp](D-172-printer-module-mvp.md)
 - [D-173-printing-module-extraction](D-173-printing-module-extraction.md)
 - [D-175-default-plan-auto-assignment-and-kitchen-board](D-175-default-plan-auto-assignment-and-kitchen-board.md)
+- [D-176-commission-trial-billing-ct01-ct10](D-176-commission-trial-billing-ct01-ct10.md)

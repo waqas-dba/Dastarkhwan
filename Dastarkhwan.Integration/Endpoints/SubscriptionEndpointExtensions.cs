@@ -137,6 +137,16 @@ public static class SubscriptionEndpointExtensions
                 await service.ListAccrualsAsync(statementId, branchId, page ?? 1, pageSize ?? 20, ct),
                 branchFacts, tenant, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
+        // CT-03 (D-176): effective-rate disclosure + consent record.
+        // Rate/source/text are server-derived; the client sends only
+        // the kind. Own tenant only, subscription.view.
+        group.MapGet("/commission/disclosure", async (ICommissionTenantService service, IStoreBranchFactsReader branchFacts, ICurrentTenant tenant, CancellationToken ct) =>
+            ToHttp(await CommissionBranchNameEnricher.EnrichDisclosureAsync(
+                await service.GetDisclosureAsync(ct), branchFacts, tenant, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapPost("/commission/disclosure", async (RecordCommissionDisclosureRequest request, ICommissionTenantService service, CancellationToken ct) =>
+            ToHttp(await service.RecordDisclosureAsync(request, ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view").RequireRateLimiting("tenant.write");
         // G-08: non-billing operations-entitled surface. Authenticated
         // tenant membership only (the tenant middleware resolves the
         // tenant; the service requires an actor) — deliberately NO
@@ -571,6 +581,51 @@ public static class SubscriptionEndpointExtensions
                 tenantId, request, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage")
             .RequirePlatformScopePermission("platform.commission.manage");
+        // CT-04/CT-06 (D-176): platform money dashboard, CSV export
+        // (same server aggregates) and trial-start activation
+        // readiness with the missing-rate list. Either platform
+        // money key; the service re-checks. Read-only: readiness
+        // never enables charging.
+        group.MapGet("/commission/dashboard",
+            async (ICommissionReportService service, CancellationToken ct) =>
+            ToHttp(await service.GetDashboardAsync(ct)))
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapGet("/commission/dashboard/export",
+            async (ICommissionReportService service, CancellationToken ct) =>
+            {
+                var result = await service.ExportDashboardCsvAsync(ct);
+                return result.IsSuccess
+                    ? Results.File(System.Text.Encoding.UTF8.GetBytes(result.Value!),
+                        "text/csv", "commission-dashboard.csv")
+                    : ToHttp(result);
+            })
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
+        group.MapGet("/commission/trial-activation",
+            async (ICommissionReportService service, ITenantService tenants,
+                IStoreBranchFactsReader branchFacts, CancellationToken ct) =>
+            {
+                // Fix cycle 2: branch special-rate names composed
+                // per row tenant (decoration; null on failure).
+                var result = await CommissionBranchNameEnricher
+                    .EnrichTrialActivationAsync(
+                        await service.GetTrialActivationAsync(ct),
+                        branchFacts, ct);
+                if (!result.IsSuccess) return ToHttp(result);
+                var rows = new List<CommissionTrialActivationRowDto>();
+                foreach (var row in result.Value!.Rows)
+                {
+                    var tenant = await tenants.GetAsync(row.TenantId, ct);
+                    rows.Add(row with
+                    {
+                        TenantName = tenant.IsSuccess ? tenant.Value!.Name : null,
+                    });
+                }
+                return Results.Ok(result.Value with { Rows = rows });
+            })
+            .RequirePlatformScopePermissionAny(
+                "platform.subscriptions.manage", "platform.commission.manage");
         group.MapGet("/audit", async (Guid? tenantId, int? page, int? pageSize, string? operation,
                 ISubscriptionService service, IUserContactReader contacts, ITenantService tenants,
                 CancellationToken ct) =>

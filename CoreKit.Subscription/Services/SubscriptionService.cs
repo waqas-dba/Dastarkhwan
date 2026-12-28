@@ -437,6 +437,20 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // period-length computation in the module funnels through this one helper, and the
     // change is prospective only: each new period still starts at the previous period's
     // end, so periods stay contiguous and no existing period is rewritten.
+    /// <summary>CT fix cycle 1 P1-3: the frozen trial-end instant
+    /// at conversion/rollover — earlier of the scheduled end and
+    /// the converting instant, never before the trial start, and
+    /// never moved afterwards (callers only set it while clearing
+    /// TrialEndsAtUtc; a second renewal recomputes from the frozen
+    /// value and a later converting instant, so it stays put).</summary>
+    private static DateTime FreezeTrialEnd(DateTime? scheduledEnd,
+        DateTime convertingInstant, DateTime trialStart)
+    {
+        var end = scheduledEnd is { } scheduled && scheduled < convertingInstant
+            ? scheduled : convertingInstant;
+        return end > trialStart ? end : trialStart;
+    }
+
     private static DateTime AddCycle(DateTime start, BillingCycle cycle)
         => cycle == BillingCycle.Annual ? start.AddDays(365) : start.AddDays(30);
 

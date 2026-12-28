@@ -103,7 +103,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // FLG_TenantOverrides/FLG_AuditLogs (VER-02) + two customer-policy tables = 82,
         // + Notifications 5 scope tables + scan cursors (twelfth schema) = 88,
         // + Google sign-in external logins + pending registrations = 90.
-        Assert.Equal(104, tables.Count); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables, +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables, +SUB_Agreements (J-09), +SUB_DefaultPlan +SUB_DefaultPlanChanges (D-175)
+        Assert.Equal(105, tables.Count); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables, +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables, +SUB_Agreements (J-09), +SUB_DefaultPlan +SUB_DefaultPlanChanges (DP), +SUB_CommissionDisclosures (CT-03)
 
         foreach (var (schema, table) in tables)
         {
@@ -166,7 +166,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
                 if (cmd is "ALL" or "*") { cmds.UnionWith(new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }); }
                 else cmds.Add(cmd);
             }
-            Assert.Equal(104, coverage.Count); // +Printing, FeatureFlags, Store customer policies, Notifications, Google sign-in, commission rates + BILL-04/05/06 commission tables, +SUB_Agreements (J-09), +SUB_DefaultPlan +SUB_DefaultPlanChanges (D-175)
+            Assert.Equal(105, coverage.Count); // +Printing, FeatureFlags, Store customer policies, Notifications, Google sign-in, commission rates + BILL-04/05/06 commission tables, +SUB_Agreements (J-09), +SUB_DefaultPlan +SUB_DefaultPlanChanges (DP), +SUB_CommissionDisclosures (CT-03)
             foreach (var (table, cmds) in coverage)
             {
                 // Exact append-only/retained-audit shape: DELETE must stay
@@ -200,7 +200,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             if ((long)(await cmd.ExecuteScalarAsync())! > 0) seeded++;
         }
         Assert.True(seeded >= 30,
-            $"only {seeded}/104 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
+            $"only {seeded}/105 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
     }
 
     [Fact]

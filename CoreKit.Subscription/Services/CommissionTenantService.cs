@@ -178,6 +178,33 @@ public sealed class CommissionTenantService : ICommissionTenantService
             .CountAsync(x => x.TenantId == tenantId && !x.IsShadow
                 && x.Status == "Open", ct);
 
+        // CT-07 (D-176): trial subtotals from the CT-02 snapshot.
+        var trialAccruedUnbilled = await CommissionMoneyAggregates.SumAsync(
+            _db.CommissionAccruals.AsNoTracking()
+                .Where(x => x.TenantId == tenantId && !x.IsShadow
+                    && x.StatementId == null && x.Currency == "PKR"
+                    && x.IsTrialAtCompletion),
+            x => x.CommissionAmount, serverSide, ct);
+        var trialStatemented = await CommissionMoneyAggregates.SumAsync(
+            _db.CommissionStatements.AsNoTracking()
+                .Where(x => x.TenantId == tenantId && x.Currency == "PKR"),
+            x => x.TrialGrossCommission, serverSide, ct);
+        // Fix cycle 1 P2: exceptions/adjustments/commission
+        // invoices are history too — an open missing-rate
+        // exception must keep the tab (and its explanation)
+        // reachable even with no statement/accrual yet.
+        var hasHistory = await _db.CommissionStatements.AsNoTracking()
+                .AnyAsync(x => x.TenantId == tenantId, ct)
+            || await _db.CommissionAccruals.AsNoTracking()
+                .AnyAsync(x => x.TenantId == tenantId && !x.IsShadow, ct)
+            || await _db.CommissionExceptions.AsNoTracking()
+                .AnyAsync(x => x.TenantId == tenantId && !x.IsShadow, ct)
+            || await _db.CommissionAdjustments.AsNoTracking()
+                .AnyAsync(x => x.TenantId == tenantId && !x.IsShadow, ct)
+            || outstandingCommission > 0;
+        var (consentRecorded, consentNeedsReack, isTrialing) =
+            await ConsentStateAsync(tenantId, rate, now, ct);
+
         return SubscriptionResult<TenantCommissionSummaryDto>.Success(
             new TenantCommissionSummaryDto(
                 "PKR", mode, rate.RatePercent, rate.Source,
@@ -186,7 +213,13 @@ public sealed class CommissionTenantService : ICommissionTenantService
                 await CommissionCreditBalanceAsync(tenantId, ct),
                 await OverpaymentCreditBalanceAsync(tenantId, ct),
                 openExceptions, currentPeriod?.PeriodEndUtc,
-                Paused: liveOpen && !await FlagOnAsync(tenantId, ct)));
+                Paused: liveOpen && !await FlagOnAsync(tenantId, ct),
+                TrialAccruedUnbilled: trialAccruedUnbilled,
+                TrialStatemented: trialStatemented,
+                HasCommissionHistory: hasHistory,
+                ConsentRecorded: consentRecorded,
+                ConsentNeedsReacknowledgement: consentNeedsReack,
+                IsTrialing: isTrialing));
     }
 
     /// <summary>Current period per the §9.2 pinned definition,
@@ -538,7 +571,10 @@ public sealed class CommissionTenantService : ICommissionTenantService
             invoice?.DueAtUtc ?? statement.DueAtUtc,
             invoice?.Total, invoice?.Paid,
             invoice is null ? 0m : invoice.Total - invoice.Paid,
-            statement.IssuanceState);
+            statement.IssuanceState,
+            statement.TrialGrossCommission,
+            statement.NonTrialGrossCommission,
+            statement.StatementNumber);
     }
 
     // ------------------------------------------------------------------
@@ -584,12 +620,209 @@ public sealed class CommissionTenantService : ICommissionTenantService
                     x.Id, x.OrderId, x.OrderNumber, x.BranchId, null,
                     x.Channel, x.CompletedAtUtc, x.OrderTotal,
                     x.RatePercent, TenantSource(x.RateSource),
-                    x.CommissionAmount, x.StatementId)).ToList(),
+                    x.CommissionAmount, x.StatementId,
+                    x.IsTrialAtCompletion)).ToList(),
                 page, pageSize, total));
     }
 
     private static string TenantSource(string rateSource)
         => rateSource == "PlanVersion" ? "Plan" : rateSource;
+
+    // ------------------------------------------------------------------
+    // Disclosure + consent (CT-03, D-176; fix cycle 1 P1-2)
+    // ------------------------------------------------------------------
+
+    /// <summary>Branch special rates in force now for this tenant:
+    /// the branch legs that override the shop-level rate. Own
+    /// tenant rows only; reasons never leave the server.</summary>
+    private async Task<List<(Guid BranchId, decimal RatePercent)>>
+        BranchRatesAsync(Guid tenantId, DateTime now, CancellationToken ct)
+    {
+        var rows = await _db.CommissionRates.AsNoTracking()
+            .Where(x => x.Scope == CommissionRateScope.Branch
+                && x.TenantId == tenantId && x.BranchId != null
+                && x.CancelledAtUtc == null
+                && x.EffectiveFromUtc <= now
+                && (x.EffectiveToUtc == null || x.EffectiveToUtc > now))
+            .OrderByDescending(x => x.EffectiveFromUtc)
+            .Select(x => new { x.BranchId, x.RatePercent })
+            .ToListAsync(ct);
+        return rows.GroupBy(x => x.BranchId!.Value)
+            .Select(g => (g.Key, g.First().RatePercent))
+            .OrderBy(x => x.Key).ToList();
+    }
+
+    /// <summary>All consents for the tenant, newest first. Bound
+    /// state is "any acknowledgement matches the terms shown now"
+    /// — same-instant records have no reliable order, and a rate
+    /// returning to previously acknowledged terms is covered by
+    /// that acknowledgement.</summary>
+    private async Task<List<CommissionDisclosure>> ConsentsAsync(
+        Guid tenantId, CancellationToken ct)
+        => await _db.CommissionDisclosures.AsNoTracking()
+            .Where(x => x.TenantId == tenantId)
+            .OrderByDescending(x => x.CreatedAtUtc)
+            .ToListAsync(ct);
+
+    /// <summary>Bound consent state for the summary: recorded only
+    /// when the latest acknowledgement names the rate + source +
+    /// branch set shown now; any earlier consent under different
+    /// terms needs re-acknowledgement (rate-change notice).</summary>
+    private async Task<(bool Recorded, bool NeedsReack, bool IsTrialing)>
+        ConsentStateAsync(Guid tenantId, TenantRate rate, DateTime now,
+            CancellationToken ct)
+    {
+        var branchRates = await BranchRatesAsync(tenantId, now, ct);
+        var snapshot = CommissionTrialSnapshot.BranchRatesSnapshot(branchRates);
+        var consents = await ConsentsAsync(tenantId, ct);
+        var recorded = consents.Any(x =>
+            CommissionTrialSnapshot.ConsentMatches(
+                x, rate.RatePercent, rate.Source, snapshot));
+        var consent = consents.FirstOrDefault();
+        var episodes = await _db.Subscriptions.AsNoTracking()
+            .Where(x => x.TenantId == tenantId).ToListAsync(ct);
+        var episode = CommissionStatementCore.CoveringEpisode(episodes, now)
+            ?? CommissionStatementCore.LatestEpisode(episodes);
+        return (recorded,
+            consent is not null && !recorded,
+            episode?.Status == SubscriptionStatus.Trialing);
+    }
+
+    public async Task<SubscriptionResult<TenantCommissionDisclosureDto>>
+        GetDisclosureAsync(CancellationToken ct = default)
+    {
+        var (tenantId, denied) =
+            await GuardAsync<TenantCommissionDisclosureDto>(ct);
+        if (denied is not null) return denied;
+        var (rate, mode, episode, branchRates) =
+            await DisclosureContextAsync(tenantId, ct);
+        var snapshot = CommissionTrialSnapshot.BranchRatesSnapshot(branchRates);
+        var consents = await ConsentsAsync(tenantId, ct);
+        var matching = consents.FirstOrDefault(x =>
+            CommissionTrialSnapshot.ConsentMatches(
+                x, rate.RatePercent, rate.Source, snapshot));
+        var consent = matching ?? consents.FirstOrDefault();
+        var recorded = matching is not null;
+        return SubscriptionResult<TenantCommissionDisclosureDto>.Success(
+            new TenantCommissionDisclosureDto(
+                rate.RatePercent, rate.Source,
+                CommissionTrialSnapshot.DisclosureText(
+                    rate.RatePercent, rate.Source, branchRates),
+                CommissionCalc.DisclosureVersion,
+                recorded, recorded ? consent?.CreatedAtUtc : null, mode,
+                episode?.Status == SubscriptionStatus.Trialing,
+                BranchRates: branchRates.Select(x =>
+                    new CommissionBranchRateDto(x.BranchId, null,
+                        x.RatePercent)).ToList(),
+                NeedsReacknowledgement: consent is not null && !recorded,
+                ConsentRatePercent: consent?.RatePercent,
+                ConsentRateSource: consent?.RateSource,
+                HasAnyConsent: consent is not null));
+    }
+
+    public async Task<SubscriptionResult<CommissionDisclosureDto>>
+        RecordDisclosureAsync(RecordCommissionDisclosureRequest request,
+            CancellationToken ct = default)
+    {
+        var (tenantId, denied) =
+            await GuardAsync<CommissionDisclosureDto>(ct);
+        if (denied is not null) return denied;
+        // Enablement is reserved vocabulary with no caller by
+        // design (explicit scope): a platform act can never
+        // consent for the merchant.
+        if (request is null || request.Kind is not (
+                CommissionDisclosureKinds.TrialStart
+                or CommissionDisclosureKinds.MerchantAcknowledgement))
+            return SubscriptionResult<CommissionDisclosureDto>.Fail(
+                "subscription.validation",
+                "Disclosure kind must be TrialStart or MerchantAcknowledgement.");
+        var (rate, mode, episode, branchRates) =
+            await DisclosureContextAsync(tenantId, ct);
+        var snapshot = CommissionTrialSnapshot.BranchRatesSnapshot(branchRates);
+        var existing = await ExistingConsentAsync(
+            tenantId, request.Kind, rate, snapshot, episode, ct);
+        if (existing is not null)
+            return SubscriptionResult<CommissionDisclosureDto>.Success(
+                ToDisclosureDto(existing));
+        var row = new CommissionDisclosure
+        {
+            Id = Guid.NewGuid(),
+            TenantId = tenantId,
+            SubscriptionId = episode?.Id,
+            Kind = request.Kind,
+            DisclosureVersion = CommissionCalc.DisclosureVersion,
+            RatePercent = rate.RatePercent,
+            RateSource = rate.Source,
+            EnablementMode = mode,
+            DisclosureText = CommissionTrialSnapshot.DisclosureText(
+                rate.RatePercent, rate.Source, branchRates),
+            BranchRatesSnapshot = snapshot,
+            ActorId = ActorId,
+            CreatedAtUtc = UtcNow,
+        };
+        _db.CommissionDisclosures.Add(row);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException)
+        {
+            // Unique consent index arbitrated a concurrent replay:
+            // return the standing record, never a duplicate/error.
+            _db.ChangeTracker.Clear();
+            var winner = await ExistingConsentAsync(
+                tenantId, request.Kind, rate, snapshot, episode, ct);
+            if (winner is null) throw;
+            return SubscriptionResult<CommissionDisclosureDto>.Success(
+                ToDisclosureDto(winner));
+        }
+        return SubscriptionResult<CommissionDisclosureDto>.Success(
+            ToDisclosureDto(row));
+    }
+
+    private async Task<CommissionDisclosure?> ExistingConsentAsync(
+        Guid tenantId, string kind, TenantRate rate, string snapshot,
+        TenantSubscription? episode, CancellationToken ct)
+        => await _db.CommissionDisclosures.AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Kind == kind
+                && x.DisclosureVersion == CommissionCalc.DisclosureVersion
+                && x.RatePercent == rate.RatePercent
+                && x.RateSource == rate.Source
+                && x.BranchRatesSnapshot == snapshot
+                && x.SubscriptionId == (episode == null ? null : episode.Id))
+            .OrderByDescending(x => x.CreatedAtUtc)
+            .FirstOrDefaultAsync(ct);
+
+    private async Task<(TenantRate Rate, string Mode,
+        TenantSubscription? Episode,
+        List<(Guid BranchId, decimal RatePercent)> BranchRates)>
+        DisclosureContextAsync(Guid tenantId, CancellationToken ct)
+    {
+        var now = UtcNow;
+        var rate = await ResolveRateAsync(tenantId, branchId: null, now, ct);
+        var branchRates = await BranchRatesAsync(tenantId, now, ct);
+        var openInterval = await _db.CommissionEnablements.AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.ToUtc == null)
+            .OrderByDescending(x => x.FromUtc)
+            .FirstOrDefaultAsync(ct);
+        var mode = openInterval?.Mode switch
+        {
+            CommissionEnablementModes.Live => CommissionEnablementModes.Live,
+            CommissionEnablementModes.Shadow => "ShadowHidden",
+            _ => CommissionEnablementModes.None,
+        };
+        var episodes = await _db.Subscriptions.AsNoTracking()
+            .Where(x => x.TenantId == tenantId).ToListAsync(ct);
+        var episode = CommissionStatementCore.CoveringEpisode(episodes, now)
+            ?? CommissionStatementCore.LatestEpisode(episodes);
+        return (rate, mode, episode, branchRates);
+    }
+
+    private static CommissionDisclosureDto ToDisclosureDto(
+        CommissionDisclosure x) => new(
+        x.Id, x.TenantId, x.SubscriptionId, x.Kind, x.DisclosureVersion,
+        x.RatePercent, x.RateSource, x.EnablementMode, x.DisclosureText,
+        x.ActorId, x.CreatedAtUtc, x.BranchRatesSnapshot);
 
     // ------------------------------------------------------------------
     // Balances (filtered-set twins of the §8.5 formulas)

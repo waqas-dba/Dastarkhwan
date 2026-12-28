@@ -485,7 +485,9 @@ internal static class CommissionStatementCore
         x.OverpaymentCreditApplied, x.CreditEarned, x.AmountDueAtIssue,
         x.AccrualCount, x.AdjustmentCount, x.OpenExceptionCountAtIssue,
         x.Status, x.IssuanceState, x.InvoiceId, x.DueAtUtc,
-        x.IssuedAtUtc, x.CreatedBy);
+        x.IssuedAtUtc, x.CreatedBy, null,
+        x.TrialGrossCommission, x.NonTrialGrossCommission,
+        x.StatementNumber);
 
     internal static IReadOnlyList<CommissionStatementBandDto> Bands(
         IEnumerable<CommissionAccrual> accruals)

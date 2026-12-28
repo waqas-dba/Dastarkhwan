@@ -650,7 +650,10 @@ public sealed class CommissionBillingService : ICommissionBillingService
 
             var accrual = _core.CreateAccrual(facts!, exception.IsShadow,
                 exception.SubscriptionId, exception.PlanVersionId,
-                ratePercent, rateSource, rateId, now);
+                ratePercent, rateSource, rateId, now,
+                new CommissionTrialSnapshot.Snapshot(
+                    exception.SubscriptionStatusAtCompletion,
+                    exception.IsTrialAtCompletion));
             await _core.StageRefundDriveMarkerAsync(
                 accrual.TenantId, accrual.OrderId, now, token);
             CommissionAccrualCore.CloseException(exception, "Resolved", resolutionKind,

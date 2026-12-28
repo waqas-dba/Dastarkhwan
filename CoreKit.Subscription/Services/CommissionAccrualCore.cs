@@ -376,11 +376,17 @@ internal sealed class CommissionAccrualCore
             bool isShadow;
             Guid? subscriptionId;
             Guid? planVersionId;
+            // CT-02 (D-176): trial/status snapshot captured with the
+            // episode at first attempt, never re-derived later.
+            CommissionTrialSnapshot.Snapshot snapshot;
             if (exception is not null)
             {
                 isShadow = exception.IsShadow;
                 subscriptionId = exception.SubscriptionId;
                 planVersionId = exception.PlanVersionId;
+                snapshot = new CommissionTrialSnapshot.Snapshot(
+                    exception.SubscriptionStatusAtCompletion,
+                    exception.IsTrialAtCompletion);
             }
             else
             {
@@ -392,6 +398,7 @@ internal sealed class CommissionAccrualCore
                 var episode = await CoveringEpisodeAsync(facts.TenantId, completedAt, token);
                 subscriptionId = episode?.Id;
                 planVersionId = episode?.PlanVersionId;
+                snapshot = CommissionTrialSnapshot.Derive(episode, completedAt);
             }
 
             // Flag is a processing gate, never eligibility: off
@@ -408,7 +415,7 @@ internal sealed class CommissionAccrualCore
                     ? "CurrencyMismatch" : "OrderFactsMissing";
                 var opened = exception is null;
                 var material = UpsertException(ref exception, facts, isShadow,
-                    subscriptionId, planVersionId, reason, now);
+                    subscriptionId, planVersionId, reason, now, snapshot);
                 if (opened && !isShadow)
                     await StageFirstOpenAlertAsync(facts.TenantId, exception!, subscriptionId, now, token);
                 return new WorkResult<CommissionProcessingResult>(
@@ -424,7 +431,7 @@ internal sealed class CommissionAccrualCore
             {
                 var opened = exception is null;
                 var material = UpsertException(ref exception, facts, isShadow,
-                    subscriptionId, planVersionId, "NoRateConfigured", now);
+                    subscriptionId, planVersionId, "NoRateConfigured", now, snapshot);
                 if (opened && !isShadow)
                     await StageFirstOpenAlertAsync(facts.TenantId, exception!, subscriptionId, now, token);
                 return new WorkResult<CommissionProcessingResult>(
@@ -435,7 +442,7 @@ internal sealed class CommissionAccrualCore
             }
 
             var created = CreateAccrual(facts, isShadow, subscriptionId, planVersionId,
-                resolution.RatePercent, resolution.Source, resolution.RateId, now);
+                resolution.RatePercent, resolution.Source, resolution.RateId, now, snapshot);
             await StageRefundDriveMarkerAsync(
                 created.TenantId, created.OrderId, now, token);
             if (exception is not null)
@@ -478,7 +485,8 @@ internal sealed class CommissionAccrualCore
     /// attempt (also save-guard enforced).</summary>
     private bool UpsertException(ref CommissionException? existing,
         CommissionOrderFacts facts, bool isShadow, Guid? subscriptionId, Guid? planVersionId,
-        string reason, DateTime now)
+        string reason, DateTime now,
+        CommissionTrialSnapshot.Snapshot? snapshot = null)
     {
         var opened = existing is null;
         if (existing is null)
@@ -492,6 +500,8 @@ internal sealed class CommissionAccrualCore
                 IsShadow = isShadow,
                 SubscriptionId = subscriptionId,
                 PlanVersionId = planVersionId,
+                SubscriptionStatusAtCompletion = snapshot?.Status,
+                IsTrialAtCompletion = snapshot?.IsTrial ?? false,
                 Status = "Open",
                 FirstSeenAtUtc = now,
                 AttemptCount = 0,
@@ -533,7 +543,8 @@ internal sealed class CommissionAccrualCore
 
     internal CommissionAccrual CreateAccrual(CommissionOrderFacts facts, bool isShadow,
         Guid? subscriptionId, Guid? planVersionId, decimal ratePercent, string rateSource,
-        Guid? rateId, DateTime now)
+        Guid? rateId, DateTime now,
+        CommissionTrialSnapshot.Snapshot? snapshot = null)
     {
         var accrual = new CommissionAccrual
         {
@@ -556,6 +567,9 @@ internal sealed class CommissionAccrualCore
             CompletedAtUtc = facts.CompletedAtUtc!.Value,
             AccruedAtUtc = now,
             IsShadow = isShadow,
+            SubscriptionStatusAtCompletion = snapshot?.Status,
+            IsTrialAtCompletion = snapshot?.IsTrial ?? false,
+            CalcVersion = CommissionCalc.CurrentVersion,
         };
         _db.CommissionAccruals.Add(accrual);
         // BILL-06 durable re-drive: the caller stages the
@@ -710,7 +724,8 @@ internal sealed class CommissionAccrualCore
         x.Id, x.TenantId, x.StoreId, x.BranchId, x.OrderId, x.OrderNumber, x.Channel,
         x.OrderType, x.SubscriptionId, x.PlanVersionId, x.OrderTotal, x.Currency,
         x.RatePercent, x.RateSource, x.RateId, x.CommissionAmount, x.CompletedAtUtc,
-        x.AccruedAtUtc, x.IsShadow, x.StatementId, x.StatementedAtUtc);
+        x.AccruedAtUtc, x.IsShadow, x.StatementId, x.StatementedAtUtc,
+        x.SubscriptionStatusAtCompletion, x.IsTrialAtCompletion, x.CalcVersion);
 
     internal static CommissionExceptionDto ToDto(CommissionException x) => new(
         x.Id, x.TenantId, x.BranchId, x.StoreId, x.OrderId, x.OrderNumber, x.Channel,

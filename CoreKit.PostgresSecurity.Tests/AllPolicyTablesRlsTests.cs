@@ -9,7 +9,7 @@ namespace CoreKit.PostgresSecurity.Tests;
 
 /// <summary>
 /// Lane B assurance (2026-12-22): machine inventory of every policied
-/// table (104) across the twelve module schemas, with executed CRUD
+/// table (105) across the twelve module schemas, with executed CRUD
 /// probes as the restricted runtime role for each one — tenant A
 /// positive, tenant B negative (and vice versa), no context, unknown
 /// tenant guid, and malformed tenant GUC — plus platform/system legs.
@@ -103,8 +103,10 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         // (BILL-05 split policies) + 5 BILL-06 commission tables
         // (statements/tenant states/credits/applications split
         // policies, refund drives system-only) + SUB_Agreements
-        // (J-09 split policies).
-        Assert.Equal(104, policied.Count); // +SUB_DefaultPlan +SUB_DefaultPlanChanges (D-175)
+        // (J-09 split policies) + SUB_CommissionDisclosures
+        // (CT-03 split policies) + SUB_DefaultPlan +
+        // SUB_DefaultPlanChanges (DP, split policies).
+        Assert.Equal(105, policied.Count);
         Assert.Equal(new[]
         {
             "identity.Identity_AccountDeletionRequests",
@@ -162,9 +164,9 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         }
 
         Assert.True(_failures.Count == 0,
-            $"{_failures.Count} all-policy-table RLS failure(s); seeded {seededTables}/104:\n"
+            $"{_failures.Count} all-policy-table RLS failure(s); seeded {seededTables}/105:\n"
             + string.Join("\n", _failures));
-        Assert.Equal(104 - SeedGapAllowlist.Count, seededTables);
+        Assert.Equal(105 - SeedGapAllowlist.Count, seededTables);
     }
 
     // ------------------------------------------------------------------
@@ -649,8 +651,12 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
             if (name is "GrossCommission" or "ReversalTotal"
                 or "ManualAdjustmentNet" or "PreCreditNetAmount"
                 or "CommissionCreditApplied" or "OverpaymentCreditApplied"
-                or "CreditEarned" or "AmountDueAtIssue")
+                or "CreditEarned" or "AmountDueAtIssue"
+                or "TrialGrossCommission" or "NonTrialGrossCommission")
                 return 0m;
+            // CT-08: unique-where-set number nulls so probes are
+            // decided by RLS, not the number unique.
+            if (name == "StatementNumber") return null;
         }
         // BILL-06 SUB_CommissionCredits: the only source kind;
         // SourceStatementId nulls as a composite pointer leg
@@ -691,6 +697,19 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         // tenant-context inserts still meet the WITH CHECK first).
         if (table.Name == "SUB_DefaultPlan" && name == "Id")
             return 1;
+        // CT-03 SUB_CommissionDisclosures (D-176): synthesize a
+        // TrialStart consent at a real rate/version so kind/rate/
+        // version checks pass and RLS alone decides probes.
+        // SubscriptionId nulls (composite pointer leg).
+        if (table.Name == "SUB_CommissionDisclosures")
+        {
+            if (name == "Kind") return "TrialStart";
+            if (name == "DisclosureVersion") return 1;
+            if (name == "RatePercent") return 3m;
+            if (name == "RateSource") return "Plan";
+            if (name == "EnablementMode") return "None";
+            if (name == "SubscriptionId") return null;
+        }
 
         // Check-constraint vocabulary first for text columns.
         if (IsText(column.Type))

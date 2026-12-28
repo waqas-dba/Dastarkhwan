@@ -46,10 +46,11 @@ public sealed class PlanCategoryRemovalTests : IDisposable
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
             new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
 
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest(
             "GROWTH", "Growth Plan", "For growing shops", PlanVisibility.Public,
             1, true, 1000m, 10000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("store.digital_menu", true) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true) })));
         Assert.True(created.IsSuccess, created.Failure?.Message);
         // T7: the supplied code is ignored; the code is generated from the name.
         Assert.Equal("GROWTH-PLAN", created.Value!.Code);
@@ -58,7 +59,7 @@ public sealed class PlanCategoryRemovalTests : IDisposable
         var updated = await _service.UpdateDraftAsync(created.Value.Id, new UpdateDraftPlanRequest(
             "Growth Plan Plus", null, PlanVisibility.Public,
             1, true, 1200m, 12000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("store.digital_menu", true) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true) })));
         Assert.True(updated.IsSuccess, updated.Failure?.Message);
         Assert.Equal("Growth Plan Plus", updated.Value!.Name);
         Assert.Equal(1200m, updated.Value.DraftVersion!.MonthlyPrice);

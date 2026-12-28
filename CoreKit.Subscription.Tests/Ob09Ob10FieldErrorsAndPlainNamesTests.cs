@@ -132,14 +132,17 @@ public sealed class Ob09Ob10FieldErrorsAndPlainNamesTests : IDisposable
                 EntitlementType.Numeric, Unit: null, UnlimitedAllowed: true)))).IsSuccess);
     }
 
-    private Task<SubscriptionResult<PlanDto>> CreatePlanAsync(string code)
-        => _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
+    private async Task<SubscriptionResult<PlanDto>> CreatePlanAsync(string code)
+    {
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
+        return await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
             PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[]
+            PlanFixture.Complete(new[]
             {
                 new EntitlementInput("store.digital_menu", true),
                 new EntitlementInput("store.max_branches", NumericValue: 3),
-            }));
+            })));
+    }
 
     private sealed class TestTenant : ICurrentTenant
     {

@@ -792,7 +792,9 @@ public sealed class CommissionRateTests : IDisposable
         var both = PlanService(SubscriptionPermissionNames.PlatformManage,
             SubscriptionPermissionNames.PlatformCommissionManage);
         var subscriptionsOnly = PlanService(SubscriptionPermissionNames.PlatformManage);
-        var created = await both.CreatePlanAsync(PlanRequest(3m));
+        await PlanFixture.EnsureRegistryFeaturesAsync(both);
+        var created = await both.CreatePlanAsync(
+            PlanRequest(3m) with { Entitlements = PlanFixture.Complete() });
         var planId = created.Value!.Id;
 
         // Publish with subscriptions key only, even though the draft
@@ -813,7 +815,8 @@ public sealed class CommissionRateTests : IDisposable
         var nextDraft = await subscriptionsOnly.CreateNextDraftAsync(planId);
         Assert.True(nextDraft.IsSuccess, nextDraft.Failure?.Message);
         Assert.Equal(3m, nextDraft.Value!.DraftVersion!.CommissionRatePercent);
-        var edited = await both.UpdateDraftAsync(planId, DraftRequest(1m));
+        var edited = await both.UpdateDraftAsync(planId,
+            DraftRequest(1m) with { Entitlements = PlanFixture.Complete() });
         Assert.True(edited.IsSuccess, edited.Failure?.Message);
 
         publicPlans = await subscriptionsOnly.ListPlansAsync(false, 1, 10);

@@ -496,9 +496,12 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_employees_per_branch", 11));
         Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_employees_per_branch", -1));
 
-        // A real feature the plan does not configure is unconfigured, not zero-with-room.
+        // J-07: a published plan states every key explicitly, so the
+        // branch limit here is a stated 0 — configured, and still
+        // zero-with-no-room (fails closed at any usage).
         var unconfigured = await _entitlements.GetEntitlementAsync(_tenant.Id.Value, "store.max_branches");
-        Assert.False(unconfigured.Configured);
+        Assert.True(unconfigured.Configured);
+        Assert.Equal(0m, unconfigured.NumericValue);
         Assert.False(await _entitlements.IsWithinLimitAsync(_tenant.Id.Value, "store.max_branches", 0));
 
         // An unknown key and a boolean feature are not numeric limits either.
@@ -516,13 +519,14 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
             new FeatureInput("store.max_branches", "Branch limit", null, EntitlementType.Numeric, "branches", UnlimitedAllowed: true)))).IsSuccess);
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest("BRANCHES", "Plan BRANCHES", null,
             PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[]
+            PlanFixture.Complete(new[]
             {
                 new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10),
                 new EntitlementInput("store.max_branches", NumericValue: 2)
-            }));
+            })));
         Assert.True(created.IsSuccess);
         var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);
@@ -2125,11 +2129,12 @@ public sealed class SubscriptionServiceTests : IDisposable
     // grace days, effective immediately, and returns the new version's id (D-042 tests).
     private async Task<Guid> PublishNewVersionAsync(Guid planId, decimal price, int graceDays, decimal staffLimit = 10)
     {
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var draft = await _service.CreateNextDraftAsync(planId);
         Assert.True(draft.IsSuccess);
         var updated = await _service.UpdateDraftAsync(planId, new UpdateDraftPlanRequest(
             "Updated plan", null, PlanVisibility.Public, 1, false, price, price * 10,
-            "PKR", 0, graceDays, new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: staffLimit) }));
+            "PKR", 0, graceDays, PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: staffLimit) })));
         Assert.True(updated.IsSuccess);
         var published = await _service.PublishAsync(planId, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);
@@ -2144,16 +2149,17 @@ public sealed class SubscriptionServiceTests : IDisposable
 
     private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code, int trialDays, decimal monthlyPrice = 1000m)
     {
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, PlanVisibility.Public,
             1, false, monthlyPrice, monthlyPrice * 10, "PKR", trialDays, 3,
-            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) })));
         if (!created.IsSuccess) return created;
         return await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
     }
 
     private static UpdateDraftPlanRequest DraftRequest(decimal price)
         => new("Updated plan", null, PlanVisibility.Public, 1, false, price, price * 10,
-            "PKR", 5, 3, new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) });
+            "PKR", 5, 3, PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
 
     private sealed class TestTenant : ICurrentTenant
     {

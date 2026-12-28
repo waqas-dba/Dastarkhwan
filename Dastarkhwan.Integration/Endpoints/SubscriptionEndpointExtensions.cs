@@ -33,6 +33,10 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/current", async (ISubscriptionService service, ITenantService tenants, CancellationToken ct) =>
             ToHttp(await TenantNameEnricher.EnrichCurrentAsync(await service.GetCurrentAsync(ct), tenants, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
+        // J-09: the tenant's own active agreement (no tenant id in route).
+        group.MapGet("/agreement", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetMyAgreementAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
         group.MapGet("/invoices", async (int? page, int? pageSize, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListTenantInvoicesAsync(page ?? 1, pageSize ?? 20, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
@@ -154,6 +158,11 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/plans/{planId:guid}/versions", async (Guid planId, ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListPlanVersionsAsync(planId, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // J-07: how many current shops are pinned to each published
+        // version (they move at renewal/override, not on publish).
+        group.MapGet("/plans/{planId:guid}/pinned-counts", async (Guid planId, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.ListPlanPinnedCountsAsync(planId, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPost("/plans", async (CreatePlanRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.CreatePlanAsync(request, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
@@ -216,7 +225,23 @@ public static class SubscriptionEndpointExtensions
         group.MapPost("/{tenantId:guid}/assign", async (Guid tenantId, CustomSubscriptionAgreementRequest request,
             ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.AssignAsync(new AssignSubscriptionRequest(tenantId, request.PlanVersionId, request.BillingCycle,
-                request.StartsAtUtc, request.TrialDays, request.AgreedPrice, request.Reason, request.Overrides), ct)))
+                request.StartsAtUtc, request.TrialDays, request.AgreedPrice, request.Reason, request.Overrides,
+                request.AgreementTerms, request.AgreementValidUntilUtc, request.AgreementRenewalBehaviour), ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // J-09 Commercial Terms: explicit agreement record per tenant.
+        group.MapGet("/{tenantId:guid}/agreement", async (Guid tenantId, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetAgreementAsync(tenantId, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapGet("/{tenantId:guid}/agreement/history", async (Guid tenantId, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.ListAgreementHistoryAsync(tenantId, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/{tenantId:guid}/agreement", async (Guid tenantId, RecordAgreementRequest request,
+            ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.RecordAgreementAsync(tenantId, request, ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPost("/{tenantId:guid}/agreement/end", async (Guid tenantId, EndAgreementRequest request,
+            ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.EndAgreementAsync(tenantId, request, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPut("/{tenantId:guid}/overrides", async (Guid tenantId, SetSubscriptionOverridesRequest request,
             ISubscriptionService service, CancellationToken ct) =>

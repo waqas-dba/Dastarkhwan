@@ -63,9 +63,10 @@ public sealed class StoreEntitlementFreshnessTests : IDisposable
         // assignment is Active immediately, granting a branch limit of 2.
         Assert.True((await _subscriptions.CreateFeatureAsync(new CreateFeatureRequest(
             new FeatureInput(StoreFeatureKeys.MaxBranches, "Max branches", null, EntitlementType.Numeric, "branches")))).IsSuccess);
+        await PlanFixture.EnsureRegistryFeaturesAsync(_subscriptions);
         var created = await _subscriptions.CreatePlanAsync(new CreatePlanRequest("FRESH", "Freshness plan", null,
             PlanVisibility.Public, 1, false, 0m, 0m, "PKR", 0, 3,
-            new[] { new EntitlementInput(StoreFeatureKeys.MaxBranches, NumericValue: 2) }));
+            PlanFixture.Complete(new[] { new EntitlementInput(StoreFeatureKeys.MaxBranches, NumericValue: 2) })));
         Assert.True(created.IsSuccess);
         var published = await _subscriptions.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);

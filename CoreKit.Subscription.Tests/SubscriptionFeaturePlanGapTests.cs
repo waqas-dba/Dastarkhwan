@@ -238,12 +238,13 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
             new FeatureInput("ordering.takeaway", "Takeaway", null, EntitlementType.Boolean)))).IsSuccess);
         var plan = await _service.CreatePlanAsync(PlanRequest("BASE", Array.Empty<EntitlementInput>()));
         Assert.True(plan.IsSuccess);
-        var published = await _service.PublishAsync(plan.Value!.Id,
-            new PublishPlanRequest(_time.Now.UtcDateTime));
-        Assert.True(published.IsSuccess);
+        // J-07: a newly published plan states every key, so an
+        // override-only reference can only be legacy data — seed the
+        // published version directly, as pre-completeness rows stand.
+        var versionId = await PublishLegacyVersionDirectlyAsync(plan.Value!.Id);
         var tenantId = Guid.NewGuid();
         var assigned = await _service.AssignAsync(new AssignSubscriptionRequest(
-            tenantId, published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly,
+            tenantId, versionId, BillingCycle.Monthly,
             Overrides: new[] { new EntitlementInput("ordering.takeaway", true) }));
         Assert.True(assigned.IsSuccess);
 
@@ -300,8 +301,9 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
         Assert.False(publishZero.IsSuccess);
         Assert.Equal("subscription.mandatory_feature_missing", publishZero.Failure!.Code);
 
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var goodPlan = await _service.CreatePlanAsync(PlanRequest("GOOD",
-            new[] { new EntitlementInput("store.max_branches", NumericValue: 2) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.max_branches", NumericValue: 2) })));
         Assert.True(goodPlan.IsSuccess);
         var published = await _service.PublishAsync(goodPlan.Value!.Id,
             new PublishPlanRequest(_time.Now.UtcDateTime));
@@ -405,10 +407,9 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
         SeedFeature("store.max_branches", EntitlementType.Boolean);
         var plan = await _service.CreatePlanAsync(PlanRequest("BASE", Array.Empty<EntitlementInput>()));
         Assert.True(plan.IsSuccess);
-        var published = await _service.PublishAsync(plan.Value!.Id,
-            new PublishPlanRequest(_time.Now.UtcDateTime));
-        Assert.True(published.IsSuccess);
-        var versionId = published.Value!.PublishedVersionId!.Value;
+        // Legacy published version seeded directly (see above): this
+        // catalogue could never publish complete values today.
+        var versionId = await PublishLegacyVersionDirectlyAsync(plan.Value!.Id);
 
         var customAssign = await _service.AssignAsync(new AssignSubscriptionRequest(
             Guid.NewGuid(), versionId, BillingCycle.Monthly,
@@ -481,8 +482,9 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
         Assert.Equal("subscription.invalid_entitlement", fractional.Failure!.Code);
         Assert.Contains("whole number", fractional.Failure.Message);
 
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var plan = await _service.CreatePlanAsync(PlanRequest("WHOLE",
-            new[] { new EntitlementInput("store.max_branches", NumericValue: 2) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.max_branches", NumericValue: 2) })));
         Assert.True(plan.IsSuccess);
         var unlimited = await _service.CreatePlanAsync(PlanRequest("UNLIMITED",
             new[] { new EntitlementInput("store.max_branches", Unlimited: true) }));
@@ -516,6 +518,23 @@ public sealed class SubscriptionFeaturePlanGapTests : IDisposable
     private static CreatePlanRequest PlanRequest(string code, IReadOnlyList<EntitlementInput> entitlements)
         => new(null, code, null, PlanVisibility.Public, 1, false,
             1000m, 10000m, "PKR", 0, 3, entitlements);
+
+    // Flips a draft plan/version to Published directly — the state
+    // pre-J-07-completeness data stands in, for fixtures whose subject
+    // is legacy rows a complete publish can no longer produce.
+    private async Task<Guid> PublishLegacyVersionDirectlyAsync(Guid planId)
+    {
+        _db.ChangeTracker.Clear();
+        var stored = await _db.Plans.Include(x => x.Versions).SingleAsync(x => x.Id == planId);
+        stored.Status = PlanStatus.Published;
+        var version = stored.Versions.Single();
+        version.Status = PlanStatus.Published;
+        version.EffectiveAtUtc = _time.Now.UtcDateTime;
+        version.PublishedAtUtc = _time.Now.UtcDateTime;
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+        return version.Id;
+    }
 
     // Direct catalogue seed for legacy rows the service now refuses to
     // create (custom keys, wrong-kind known keys).

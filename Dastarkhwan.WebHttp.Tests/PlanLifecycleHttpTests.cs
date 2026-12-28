@@ -65,6 +65,8 @@ public sealed class PlanLifecycleHttpTests : IAsyncLifetime
             });
         Assert.True(status == HttpStatusCode.OK, $"create numeric feature: {(int)status} {body}");
 
+        await _fx.SeedRegistryFeaturesAsync();
+
         // Create plan — the exact UI payload; lands as draft version 1.
         (status, body) = await _fx.SendAsync(HttpMethod.Post, "/platform/subscriptions/plans", _platformToken,
             PlanBody(monthlyPrice: 2999m));
@@ -128,11 +130,9 @@ public sealed class PlanLifecycleHttpTests : IAsyncLifetime
                 currency = "PKR",
                 trialDays = 14,
                 gracePeriodDays = 7,
-                entitlements = new object[]
-                {
-                    new { featureKey = "ordering.delivery", booleanValue = true, unlimited = false },
-                    new { featureKey = "store.max_branches", numericValue = 5m, unlimited = false },
-                },
+                entitlements = PlanFixtureHttp.Complete(
+                    ("ordering.delivery", true, null),
+                    ("store.max_branches", null, 5m)),
             });
         Assert.True(status == HttpStatusCode.OK, $"update draft: {(int)status} {body}");
 
@@ -213,11 +213,9 @@ public sealed class PlanLifecycleHttpTests : IAsyncLifetime
         currency = "PKR",
         trialDays = 14,
         gracePeriodDays = 7,
-        entitlements = new object[]
-        {
-            new { featureKey = "ordering.delivery", booleanValue = true, unlimited = false },
-            new { featureKey = "store.max_branches", numericValue = 3m, unlimited = false },
-        },
+        entitlements = PlanFixtureHttp.Complete(
+            ("ordering.delivery", true, null),
+            ("store.max_branches", null, 3m)),
     };
 
     private async Task<string> LoginPlatformAdminAsync()

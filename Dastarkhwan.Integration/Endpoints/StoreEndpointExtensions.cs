@@ -32,6 +32,12 @@ public static class StoreEndpointExtensions
         group.MapPost("/", async (CreateStoreRequest request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.CreateStoreAsync(request, ct)))
             .RequireAuthorization().RequireVerifiedEmail().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // J-02: resumable onboarding — store + main branch exactly once.
+        // Same onboarding-write discipline as store creation above.
+        group.MapPost("/onboarding/ensure-store-with-main-branch",
+            async (EnsureStoreWithMainBranchRequest request, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.EnsureStoreWithMainBranchAsync(request, ct)))
+            .RequireAuthorization().RequireVerifiedEmail().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/", async (IStoreService service, CancellationToken ct) =>
             ToHttp(await service.GetCurrentStoreAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");

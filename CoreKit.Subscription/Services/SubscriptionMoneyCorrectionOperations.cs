@@ -336,22 +336,29 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
             && subscription.CurrentPeriodEndsAtUtc is { } periodEnd && invoice.PeriodStartUtc >= periodEnd)
         {
             var newest = await NewestPublishedVersionAsync(subscription.PlanId, ct, allowPausedPlan: true);
-            if (newest is not null && newest.Id != subscription.PlanVersionId)
+            if (newest is not null)
             {
-                var customAgreement = await IsCustomAgreementAsync(subscription, ct);
-                var expectedTotal = customAgreement ? subscription.AgreedPrice : PriceFor(newest, subscription.BillingCycle);
+                // Fix cycle 1 (P1-1): shared renewal-price determination,
+                // checked even when the version does not move (see the
+                // settlement twin in SubscriptionPaymentOperations).
+                var (expectedTotal, expectedCurrency, _) =
+                    await ResolveRenewalPriceAsync(subscription, newest, ct);
                 // ENT same-plan re-snapshot guard (lifecycle twin).
-                var resnapshotBlock = invoice.Total == expectedTotal
+                var resnapshotBlock = newest.Id != subscription.PlanVersionId
+                        && invoice.Total == expectedTotal
                     ? await PendingDowngradeBlockAsync(subscription, newest.Id, ct) : null;
                 if (resnapshotBlock is not null)
                     await AddAuditAsync(subscription.TenantId, "subscription.plan_change_blocked",
                         "subscription", subscription.Id, resnapshotBlock, ct);
                 else if (invoice.Total == expectedTotal)
                 {
-                    subscription.PlanVersionId = newest.Id; subscription.PlanId = newest.PlanId;
-                    subscription.PlanVersionNumber = newest.VersionNumber; subscription.PlanNameSnapshot = newest.Name;
-                    subscription.GracePeriodDays = newest.GracePeriodDays;
-                    if (!customAgreement) { subscription.AgreedPrice = invoice.Total; subscription.Currency = newest.Currency; }
+                    if (newest.Id != subscription.PlanVersionId)
+                    {
+                        subscription.PlanVersionId = newest.Id; subscription.PlanId = newest.PlanId;
+                        subscription.PlanVersionNumber = newest.VersionNumber; subscription.PlanNameSnapshot = newest.Name;
+                        subscription.GracePeriodDays = newest.GracePeriodDays;
+                    }
+                    subscription.AgreedPrice = expectedTotal; subscription.Currency = expectedCurrency;
                 }
             }
         }

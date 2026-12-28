@@ -25,7 +25,14 @@ public sealed partial class SubscriptionService : ITenantDataPurge
             .AnyAsync(x => x.TenantId == tenantId, ct)
             || await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.TenantId == tenantId, ct);
         if (!hasBilling)
+        {
+            // J-09 agreements are commercial history retained WITH billing
+            // history; with none, they go with the subscription row they
+            // restrict (FK Restrict would otherwise block the delete).
+            await _db.Agreements.IgnoreQueryFilters()
+                .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
             await _db.Subscriptions.IgnoreQueryFilters()
                 .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        }
     }
 }

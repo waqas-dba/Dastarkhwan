@@ -798,6 +798,32 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // never silently stranded; owner must reduce usage first. Usage port
     // absent/unanswerable fails closed only when target actually reduces a
     // usage-bearing key relative to current effective values.
+    /// <summary>J-08 (H-18): losses the downgrade block does not block —
+    /// deals, advanced reports and phone alerts grandfather existing
+    /// data but stop new creation/reporting/alerting. Naming them at
+    /// scheduling time (response + audit) replaces the silent surprise
+    /// at renewal. Plain words, no feature keys.</summary>
+    // P2 (fix cycle 1): an override edit is not a new plan, so its
+    // loss wording must not say "the new plan" — overrideChange
+    // switches the subject to the settings change itself.
+    private static IReadOnlyList<string> EntitlementLossWarnings(
+        IReadOnlyDictionary<string, EntitlementInput> current,
+        IReadOnlyDictionary<string, EntitlementInput> target,
+        bool overrideChange = false)
+    {
+        bool Lost(string key) => current.TryGetValue(key, out var cur) && cur.BooleanValue == true
+            && (!target.TryGetValue(key, out var next) || next.BooleanValue != true);
+        var subject = overrideChange ? "with these settings" : "in the new plan";
+        var warnings = new List<string>();
+        if (Lost(KnownEntitlementKeys.CatalogDeals))
+            warnings.Add($"Deals are not included {subject}: deals you already made keep working, but you will not be able to create new deals.");
+        if (Lost(KnownEntitlementKeys.ReportsAdvanced))
+            warnings.Add($"Advanced reports are not included {subject}: the basic sales summary and exporting your orders stay available.");
+        if (Lost(KnownEntitlementKeys.NotificationsPushAlerts))
+            warnings.Add($"Phone alerts are not included {subject}: alerts inside the app keep working, but new-order alerts will not reach your phone.");
+        return warnings;
+    }
+
     private async Task<string?> DowngradeBlockAsync(Guid tenantId,
         IReadOnlyDictionary<string, EntitlementInput> current,
         IReadOnlyDictionary<string, EntitlementInput> target, CancellationToken ct)

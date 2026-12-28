@@ -161,6 +161,13 @@ public sealed record UpdateFeatureRequest(string Name, string? Description, stri
     // for a known key, the registry kind) or the edit is refused with
     // subscription.feature_kind_mismatch. Kind itself never changes.
     EntitlementType? Type = null);
+/// <summary>J-07 publish completeness: publishing requires an explicit
+/// value (on/off, a count, or unlimited) for every registry entitlement
+/// key, so a buyer never hits a fail-closed refusal for a key the plan
+/// simply never mentioned. There is no acknowledgement bypass: a
+/// partial plan — private arrangements included — cannot publish until
+/// every key carries an explicit value (explicit off/0 is complete),
+/// and the refusal names every missing key.</summary>
 public sealed record PublishPlanRequest(DateTime EffectiveAtUtc);
 public sealed record PlanDto(Guid Id, string Code, string Name, string? Description, PlanVisibility Visibility,
     PlanStatus Status, int DisplayOrder, bool Recommended, Guid? PublishedVersionId, int? PublishedVersionNumber,
@@ -299,6 +306,16 @@ public static class KnownEntitlementKeys
         return key is not null && ByKey.TryGetValue(key.Trim().ToLowerInvariant(), out known!);
     }
 }
+/// <summary>J-07 pinned-version counts (H-01): how many CURRENT
+/// subscriptions (Pending/Trialing/Active/PastDue/Suspended) are pinned
+/// to each published version of a plan. Publishing a new version does
+/// not move pinned shops — they move at renewal or by override — so the
+/// platform admin needs this count before assuming an edit reached
+/// anyone. Counts only; no tenant rows. IsCurrentEffective marks the
+/// newest published, already-effective version (the one new agreements
+/// and renewals resolve to).</summary>
+public sealed record PlanPinnedVersionCountDto(Guid PlanId, Guid PlanVersionId, int VersionNumber,
+    PlanStatus Status, DateTime? EffectiveAtUtc, bool IsCurrentEffective, int SubscriptionCount);
 public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, PlanStatus Status,
     decimal MonthlyPrice, decimal AnnualPrice, string Currency, int TrialDays, int GracePeriodDays,
     DateTime? EffectiveAtUtc, IReadOnlyList<EntitlementInput> Entitlements,
@@ -340,7 +357,14 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
     // grace end and the next lifecycle sweep.
     SubscriptionStatus? EffectiveStatus = null,
     // Plan & Bills follow-ups (2026-12-16, additive): see the summary above.
-    Guid? PendingPlanId = null, string? CancellationReason = null);
+    Guid? PendingPlanId = null, string? CancellationReason = null,
+    // J-08 (H-18): plain-words warnings when a scheduled change or
+    // override edit loses deals / advanced reports / phone alerts —
+    // losses the downgrade block deliberately does not block (existing
+    // deals keep working; only new creation/reporting/alerting stops),
+    // so the owner hears about them at scheduling time, not after.
+    // Populated on the scheduling response only; null elsewhere.
+    IReadOnlyList<string>? PlanChangeWarnings = null);
 // MVP-18 recorded default: trial is OPT-IN (D-146F no auto-trial);
 // an untouched choice never starts a trial.
 /// <summary>MVP-19: platform attention counts (pending/ageing payments,
@@ -511,10 +535,46 @@ public sealed record CommissionQueueCountsDto(
 public sealed record TenantPlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool StartTrial = false);
 public sealed record AssignSubscriptionRequest(Guid TenantId, Guid PlanVersionId, BillingCycle BillingCycle,
     DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,
-    IReadOnlyList<EntitlementInput>? Overrides = null);
+    IReadOnlyList<EntitlementInput>? Overrides = null,
+    // J-09 explicit agreement terms: supplying an AgreedPrice (even one
+    // equal to the catalogue price) or any of these fields records a
+    // SubscriptionAgreement row, so renewal behaviour is explicit
+    // instead of inferred from price inequality.
+    string? AgreementTerms = null, DateTime? AgreementValidUntilUtc = null,
+    AgreementRenewalBehaviour? AgreementRenewalBehaviour = null);
 public sealed record CustomSubscriptionAgreementRequest(Guid PlanVersionId, BillingCycle BillingCycle,
     DateTime? StartsAtUtc = null, int? TrialDays = null, decimal? AgreedPrice = null, string? Reason = null,
-    IReadOnlyList<EntitlementInput>? Overrides = null);
+    IReadOnlyList<EntitlementInput>? Overrides = null,
+    string? AgreementTerms = null, DateTime? AgreementValidUntilUtc = null,
+    AgreementRenewalBehaviour? AgreementRenewalBehaviour = null);
+
+/// <summary>J-09 (I-6/H-03): what happens to a negotiated price at
+/// renewal. KeepAgreedPrice: the agreed price survives renewal re-
+/// snapshot while the agreement is active and in validity — including
+/// when it equals the catalogue price today. FollowCatalogue: the
+/// agreement is recorded for audit/terms, but renewal reprices from
+/// the plan's current catalogue terms like any standard subscription.</summary>
+public enum AgreementRenewalBehaviour { KeepAgreedPrice, FollowCatalogue }
+public enum AgreementStatus { Active, Ended, Superseded }
+/// <summary>One explicit private agreement record. Terms is the plain
+/// wording agreed; validity bounds when KeepAgreedPrice applies
+/// (ValidUntilUtc null = until ended/superseded); history is retained
+/// (Ended/Superseded rows are never deleted) and every transition is
+/// audited with before/after facts.</summary>
+public sealed record SubscriptionAgreementDto(Guid Id, Guid TenantId, Guid SubscriptionId,
+    Guid PlanId, Guid PlanVersionId, decimal AgreedPrice, string Currency, BillingCycle BillingCycle,
+    string Terms, DateTime ValidFromUtc, DateTime? ValidUntilUtc,
+    AgreementRenewalBehaviour RenewalBehaviour, AgreementStatus Status,
+    Guid? CreatedBy, DateTime CreatedAtUtc, DateTime? EndedAtUtc, string? EndReason);
+/// <summary>Record (or replace) the explicit agreement for a tenant's
+/// current subscription. AgreedPrice null keeps the subscription's
+/// current price; a different price applies from the next invoice
+/// (already-issued invoices are untouched) and is audited before/after.
+/// Reason is required: this is a commercial-terms act.</summary>
+public sealed record RecordAgreementRequest(decimal? AgreedPrice, string Terms, string Reason,
+    DateTime? ValidFromUtc = null, DateTime? ValidUntilUtc = null,
+    AgreementRenewalBehaviour RenewalBehaviour = AgreementRenewalBehaviour.KeepAgreedPrice);
+public sealed record EndAgreementRequest(string Reason);
 public sealed record ChangePlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool AtNextRenewal = true, string? Reason = null);
 public sealed record CancelSubscriptionRequest(bool AtPeriodEnd = true, string? Reason = null);
 /// <summary>Review R3 (M-4): ForceDowngrade is the platform operator's
@@ -782,6 +842,13 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<IReadOnlyList<KnownEntitlementKeyDto>>> ListKnownEntitlementKeysAsync(CancellationToken ct = default)
         => Task.FromResult(SubscriptionResult<IReadOnlyList<KnownEntitlementKeyDto>>.Success(KnownEntitlementKeys.All));
     Task<IReadOnlyList<PlanVersionDto>> ListPlanVersionsAsync(Guid planId, CancellationToken ct = default);
+    /// <summary>J-07: pinned-version subscription counts for one plan
+    /// (platform-guarded in the service). Default body keeps fakes
+    /// compiling; SubscriptionService implements the grouped count.</summary>
+    Task<SubscriptionResult<IReadOnlyList<PlanPinnedVersionCountDto>>> ListPlanPinnedCountsAsync(
+        Guid planId, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<IReadOnlyList<PlanPinnedVersionCountDto>>.Fail(
+            "subscription.not_found", "Plan was not found.", 404));
     /// <summary>
     /// The plan's CURRENT version (D-058): the newest published, already-effective
     /// version of the plan — the one version that may start a new agreement — or
@@ -812,6 +879,25 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<bool>> DeleteFeatureAsync(string key, CancellationToken ct = default)
         => Task.FromResult(SubscriptionResult<bool>.Fail("subscription.not_found", "Feature was not found.", 404));
     Task<SubscriptionResult<SubscriptionSummaryDto>> AssignAsync(AssignSubscriptionRequest request, CancellationToken ct = default);
+    /// <summary>J-09 Commercial Terms: record/replace/end/read the
+    /// explicit agreement for one tenant. Platform-guarded; tenant
+    /// reads its own via ITenantSubscriptionService. Default bodies
+    /// keep fakes compiling.</summary>
+    Task<SubscriptionResult<SubscriptionAgreementDto>> RecordAgreementAsync(Guid tenantId,
+        RecordAgreementRequest request, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<SubscriptionAgreementDto>.Fail(
+            "subscription.not_found", "No current subscription was found.", 404));
+    Task<SubscriptionResult<SubscriptionAgreementDto>> EndAgreementAsync(Guid tenantId,
+        EndAgreementRequest request, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<SubscriptionAgreementDto>.Fail(
+            "subscription.agreement_not_found", "No active agreement was found.", 404));
+    Task<SubscriptionResult<SubscriptionAgreementDto?>> GetAgreementAsync(Guid tenantId,
+        CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<SubscriptionAgreementDto?>.Success(null));
+    Task<SubscriptionResult<IReadOnlyList<SubscriptionAgreementDto>>> ListAgreementHistoryAsync(
+        Guid tenantId, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<IReadOnlyList<SubscriptionAgreementDto>>.Success(
+            Array.Empty<SubscriptionAgreementDto>()));
     Task<SubscriptionResult<SubscriptionSummaryDto>> SetOverridesAsync(Guid tenantId, IReadOnlyList<EntitlementInput> overrides,
         ChangeSubscriptionRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> SuspendAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default);
@@ -883,6 +969,10 @@ public interface IPlatformSubscriptionService
 public interface ITenantSubscriptionService
 {
     Task<SubscriptionResult<SubscriptionSummaryDto>> GetCurrentAsync(CancellationToken ct = default);
+    /// <summary>J-09: the caller's own active agreement, or null. Own
+    /// tenant only — the route carries no tenant id.</summary>
+    Task<SubscriptionResult<SubscriptionAgreementDto?>> GetMyAgreementAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<SubscriptionAgreementDto?>.Success(null));
     Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default);
     /// <summary>Cancels the caller's scheduled (pending) plan change before it

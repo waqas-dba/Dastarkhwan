@@ -42,6 +42,17 @@ public sealed partial class SubscriptionService
         // The plan's default trial is granted once per tenant (SUB-02). An explicit TrialDays from
         // a platform operator is a deliberate, audited exception and is honoured as given (D-027).
         if (request.TrialDays is null && trialDays > 0 && await HasUsedTrialAsync(request.TenantId, ct, crossTenant: true)) trialDays = 0;
+        // J-09: explicit agreement terms are validated before anything
+        // is staged; an invalid validity window must not half-assign.
+        if (request.AgreementTerms is { Length: > 2000 })
+            return Fail<SubscriptionSummaryDto>("subscription.validation",
+                "Agreement terms must be at most 2000 characters.");
+        if (request.AgreementValidUntilUtc is { } agreementUntil
+            && agreementUntil.ToUniversalTime() <= startsAt)
+            return Fail<SubscriptionSummaryDto>("subscription.validation",
+                "The agreement end date must be after the subscription start date.");
+        if (request.AgreementRenewalBehaviour is { } behaviour && !Enum.IsDefined(behaviour))
+            return Fail<SubscriptionSummaryDto>("subscription.validation", "Renewal behaviour is invalid.");
         var row = NewSubscription(request.TenantId, version, request.BillingCycle, startsAt,
             request.AgreedPrice ?? PriceFor(version, request.BillingCycle), trialDays, request.Reason);
         var overrideError = await ApplyOverridesAsync(row, request.Overrides ?? Array.Empty<EntitlementInput>(), ct);
@@ -57,6 +68,20 @@ public sealed partial class SubscriptionService
             try
             {
                 _db.Subscriptions.Add(row);
+                // J-09: an explicitly stated price (even equal to the
+                // catalogue) or any explicit agreement field records the
+                // agreement row in the same transaction, so renewal
+                // behaviour never depends on price inference again.
+                if (request.AgreedPrice is not null || request.AgreementTerms is not null
+                    || request.AgreementValidUntilUtc is not null
+                    || request.AgreementRenewalBehaviour is not null)
+                {
+                    var agreement = StageAgreementForAssignment(row, request, startsAt);
+                    await AddAuditAsync(row.TenantId, "subscription.agreement_recorded", "agreement",
+                        agreement.Id,
+                        $"Agreement at assignment: price {agreement.AgreedPrice:0.00} {agreement.Currency} "
+                        + $"({agreement.BillingCycle}), renewal {agreement.RenewalBehaviour}. {request.Reason}", ct);
+                }
                 if (row.Status == SubscriptionStatus.Pending || row.Status == SubscriptionStatus.Active)
                     await CreateInitialInvoiceAsync(row, ct);
                 await AddAuditAsync(row.TenantId, "subscription.assigned", "subscription", row.Id, request.Reason, ct);
@@ -131,11 +156,15 @@ public sealed partial class SubscriptionService
                 BooleanValue = pair.Value.BooleanValue, NumericValue = pair.Value.NumericValue, Unlimited = pair.Value.Unlimited,
                 UpdatedBy = ActorId ?? Guid.Empty, UpdatedAtUtc = UtcNow });
         row.ConcurrencyStamp = Guid.NewGuid();
+        var warnings = EntitlementLossWarnings(currentMap, targetMap, overrideChange: true);
         await AddAuditAsync(tenantId, "subscription.overrides_updated", "subscription", row.Id,
-            forcedDowngrade ? $"FORCED downgrade override: {request.Reason}" : request.Reason, ct);
+            (forcedDowngrade ? $"FORCED downgrade override: {request.Reason}" : request.Reason)
+            + (warnings.Count == 0 ? "" : $" {string.Join(" ", warnings)}"), ct);
         await _db.SaveChangesAsync(ct);
         NotifyEntitlementChanged(tenantId);
-        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+        var summary = await ToSummaryAsync(row, ct);
+        return SubscriptionResult<SubscriptionSummaryDto>.Success(
+            warnings.Count == 0 ? summary : summary with { PlanChangeWarnings = warnings });
     }
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> GetCurrentAsync(CancellationToken ct = default)
@@ -266,8 +295,14 @@ public sealed partial class SubscriptionService
             row.PendingPlanVersionId = version.Id; row.PendingBillingCycle = request.BillingCycle; row.PendingChangeAtUtc = effective;
             row.PendingChangeRequestedAtUtc = UtcNow;
             row.TermsReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
-            await AddAuditAsync(tenantId, "subscription.plan_change_requested", "subscription", row.Id, request.Reason, innerCt);
-            return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
+            var warnings = EntitlementLossWarnings(currentMap, targetMap);
+            await AddAuditAsync(tenantId, "subscription.plan_change_requested", "subscription", row.Id,
+                warnings.Count == 0 ? request.Reason
+                    : string.Join(" ", warnings) + (string.IsNullOrWhiteSpace(request.Reason) ? "" : $" {request.Reason}"),
+                innerCt);
+            var summary = await ToSummaryAsync(row, innerCt);
+            return SubscriptionResult<SubscriptionSummaryDto>.Success(
+                warnings.Count == 0 ? summary : summary with { PlanChangeWarnings = warnings });
         }, ct);
     }
 
@@ -717,8 +752,11 @@ public sealed partial class SubscriptionService
             if (newest is null)
                 return Fail<InvoiceDto>("subscription.plan_unavailable", "The current plan is no longer available for renewal.", 409);
             renewalPlanName = newest.Name;
-            if (!await IsCustomAgreementAsync(subscription, ct))
-                renewalPrice = PriceFor(newest, renewalCycle);
+            // Fix cycle 1 (P1-1): the same renewal-price determination
+            // the sweep uses — ended/expired/future/FollowCatalogue
+            // reprices to catalogue, KeepAgreedPrice and legacy deals
+            // keep their price.
+            renewalPrice = (await ResolveRenewalPriceAsync(subscription, newest, ct)).Price;
         }
         var periodEnd = AddCycle(periodStart, renewalCycle);
         var key = $"cycle:{subscription.Id:N}:{periodStart.Ticks}";
@@ -952,26 +990,6 @@ public sealed partial class SubscriptionService
         return candidateId is { } id
             ? await PublishedVersionAsync(id, ct, allowPausedPlan: allowPausedPlan)
             : null;
-    }
-
-    // Whether the subscription's price is a negotiated custom agreement (platform Assign
-    // with an explicit AgreedPrice — the CustomSubscriptionAgreementRequest surface).
-    // TenantSubscription carries no marker flag for this and its PlanVersionId always
-    // references a real published version, so the subscription is distinguishable only
-    // through the agreement fields themselves: the stored AgreedPrice versus the catalogue
-    // price of the subscribed version for the row's billing cycle. Published versions are
-    // immutable (D-027), and every non-assignment write of AgreedPrice stores exactly
-    // PriceFor(subscribed version, cycle) — self-service purchase, plan change at renewal,
-    // settlement of a plan-change invoice, and the D-042 renewal re-snapshot — so a stored
-    // price that differs from the subscribed version's catalogue price can only have come
-    // from a negotiated assignment. The one case the data cannot express is an operator
-    // who negotiated a price exactly equal to the catalogue price: that row is
-    // indistinguishable from a catalogue subscription and follows the catalogue rule
-    // (recorded in D-042).
-    private async Task<bool> IsCustomAgreementAsync(TenantSubscription row, CancellationToken ct)
-    {
-        var current = await _db.PlanVersions.FirstOrDefaultAsync(x => x.Id == row.PlanVersionId, ct);
-        return current is not null && row.AgreedPrice != PriceFor(current, row.BillingCycle);
     }
 
     // A business gets one plan-default trial, ever. Any earlier subscription that started a

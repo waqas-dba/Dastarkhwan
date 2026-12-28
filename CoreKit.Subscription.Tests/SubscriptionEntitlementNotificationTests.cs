@@ -256,9 +256,10 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
     public async Task Plan_publish_fires_no_notification()
     {
         await AddFeaturesAsync();
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest("NOTIFYPUBLISH", "Publish silence", null,
             PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) })));
         Assert.True(created.IsSuccess);
         _notifier.Clear();
 
@@ -321,9 +322,10 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
 
     private async Task<PlanDto> CreatePublishedPlanAsync(string code, int trialDays = 0, decimal monthlyPrice = 1000m)
     {
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null, PlanVisibility.Public,
             1, false, monthlyPrice, monthlyPrice * 10, "PKR", trialDays, 3,
-            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) })));
         Assert.True(created.IsSuccess);
         var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);

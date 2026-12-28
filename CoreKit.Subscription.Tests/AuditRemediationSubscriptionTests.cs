@@ -231,9 +231,10 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
 
     private async Task<Guid> CreatePlanAsync(string code, decimal monthlyPrice)
     {
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
             PlanVisibility.Public, 1, false, monthlyPrice, monthlyPrice * 10, "PKR", 0, 3,
-            new[] { new EntitlementInput("store.digital_menu", true) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true) })));
         Assert.True(created.IsSuccess, created.Failure?.Code);
         return created.Value!.Id;
     }

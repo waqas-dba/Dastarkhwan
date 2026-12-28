@@ -553,72 +553,119 @@ public sealed partial class DeliveryService : IDeliveryService
                         : "Your plan does not include delivery areas yet. Please upgrade your plan to add a delivery area.",
                     409);
         }
-        if (row is not null
-            && request.Enabled == row.Enabled
-            && request.DeliveryFeeAmount == row.FeeAmount
-            && (!syncGeometry
-                || (request.DeliveryRadiusKm == row.RadiusKm
-                    && areaType == row.AreaType
-                    && effectivePolygonJson == row.PolygonJson)))
-            return DeliveryResult<BranchDeliverySettingsDto>.Success(
-                ToSettingsDto(branchId, row, branch, zones));
+        // J-10 (review L P2): creating the first area through this legacy
+        // path is a zone-count change, so it runs inside the SAME
+        // per-branch advisory lock CreateZoneAsync takes, with the limit
+        // re-resolved and the zone count re-read inside the lock.
+        // Outside it, a legacy save racing a zone create (or another
+        // legacy save) could exceed delivery.max_zones_per_branch by one
+        // or create two legacy zones. A zone that appeared while queued
+        // means the geometry decision above was made on stale state:
+        // refuse as a concurrency conflict so the caller reloads (with
+        // zones present, geometry belongs to the zone endpoints).
+        var creatingLegacyZone = zones.Count == 0 && syncGeometry && geometryConfigured;
+        if (!creatingLegacyZone) return await SaveSettingsAsync();
+        var strategy = _db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var tx = await _db.Database.BeginTransactionAsync(ct);
+            await TakeZoneLockAsync(tenantId, branchId, ct);
+            var used = await _db.Zones.IgnoreQueryFilters().AsNoTracking()
+                .CountAsync(x => x.TenantId == tenantId && x.BranchId == branchId, ct);
+            if (used > 0)
+            {
+                await tx.RollbackAsync(ct);
+                return Fail<BranchDeliverySettingsDto>("delivery.concurrency_conflict",
+                    "A delivery area was just added for this branch; reload and retry.", 409);
+            }
+            if (geometryIsNew)
+            {
+                var limit = await ZoneLimitAsync(tenantId, ct);
+                if (!limit.Unlimited && limit.Limit < 1)
+                {
+                    await tx.RollbackAsync(ct);
+                    return Fail<BranchDeliverySettingsDto>("delivery.zone_limit_reached",
+                        limit.Configured
+                            ? "Your plan allows 0 delivery area(s) for each branch. Upgrade your plan to add a delivery area."
+                            : "Your plan does not include delivery areas yet. Please upgrade your plan to add a delivery area.",
+                        409);
+                }
+            }
+            var result = await SaveSettingsAsync();
+            if (result.IsSuccess) await tx.CommitAsync(ct);
+            else await tx.RollbackAsync(ct);
+            return result;
+        });
 
-        if (row is null)
+        async Task<DeliveryResult<BranchDeliverySettingsDto>> SaveSettingsAsync()
         {
-            row = new BranchDeliverySettings
+            if (row is not null
+                && request.Enabled == row.Enabled
+                && request.DeliveryFeeAmount == row.FeeAmount
+                && (!syncGeometry
+                    || (request.DeliveryRadiusKm == row.RadiusKm
+                        && areaType == row.AreaType
+                        && effectivePolygonJson == row.PolygonJson)))
+                return DeliveryResult<BranchDeliverySettingsDto>.Success(
+                    ToSettingsDto(branchId, row, branch, zones));
+
+            if (row is null)
             {
-                Id = Guid.NewGuid(), TenantId = tenantId, BranchId = branchId,
-                CreatedAtUtc = UtcNow, CreatedBy = ActorId
-            };
-            _db.BranchSettings.Add(row);
-        }
-        row.Enabled = request.Enabled;
-        row.FeeAmount = request.DeliveryFeeAmount;
-        if (syncGeometry)
-        {
-            // Legacy columns mirror the legacy zone (frozen record /
-            // rollback); eligibility reads zones once any zone exists.
-            row.RadiusKm = request.DeliveryRadiusKm;
-            row.AreaType = areaType;
-            row.PolygonJson = effectivePolygonJson;
-            if (geometryConfigured)
-            {
-                legacyZone ??= new DeliveryZone
+                row = new BranchDeliverySettings
                 {
                     Id = Guid.NewGuid(), TenantId = tenantId, BranchId = branchId,
-                    Name = "Delivery area", IsActive = true, IsLegacyOrigin = true,
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 };
-                if (legacyZone.Id != Guid.Empty && !zones.Contains(legacyZone))
-                {
-                    _db.Zones.Add(legacyZone);
-                    zones.Add(legacyZone);
-                }
-                legacyZone.ShapeType = areaType == DeliveryAreaTypes.Polygon
-                    ? DeliveryZoneShapeTypes.Polygon : DeliveryZoneShapeTypes.Circle;
-                legacyZone.PolygonJson = areaType == DeliveryAreaTypes.Polygon
-                    ? effectivePolygonJson : null;
-                legacyZone.RadiusKm = areaType == DeliveryAreaTypes.Polygon
-                    ? null : request.DeliveryRadiusKm;
-                legacyZone.IsActive = true;
-                legacyZone.UpdatedAtUtc = UtcNow;
-                legacyZone.UpdatedBy = ActorId;
-                legacyZone.ConcurrencyStamp = Guid.NewGuid();
+                _db.BranchSettings.Add(row);
             }
-            else if (legacyZone is not null)
+            row.Enabled = request.Enabled;
+            row.FeeAmount = request.DeliveryFeeAmount;
+            if (syncGeometry)
             {
-                _db.Zones.Remove(legacyZone);
-                zones.Remove(legacyZone);
+                // Legacy columns mirror the legacy zone (frozen record /
+                // rollback); eligibility reads zones once any zone exists.
+                row.RadiusKm = request.DeliveryRadiusKm;
+                row.AreaType = areaType;
+                row.PolygonJson = effectivePolygonJson;
+                if (geometryConfigured)
+                {
+                    legacyZone ??= new DeliveryZone
+                    {
+                        Id = Guid.NewGuid(), TenantId = tenantId, BranchId = branchId,
+                        Name = "Delivery area", IsActive = true, IsLegacyOrigin = true,
+                        CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                    };
+                    if (legacyZone.Id != Guid.Empty && !zones.Contains(legacyZone))
+                    {
+                        _db.Zones.Add(legacyZone);
+                        zones.Add(legacyZone);
+                    }
+                    legacyZone.ShapeType = areaType == DeliveryAreaTypes.Polygon
+                        ? DeliveryZoneShapeTypes.Polygon : DeliveryZoneShapeTypes.Circle;
+                    legacyZone.PolygonJson = areaType == DeliveryAreaTypes.Polygon
+                        ? effectivePolygonJson : null;
+                    legacyZone.RadiusKm = areaType == DeliveryAreaTypes.Polygon
+                        ? null : request.DeliveryRadiusKm;
+                    legacyZone.IsActive = true;
+                    legacyZone.UpdatedAtUtc = UtcNow;
+                    legacyZone.UpdatedBy = ActorId;
+                    legacyZone.ConcurrencyStamp = Guid.NewGuid();
+                }
+                else if (legacyZone is not null)
+                {
+                    _db.Zones.Remove(legacyZone);
+                    zones.Remove(legacyZone);
+                }
             }
+            row.UpdatedAtUtc = UtcNow;
+            row.UpdatedBy = ActorId;
+            row.ConcurrencyStamp = Guid.NewGuid();
+            StageAudit(tenantId, branchId, "branch.delivery_settings_updated", "branch", branchId, null);
+            if (await TrySaveAsync<BranchDeliverySettingsDto>(ct) is { } conflict) return conflict;
+            _logger?.LogInformation("Delivery settings updated for branch {BranchId} of tenant {TenantId}.", branchId, tenantId);
+            return DeliveryResult<BranchDeliverySettingsDto>.Success(
+                ToSettingsDto(branchId, row, branch, zones));
         }
-        row.UpdatedAtUtc = UtcNow;
-        row.UpdatedBy = ActorId;
-        row.ConcurrencyStamp = Guid.NewGuid();
-        StageAudit(tenantId, branchId, "branch.delivery_settings_updated", "branch", branchId, null);
-        if (await TrySaveAsync<BranchDeliverySettingsDto>(ct) is { } conflict) return conflict;
-        _logger?.LogInformation("Delivery settings updated for branch {BranchId} of tenant {TenantId}.", branchId, tenantId);
-        return DeliveryResult<BranchDeliverySettingsDto>.Success(
-            ToSettingsDto(branchId, row, branch, zones));
     }
 
     public async Task<BranchDeliverySettingsDto?> GetSettingsForBranchSystemAsync(

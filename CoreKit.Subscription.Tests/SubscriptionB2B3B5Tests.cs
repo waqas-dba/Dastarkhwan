@@ -68,8 +68,9 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         Assert.False(publishOff.IsSuccess);
         Assert.Equal("subscription.mandatory_feature_missing", publishOff.Failure!.Code);
 
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var included = await _service.CreatePlanAsync(PlanRequest("WITHMAND",
-            new[] { new EntitlementInput("ordering.takeaway", true) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("ordering.takeaway", true) })));
         Assert.True(included.IsSuccess);
         Assert.True((await _service.PublishAsync(included.Value!.Id,
             new PublishPlanRequest(_time.Now.UtcDateTime))).IsSuccess);
@@ -97,8 +98,9 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         Assert.False(publishZero.IsSuccess);
         Assert.Equal("subscription.mandatory_feature_missing", publishZero.Failure!.Code);
 
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var positive = await _service.CreatePlanAsync(PlanRequest("NUMPOS",
-            new[] { new EntitlementInput("store.max_branches", NumericValue: 3) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.max_branches", NumericValue: 3) })));
         Assert.True(positive.IsSuccess);
         Assert.True((await _service.PublishAsync(positive.Value!.Id,
             new PublishPlanRequest(_time.Now.UtcDateTime))).IsSuccess);
@@ -114,11 +116,8 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         // (legacy/direct data; the transition guard normally prevents
         // reaching here with a live plan non-compliant — assignment is the
         // backstop).
-        _db.Features.Add(new SubscriptionFeature
-        {
-            Key = "ordering.whatsapp", Name = "Loyalty", Type = EntitlementType.Boolean,
-            PubliclyDisplayed = true, Active = true, Mandatory = true, CreatedAtUtc = _time.Now.UtcDateTime
-        });
+        var whatsapp = await _db.Features.SingleAsync(x => x.Key == "ordering.whatsapp");
+        whatsapp.Mandatory = true;
         await _db.SaveChangesAsync();
         _db.ChangeTracker.Clear();
 
@@ -141,15 +140,9 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         var plan = await CreatePublishedPlanAsync("LIVE", trialDays: 0);
         Assert.True(plan.IsSuccess);
 
-        // A brand-new mandatory feature the live plan lacks: refused.
-        var created = await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("ordering.whatsapp", "Loyalty", null, EntitlementType.Boolean, Mandatory: true)));
-        Assert.False(created.IsSuccess);
-        Assert.Equal("subscription.feature_mandatory_blocked", created.Failure!.Code);
-
-        // Same for flagging an existing feature the live plan lacks.
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("ordering.whatsapp", "Loyalty", null, EntitlementType.Boolean)))).IsSuccess);
+        // J-07: the live plan states every key explicitly, whatsapp
+        // off — flagging it mandatory would brick that plan, so the
+        // flag is refused until the plan includes it switched on.
         var flagged = await _service.UpdateFeatureAsync("ordering.whatsapp",
             new UpdateFeatureRequest("Loyalty", null, Mandatory: true));
         Assert.False(flagged.IsSuccess);
@@ -160,12 +153,12 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         Assert.True((await _service.CreateNextDraftAsync(plan.Value!.Id)).IsSuccess);
         Assert.True((await _service.UpdateDraftAsync(plan.Value.Id, new UpdateDraftPlanRequest(
             "Plan LIVE", null, PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", 0, 3,
-            new[]
+            PlanFixture.Complete(new[]
             {
                 new EntitlementInput("store.digital_menu", true),
                 new EntitlementInput("store.max_employees_per_branch", NumericValue: 10),
                 new EntitlementInput("ordering.whatsapp", true)
-            }))).IsSuccess);
+            })))).IsSuccess);
         Assert.True((await _service.PublishAsync(plan.Value.Id,
             new PublishPlanRequest(_time.Now.UtcDateTime))).IsSuccess);
         var flaggedNow = await _service.UpdateFeatureAsync("ordering.whatsapp",
@@ -183,8 +176,9 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
     {
         Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
             new FeatureInput("ordering.takeaway", "Online ordering", null, EntitlementType.Boolean, Mandatory: true)))).IsSuccess);
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var plan = await _service.CreatePlanAsync(PlanRequest("OVERRIDE",
-            new[] { new EntitlementInput("ordering.takeaway", true) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("ordering.takeaway", true) })));
         Assert.True(plan.IsSuccess);
         var published = await _service.PublishAsync(plan.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);
@@ -376,8 +370,8 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         // An override on a feature that is then deactivated (direct row edit:
         // the service guard blocks deactivation while a published plan uses
         // the feature, but overrides/legacy rows can still reach this state).
-        Assert.True((await _service.CreateFeatureAsync(new CreateFeatureRequest(
-            new FeatureInput("storefront.customization", "Beta flag", null, EntitlementType.Boolean)))).IsSuccess);
+        // (The complete-plan fixture already created every registry
+        // feature, storefront.customization included.)
         Assert.True((await _service.SetOverridesAsync(tenantId,
             new[] { new EntitlementInput("storefront.customization", true) }, new ChangeSubscriptionRequest())).IsSuccess);
         var feature = await _db.Features.SingleAsync(x => x.Key == "storefront.customization");
@@ -432,9 +426,10 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
 
     private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code, int trialDays)
     {
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
             PlanVisibility.Public, 1, false, 1000m, 10000m, "PKR", trialDays, 3,
-            new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true), new EntitlementInput("store.max_employees_per_branch", NumericValue: 10) })));
         if (!created.IsSuccess) return created;
         return await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
     }

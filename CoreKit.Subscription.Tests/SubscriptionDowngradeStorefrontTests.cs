@@ -56,8 +56,10 @@ public sealed class SubscriptionDowngradeStorefrontTests : IDisposable
             entitlements.Add(new EntitlementInput(KnownEntitlementKeys.StoreDigitalMenu, BooleanValue: true));
             entitlements.Add(new EntitlementInput(KnownEntitlementKeys.StorefrontCustomization, BooleanValue: true));
         }
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
-            PlanVisibility.Public, 1, false, price, price * 10, "PKR", 0, 3, entitlements));
+            PlanVisibility.Public, 1, false, price, price * 10, "PKR", 0, 3,
+            PlanFixture.Complete(entitlements)));
         Assert.True(created.IsSuccess, created.Failure?.Code);
         var published = await _service.PublishAsync(created.Value!.Id,
             new PublishPlanRequest(_time.Now.UtcDateTime));

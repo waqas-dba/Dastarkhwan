@@ -127,14 +127,15 @@ public sealed class SubscriptionContractLaneCTests : IDisposable
 
     private async Task<SubscriptionResult<PlanDto>> CreatePublishedPlanAsync(string code, decimal monthlyPrice = 1000m)
     {
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
             PlanVisibility.Public, 1, false, monthlyPrice, monthlyPrice * 10, "PKR", 0, 3,
-            new[]
+            PlanFixture.Complete(new[]
             {
                 new EntitlementInput("store.digital_menu", true),
                 new EntitlementInput("store.max_employees_per_branch", NumericValue: 10),
                 new EntitlementInput("store.custom_domain", true)
-            }));
+            })));
         if (!created.IsSuccess) return created;
         return await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
     }

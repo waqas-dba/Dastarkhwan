@@ -860,9 +860,10 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
 
     private async Task<Guid> CreatePublishedPlanAsync(string code, decimal monthlyPrice)
     {
+        await PlanFixture.EnsureRegistryFeaturesAsync(_service);
         var created = await _service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
             PlanVisibility.Public, 1, false, monthlyPrice, monthlyPrice * 10, "PKR", 0, 3,
-            new[] { new EntitlementInput("store.digital_menu", true) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true) })));
         Assert.True(created.IsSuccess);
         var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);

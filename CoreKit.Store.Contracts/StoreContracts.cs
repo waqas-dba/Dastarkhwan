@@ -76,6 +76,20 @@ public sealed record StoreDto(Guid Id, Guid TenantId, string Name, string Slug,
 /// derived from the name; when supplied it is normalized the same way. The store starts
 /// as Draft with the platform defaults (PKR / en-PK) until the profile is updated.</summary>
 public sealed record CreateStoreRequest(string Name, string? Slug = null);
+/// <summary>J-02 resumable onboarding step: ensure the tenant's one store
+/// AND its main branch exist, exactly once. Safe to retry after an
+/// interruption at any point: an existing store/branch is returned as-is
+/// (the first write wins; later names are ignored), a store stranded
+/// without a branch gains its main branch, and a fresh tenant gets both
+/// in one transaction — the store-without-branch dead state cannot be
+/// created through this operation. BranchName defaults to the store
+/// name. Creating the branch still requires the store.max_branches
+/// entitlement; without it nothing is created and the refusal names the
+/// plan, so the step can be resumed after plan selection.</summary>
+public sealed record EnsureStoreWithMainBranchRequest(string Name, string? Slug = null,
+    string? BranchName = null, string? BranchCode = null);
+public sealed record StoreWithMainBranchDto(StoreDto Store, StoreBranchDto MainBranch,
+    bool StoreCreated, bool BranchCreated);
 
 /// <summary>Full profile replace (PUT semantics): the shared business identity every
 /// branch inherits — never duplicated per branch. Contact numbers are the store's PUBLIC
@@ -1722,6 +1736,13 @@ public sealed class StoreResult<T>
 public interface IStoreService
 {
     Task<StoreResult<StoreDto>> CreateStoreAsync(CreateStoreRequest request, CancellationToken ct = default);
+    /// <summary>J-02: resumable store + main branch as one step (see
+    /// EnsureStoreWithMainBranchRequest). Default body keeps fakes
+    /// compiling; StoreService implements it.</summary>
+    Task<StoreResult<StoreWithMainBranchDto>> EnsureStoreWithMainBranchAsync(
+        EnsureStoreWithMainBranchRequest request, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<StoreWithMainBranchDto>.Fail(
+            "store.not_found", "This tenant has no store yet.", 404));
     Task<StoreResult<StoreDto>> GetCurrentStoreAsync(CancellationToken ct = default);
     Task<StoreResult<StoreDto>> GetStoreAsync(Guid storeId, CancellationToken ct = default);
     Task<StoreResult<StoreDto>> UpdateProfileAsync(UpdateStoreProfileRequest request, CancellationToken ct = default);

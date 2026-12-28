@@ -129,20 +129,17 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
                 "employee account, or its email is not verified. Ask the person to finish " +
                 "activation or verify their email first, then add them as staff.");
 
-        // D-154: resolve the seat limit BEFORE the lock (entitlement
-        // lives on another module's context; store.max_branches
-        // precedent). Count + insert stay atomic inside the per-branch
-        // advisory lock below. Unwired/throwing port fails closed.
-        BranchEmployeeLimit? employeeLimit = null;
-        if (scope.Type == AccessScope.BranchType && wanted.Count > 0)
-        {
-            employeeLimit = BranchEmployeeLimit.None;
-            if (_employeeLimits is not null)
-            {
-                try { employeeLimit = await _employeeLimits.ResolveAsync(scope.Id, ct); }
-                catch (Exception) when (!ct.IsCancellationRequested) { employeeLimit = BranchEmployeeLimit.None; }
-            }
-        }
+        // J-07 (H-04): the seat limit is resolved INSIDE the per-scope
+        // advisory lock below, immediately before the count — the
+        // store.max_branches precedent (VER-STORE-001). Resolving it
+        // before queueing let every assignment waiting on the lock
+        // serialize against a limit captured before a downgrade
+        // committed, admitting seats up to the OLD limit. The reader
+        // still runs on Subscription's own context and cannot join this
+        // transaction, so one in-flight assignment may linearize before
+        // a downgrade that commits after its resolution; every queued
+        // assignment behind it revalidates. Unwired/throwing port fails
+        // closed.
         var adminName = AccessValidation.NormalizeName(AccessPlatformInvariants.AdministratorRoleName);
         var ownerName = AccessValidation.NormalizeName(AccessPlatformInvariants.TenantOwnerRoleName);
         AccessError? earlyError = null;
@@ -207,9 +204,15 @@ internal sealed class AccessAssignmentService : IAccessAssignmentService
             // assignment in this branch; pending members count (their
             // membership is current), suspended/removed do not (their
             // membership lookup denies / generation moved).
-            if (employeeLimit is not null && wanted.Count > 0
+            if (scope.Type == AccessScope.BranchType && wanted.Count > 0
                 && !current.Any(a => a.MembershipGeneration == generation))
             {
+                var employeeLimit = BranchEmployeeLimit.None;
+                if (_employeeLimits is not null)
+                {
+                    try { employeeLimit = await _employeeLimits.ResolveAsync(scope.Id, innerCt); }
+                    catch (Exception) when (!innerCt.IsCancellationRequested) { employeeLimit = BranchEmployeeLimit.None; }
+                }
                 var rows = await _assignments.ListAssignmentsInScopeAsync(scope, innerCt);
                 var holders = new HashSet<Guid>();
                 foreach (var holderRows in rows.GroupBy(r => r.UserId))

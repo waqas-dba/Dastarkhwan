@@ -246,6 +246,21 @@ public sealed partial class SubscriptionService
         var missingMandatory = await MissingMandatoryKeysAsync(draft.Entitlements, ct);
         if (missingMandatory.Count > 0)
             return Fail<PlanDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
+        // J-07 publish completeness (H-01): every registry key must carry
+        // an explicit value on the version being sold — absent means
+        // fail-closed for buyers, which reads as breakage, not as a plan
+        // boundary. The refusal names each missing key by plain name and
+        // key. Explicit off/0 is a complete answer. There is no
+        // acknowledgement bypass (fix cycle 1): J-07 granted none, so a
+        // partial plan cannot publish, private arrangements included.
+        var presentKeys = draft.Entitlements.Select(x => x.FeatureKey).ToHashSet(StringComparer.Ordinal);
+        var missingKeys = KnownEntitlementKeys.All.Where(k => !presentKeys.Contains(k.Key)).ToList();
+        if (missingKeys.Count > 0)
+            return Fail<PlanDto>("subscription.plan_incomplete",
+                "This plan cannot be published yet because these plan settings have no value: "
+                + string.Join(", ", missingKeys.Select(k => $"{k.Name} ({k.Key})"))
+                + ". Set each one — on, off, a number, or unlimited — then publish. "
+                + "A setting left unset is refused for every shop on this plan.", 409);
         var effective = request.EffectiveAtUtc.Kind == DateTimeKind.Utc ? request.EffectiveAtUtc : request.EffectiveAtUtc.ToUniversalTime();
         if (effective < UtcNow.AddMinutes(-1)) return Fail<PlanDto>("subscription.validation", "Effective date cannot be in the past.");
         draft.Status = PlanStatus.Published; draft.PublishedAtUtc = UtcNow; draft.EffectiveAtUtc = effective;
@@ -459,6 +474,41 @@ public sealed partial class SubscriptionService
             .OrderByDescending(x => x.VersionNumber).Include(x => x.Entitlements)
             .ThenInclude(x => x.Feature).ToListAsync(ct);
         return versions.Select<SubscriptionPlanVersion, PlanVersionDto>(v => ToPlanVersionDto(v)).ToArray();
+    }
+
+    // J-07 (H-01): pinned-version counts. Platform-guarded; counts only,
+    // never tenant rows, so no cross-tenant detail can leak through it.
+    // Every published version appears (zero counts included) so the
+    // admin sees the full pin landscape, newest first.
+    public async Task<SubscriptionResult<IReadOnlyList<PlanPinnedVersionCountDto>>> ListPlanPinnedCountsAsync(
+        Guid planId, CancellationToken ct = default)
+    {
+        if (await GuardPlatformAsync<IReadOnlyList<PlanPinnedVersionCountDto>>(
+                SubscriptionPermissionNames.PlatformManage, ct) is { } denied) return denied;
+        if (!await _db.Plans.AnyAsync(x => x.Id == planId, ct))
+            return Fail<IReadOnlyList<PlanPinnedVersionCountDto>>("subscription.not_found", "Plan was not found.", 404);
+        var versions = await _db.PlanVersions.AsNoTracking()
+            .Where(x => x.PlanId == planId && x.Status == PlanStatus.Published)
+            .OrderByDescending(x => x.VersionNumber)
+            .Select(x => new { x.Id, x.VersionNumber, x.Status, x.EffectiveAtUtc })
+            .ToListAsync(ct);
+        // Platform/system operation: cross-tenant by design
+        // (permission-guarded, counts only).
+        var counts = await CurrentSubscriptions().IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.PlanId == planId)
+            .GroupBy(x => x.PlanVersionId)
+            .Select(g => new { PlanVersionId = g.Key, Count = g.Count() })
+            .ToDictionaryAsync(x => x.PlanVersionId, x => x.Count, ct);
+        var now = UtcNow;
+        var currentEffectiveId = versions
+            .Where(v => v.EffectiveAtUtc <= now)
+            .OrderByDescending(v => v.VersionNumber)
+            .Select(v => (Guid?)v.Id).FirstOrDefault();
+        IReadOnlyList<PlanPinnedVersionCountDto> rows = versions.Select(v =>
+            new PlanPinnedVersionCountDto(planId, v.Id, v.VersionNumber, v.Status,
+                v.EffectiveAtUtc, v.Id == currentEffectiveId,
+                counts.GetValueOrDefault(v.Id))).ToArray();
+        return SubscriptionResult<IReadOnlyList<PlanPinnedVersionCountDto>>.Success(rows);
     }
 
     // The contract surface of the ONE effective-version resolution (D-058):

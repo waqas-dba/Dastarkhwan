@@ -317,3 +317,37 @@ public sealed class SubscriptionMoneyCorrection
     public string? IdempotencyKey { get; set; }
     public string? IdempotencyFingerprint { get; set; }
 }
+
+/// <summary>
+/// J-09 (I-6/H-03) explicit private agreement record. Before this row
+/// existed, a negotiated deal was INFERRED from AgreedPrice differing
+/// from the catalogue price, so an equal-to-catalogue deal silently
+/// repriced at renewal and no register of deals existed. One Active row
+/// per subscription (partial unique index); replacing or ending an
+/// agreement retains the old row (Superseded/Ended) as auditable
+/// history. PlanId/BillingCycle pin the scope the price was agreed
+/// for: a plan or cycle change leaves the agreement behind (renewal
+/// then follows the new plan's catalogue terms) instead of carrying a
+/// price negotiated for different terms.
+/// </summary>
+public sealed class SubscriptionAgreement
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid SubscriptionId { get; set; }
+    public Guid PlanId { get; set; }
+    public Guid PlanVersionId { get; set; }
+    public decimal AgreedPrice { get; set; }
+    public string Currency { get; set; } = "PKR";
+    public BillingCycle BillingCycle { get; set; }
+    public string Terms { get; set; } = null!;
+    public DateTime ValidFromUtc { get; set; }
+    public DateTime? ValidUntilUtc { get; set; }
+    public AgreementRenewalBehaviour RenewalBehaviour { get; set; }
+    public AgreementStatus Status { get; set; }
+    public Guid? CreatedBy { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public DateTime? EndedAtUtc { get; set; }
+    public string? EndReason { get; set; }
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}

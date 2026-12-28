@@ -5,6 +5,10 @@ using System.Text.Json;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
 using CoreKit.Store.Persistence;
+using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Domain;
+using CoreKit.Subscription.Persistence;
+using Microsoft.EntityFrameworkCore;
 using Dastarkhwan.Web.Email;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -49,6 +53,27 @@ public sealed class WebHttpFixture : IAsyncLifetime
     }
 
     public async Task DisposeAsync() => await Host.DisposeAsync();
+
+    /// <summary>Seeds any missing registry feature rows directly (the
+    /// branch-row seam): J-07 publish completeness requires a plan to
+    /// state every registry key, whose entitlements must reference
+    /// active features, and creating thirteen features over HTTP would
+    /// burn the platform write rate limit. Features a test already
+    /// created over HTTP keep their stated name/visibility.</summary>
+    public async Task SeedRegistryFeaturesAsync()
+    {
+        using var scope = Host.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SubscriptionDbContext>();
+        var existing = await db.Features.Select(x => x.Key).ToListAsync();
+        foreach (var key in KnownEntitlementKeys.All.Where(k => !existing.Contains(k.Key)))
+            db.Features.Add(new SubscriptionFeature
+            {
+                Key = key.Key, Name = key.Name, Type = key.Type, Unit = key.Unit,
+                PubliclyDisplayed = true, UnlimitedAllowed = key.UnlimitedAllowed,
+                Active = true, CreatedAtUtc = DateTime.UtcNow,
+            });
+        await db.SaveChangesAsync();
+    }
 
     private async Task SeedTenantAAsync()
     {

@@ -1038,6 +1038,99 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.ToTable("SUB_PlanEntitlements", "subscription");
                 });
 
+            modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionAgreement", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("AgreedPrice")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("numeric(18,2)");
+
+                    b.Property<string>("BillingCycle")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<string>("EndReason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<DateTime?>("EndedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("PlanId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("PlanVersionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("RenewalBehaviour")
+                        .IsRequired()
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("SubscriptionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Terms")
+                        .IsRequired()
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)");
+
+                    b.Property<DateTime>("ValidFromUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("ValidUntilUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("SubscriptionId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SUB_Agreements_Subscription_Active")
+                        .HasFilter("\"Status\" = 'Active'");
+
+                    b.HasIndex("TenantId", "Status");
+
+                    b.HasIndex("TenantId", "SubscriptionId");
+
+                    b.ToTable("SUB_Agreements", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_Agreements_Price", "\"AgreedPrice\" >= 0");
+
+                            t.HasCheckConstraint("CK_SUB_Agreements_RenewalBehaviour", "\"RenewalBehaviour\" IN ('KeepAgreedPrice', 'FollowCatalogue')");
+
+                            t.HasCheckConstraint("CK_SUB_Agreements_Status", "\"Status\" IN ('Active', 'Ended', 'Superseded')");
+
+                            t.HasCheckConstraint("CK_SUB_Agreements_Validity", "\"ValidUntilUtc\" IS NULL OR \"ValidUntilUtc\" > \"ValidFromUtc\"");
+                        });
+                });
+
             modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionAuditLog", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1859,6 +1952,16 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Navigation("Feature");
 
                     b.Navigation("PlanVersion");
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionAgreement", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.TenantSubscription", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId", "SubscriptionId")
+                        .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionInvoice", b =>

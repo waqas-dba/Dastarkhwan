@@ -559,14 +559,22 @@ public sealed partial class SubscriptionService
                 && subscription.CurrentPeriodEndsAtUtc is { } periodEnd && invoice.PeriodStartUtc >= periodEnd)
             {
                 var newest = await NewestPublishedVersionAsync(subscription.PlanId, ct, allowPausedPlan: true);
-                if (newest is not null && newest.Id != subscription.PlanVersionId)
+                if (newest is not null)
                 {
-                    var customAgreement = await IsCustomAgreementAsync(subscription, ct);
-                    var expectedTotal = customAgreement ? subscription.AgreedPrice : PriceFor(newest, subscription.BillingCycle);
+                    // Fix cycle 1 (P1-1): the expected renewal total is
+                    // the shared renewal-price determination, checked
+                    // even when the version does not move — settling a
+                    // catalogue-priced renewal after an agreement ended
+                    // (or expired / follows catalogue) must move the
+                    // row's price to catalogue too, not leave the old
+                    // agreed price standing for the next cycle.
+                    var (expectedTotal, expectedCurrency, _) =
+                        await ResolveRenewalPriceAsync(subscription, newest, ct);
                     // ENT same-plan re-snapshot guard (lifecycle twin):
                     // never move onto a version that cuts entitlements
                     // below current usage; settlement still completes.
-                    var resnapshotBlock = invoice.Total == expectedTotal
+                    var resnapshotBlock = newest.Id != subscription.PlanVersionId
+                            && invoice.Total == expectedTotal
                         ? await PendingDowngradeBlockAsync(subscription, newest.Id, ct) : null;
                     if (resnapshotBlock is not null)
                     {
@@ -578,12 +586,17 @@ public sealed partial class SubscriptionService
                     }
                     else if (invoice.Total == expectedTotal)
                     {
-                        subscription.PlanVersionId = newest.Id; subscription.PlanId = newest.PlanId;
-                        subscription.PlanVersionNumber = newest.VersionNumber; subscription.PlanNameSnapshot = newest.Name;
-                        subscription.GracePeriodDays = newest.GracePeriodDays;
-                        if (!customAgreement) { subscription.AgreedPrice = invoice.Total; subscription.Currency = newest.Currency; }
-                        _logger?.LogInformation("Subscription {SubscriptionId} of tenant {TenantId} re-snapshotted to plan version {PlanVersionNumber} at settlement of payment {PaymentId} (renewal terms, D-042; custom agreement: {CustomAgreement}).",
-                            subscription.Id, payment.TenantId, newest.VersionNumber, payment.Id, customAgreement);
+                        var movedVersion = newest.Id != subscription.PlanVersionId;
+                        if (movedVersion)
+                        {
+                            subscription.PlanVersionId = newest.Id; subscription.PlanId = newest.PlanId;
+                            subscription.PlanVersionNumber = newest.VersionNumber; subscription.PlanNameSnapshot = newest.Name;
+                            subscription.GracePeriodDays = newest.GracePeriodDays;
+                        }
+                        subscription.AgreedPrice = expectedTotal; subscription.Currency = expectedCurrency;
+                        if (movedVersion)
+                            _logger?.LogInformation("Subscription {SubscriptionId} of tenant {TenantId} re-snapshotted to plan version {PlanVersionNumber} at settlement of payment {PaymentId} (renewal terms, D-042).",
+                                subscription.Id, payment.TenantId, newest.VersionNumber, payment.Id);
                     }
                 }
             }

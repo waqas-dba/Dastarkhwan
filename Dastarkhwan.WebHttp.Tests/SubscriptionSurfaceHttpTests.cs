@@ -79,13 +79,12 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         Assert.True(status == HttpStatusCode.BadRequest, $"bad key: {(int)status} {body}");
 
         // ---- Plan draft + future-dated publish ----------------------------
+        await _fx.SeedRegistryFeaturesAsync();
         var growthId = await CreatePlan("GROWTH_D", "Growth D", visibility: 0, monthly: 3000m,
-            annual: 30000m, trialDays: 14, graceDays: 7, entitlements: new object[]
-            {
-                new { featureKey = "ordering.delivery", booleanValue = true, unlimited = false },
-                new { featureKey = "store.max_branches", numericValue = 3m, unlimited = false },
-                new { featureKey = "ordering.whatsapp", booleanValue = true, unlimited = false },
-            });
+            annual: 30000m, trialDays: 14, graceDays: 7, entitlements: PlanFixtureHttp.Complete(
+                ("ordering.delivery", true, null),
+                ("store.max_branches", null, 3m),
+                ("ordering.whatsapp", true, null)));
 
         (status, body) = await Get("/subscription/plans", null);
         Assert.True(status == HttpStatusCode.OK, $"public plans: {(int)status} {body}");
@@ -123,12 +122,10 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
 
         // ---- A buyable plan + public pricing truth ------------------------
         var basicId = await CreatePlan("BASIC_D", "Basic D", visibility: 0, monthly: 1000m,
-            annual: 10000m, trialDays: 0, graceDays: 5, entitlements: new object[]
-            {
-                new { featureKey = "ordering.delivery", booleanValue = true, unlimited = false },
-                new { featureKey = "store.max_branches", numericValue = 1m, unlimited = false },
-                new { featureKey = "ordering.whatsapp", booleanValue = true, unlimited = false },
-            });
+            annual: 10000m, trialDays: 0, graceDays: 5, entitlements: PlanFixtureHttp.Complete(
+                ("ordering.delivery", true, null),
+                ("store.max_branches", null, 1m),
+                ("ordering.whatsapp", true, null)));
         (status, body) = await Post($"/platform/subscriptions/plans/{basicId}/publish", _platform,
             new { effectiveAtUtc = DateTime.UtcNow.ToString("o") });
         Assert.True(status == HttpStatusCode.OK, $"publish basic: {(int)status} {body}");
@@ -256,10 +253,8 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
 
         // ---- Platform assign / overrides / suspend / reactivate -----------
         var privateId = await CreatePlan("PRIVATE_D", "Private D", visibility: 1, monthly: 2000m,
-            annual: 20000m, trialDays: 7, graceDays: 3, entitlements: new object[]
-            {
-                new { featureKey = "ordering.delivery", booleanValue = false, unlimited = false },
-            });
+            annual: 20000m, trialDays: 7, graceDays: 3, entitlements: PlanFixtureHttp.Complete(
+                ("ordering.delivery", false, null)));
         (status, body) = await Post($"/platform/subscriptions/plans/{privateId}/publish", _platform,
             new { effectiveAtUtc = DateTime.UtcNow.ToString("o") });
         string privateVersionId;
@@ -338,17 +333,22 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
             "/platform/subscriptions/features/ordering.delivery/active?active=false", _platform, new { });
         Assert.Equal(HttpStatusCode.Conflict, status); // used by published plans
 
+        // J-07: every published plan states every registry key, so the
+        // employees feature is in use by published plans and cannot be
+        // deactivated; and a partial draft cannot publish at all —
+        // there is no acknowledgement bypass.
+        (status, _) = await Send(HttpMethod.Put,
+            "/platform/subscriptions/features/store.max_employees_per_branch/active?active=false", _platform, new { });
+        Assert.Equal(HttpStatusCode.Conflict, status); // used by published plans
         var draftOnlyId = await CreatePlan("DRAFTONLY_D", "Draft only D", visibility: 0, monthly: 100m,
             annual: 1000m, trialDays: 0, graceDays: 0, entitlements: new object[]
             {
                 new { featureKey = "store.max_employees_per_branch", numericValue = 2m, unlimited = false },
             });
-        (status, body) = await Send(HttpMethod.Put,
-            "/platform/subscriptions/features/store.max_employees_per_branch/active?active=false", _platform, new { });
-        Assert.True(status == HttpStatusCode.OK, $"deactivate draft-only feature: {(int)status} {body}");
-        (status, _) = await Post($"/platform/subscriptions/plans/{draftOnlyId}/publish", _platform,
+        (status, body) = await Post($"/platform/subscriptions/plans/{draftOnlyId}/publish", _platform,
             new { effectiveAtUtc = DateTime.UtcNow.ToString("o") });
-        Assert.Equal(HttpStatusCode.Conflict, status); // draft references inactive feature
+        Assert.Equal(HttpStatusCode.Conflict, status); // incomplete entitlements
+        Assert.Contains("catalog.deals", body);
 
         // ---- Tenant alerts / history / audit ------------------------------
         foreach (var path in new[] { "/subscription/alerts", "/subscription/history", "/subscription/audit" })

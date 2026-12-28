@@ -52,6 +52,19 @@ public sealed partial class DeliveryService
 {
     internal int MaxPolygonPoints => _options.EffectiveMaxPolygonPoints;
 
+    /// <summary>The per-branch advisory lock serializing every operation
+    /// that changes the branch's zone count (zone create, legacy-settings
+    /// first-area creation). Callers must already hold a transaction; on
+    /// non-PostgreSQL providers the call is skipped and the count check
+    /// alone arbitrates (the CreateZoneAsync precedent).</summary>
+    private async Task TakeZoneLockAsync(Guid tenantId, Guid branchId, CancellationToken ct)
+    {
+        if (_db.Database.ProviderName != "Npgsql.EntityFrameworkCore.PostgreSQL") return;
+        var lockKey = $"delivery:zones:{tenantId:N}:{branchId:N}";
+        await _db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
+    }
+
     internal static DeliveryZoneDto ToZoneDto(DeliveryZone zone) => new(
         zone.Id, zone.BranchId, zone.Name, zone.ShapeType,
         ParsePolygon(zone.PolygonJson), zone.RadiusKm, zone.IsActive,
@@ -194,20 +207,20 @@ public sealed partial class DeliveryService
         if (ValidateZoneShape(shape, request.Polygon, request.RadiusKm, branch!) is { } shapeProblem)
             return Fail<DeliveryZoneDto>("delivery.validation", shapeProblem);
 
-        // Allowance resolved before the lock (the branch-limit precedent:
-        // the entitlement reader cannot join this transaction); the COUNT
-        // check itself is atomic under the per-branch advisory lock.
-        var limit = await ZoneLimitAsync(tenantId, ct);
+        // J-07 (H-04): allowance resolved INSIDE the per-branch advisory
+        // lock, immediately before the count — the store.max_branches
+        // precedent (VER-STORE-001). Resolving before queueing let every
+        // create waiting on the lock serialize against a limit captured
+        // before a downgrade committed. The entitlement reader cannot
+        // join this transaction, so one in-flight create may linearize
+        // before a downgrade committing after its resolution; queued
+        // creates behind it revalidate.
         var strategy = _db.Database.CreateExecutionStrategy();
         return await strategy.ExecuteAsync(async () =>
         {
             await using var tx = await _db.Database.BeginTransactionAsync(ct);
-            if (_db.Database.ProviderName == "Npgsql.EntityFrameworkCore.PostgreSQL")
-            {
-                var lockKey = $"delivery:zones:{tenantId:N}:{branchId:N}";
-                await _db.Database.ExecuteSqlInterpolatedAsync(
-                    $"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
-            }
+            await TakeZoneLockAsync(tenantId, branchId, ct);
+            var limit = await ZoneLimitAsync(tenantId, ct);
             var used = await _db.Zones.IgnoreQueryFilters()
                 .CountAsync(x => x.TenantId == tenantId && x.BranchId == branchId, ct);
             if (!limit.Unlimited && used >= limit.Limit)

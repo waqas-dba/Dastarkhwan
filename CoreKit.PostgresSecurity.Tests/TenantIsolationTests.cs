@@ -200,7 +200,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
             if ((long)(await cmd.ExecuteScalarAsync())! > 0) seeded++;
         }
         Assert.True(seeded >= 30,
-            $"only {seeded}/101 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
+            $"only {seeded}/102 policied tables are seeded; the zero-row proof is shrinking (FA-DB-03)");
     }
 
     [Fact]

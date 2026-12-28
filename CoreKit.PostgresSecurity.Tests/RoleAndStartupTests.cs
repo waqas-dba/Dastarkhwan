@@ -236,7 +236,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // startup validators, platform posture, CanConnect + zero pending
         // migrations for EACH of the twelve contexts, the TOTP/MFA gates,
         // the RLS activation probe (runtime role not superuser/BYPASSRLS;
-        // 101 policied tables ENABLE+FORCE+policy with GUC-bound legs and
+        // 102 policied tables ENABLE+FORCE+policy with GUC-bound legs and
         // full command coverage; named unpolicied-by-design exclusions;
         // branch legs), and finally feature-flag registry synchronization
         // under system scope. Any shortfall throws and fails this fact.

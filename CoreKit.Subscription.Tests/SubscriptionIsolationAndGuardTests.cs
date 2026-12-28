@@ -57,9 +57,10 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
     {
         Assert.True((await service.CreateFeatureAsync(new CreateFeatureRequest(
             new FeatureInput("store.digital_menu", "Digital menu", null, EntitlementType.Boolean)))).IsSuccess);
+        await PlanFixture.EnsureRegistryFeaturesAsync(service);
         var created = await service.CreatePlanAsync(new CreatePlanRequest(code, $"Plan {code}", null,
             PlanVisibility.Public, 1, false, monthlyPrice, monthlyPrice * 10, "PKR", 0, 3,
-            new[] { new EntitlementInput("store.digital_menu", true) }));
+            PlanFixture.Complete(new[] { new EntitlementInput("store.digital_menu", true) })));
         Assert.True(created.IsSuccess);
         var published = await service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess);

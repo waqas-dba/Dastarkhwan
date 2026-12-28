@@ -254,6 +254,12 @@ public sealed partial class SubscriptionService
                         else
                         {
                             string? versionMoveNote = null;
+                            var originalVersionId = row.PlanVersionId;
+                            // J-08/P2: capture current entitlements BEFORE
+                            // any version decision mutates the row; the
+                            // loss warning is computed after the decision
+                            // against the version that actually applies.
+                            var currentEntitlements = await EffectiveEntitlementMapAsync(row, ct);
                             // M-4: re-check the scheduled change against
                             // current usage at renewal. If usage grew past
                             // the pending plan, renew on the CURRENT plan
@@ -302,12 +308,48 @@ public sealed partial class SubscriptionService
                             }
                             else if (version.Id != row.PlanVersionId)
                             {
-                                var customAgreement = await IsCustomAgreementAsync(row, ct);
                                 versionMoveNote = $"Plan terms moved from version {row.PlanVersionNumber} to version {version.VersionNumber} at renewal.";
                                 row.PlanVersionId = version.Id; row.PlanId = version.PlanId; row.PlanVersionNumber = version.VersionNumber;
                                 row.PlanNameSnapshot = version.Name; row.GracePeriodDays = version.GracePeriodDays;
-                                if (!customAgreement) { row.AgreedPrice = PriceFor(version, targetCycle); row.Currency = version.Currency; }
                             }
+
+                            // Fix cycle 1 (P1-1): renewal price is
+                            // resolved on EVERY sweep renewal — ended,
+                            // expired, future-dated and FollowCatalogue
+                            // agreements reprice to catalogue even when
+                            // the plan version does not move (previously
+                            // the stored agreed price was invoiced
+                            // unconditionally in that case), a held
+                            // change reprices against the version that
+                            // actually applies, and an in-validity
+                            // KeepAgreedPrice agreement (or a legacy
+                            // negotiated price) keeps its price.
+                            var (renewalPrice, renewalCurrency, repriceNote) =
+                                await ResolveRenewalPriceAsync(row, version, ct, originalVersionId);
+                            row.AgreedPrice = renewalPrice; row.Currency = renewalCurrency;
+                            if (repriceNote is not null)
+                                versionMoveNote = (versionMoveNote is null ? "" : versionMoveNote + " ")
+                                    + repriceNote;
+
+                            // J-08/P2: the loss warning is audited only
+                            // when the version move actually applied — a
+                            // held scheduled change or held re-snapshot
+                            // loses nothing this renewal, so naming a
+                            // loss in its audit would be false.
+                            var lossWarnings = version.Id != originalVersionId
+                                ? EntitlementLossWarnings(currentEntitlements,
+                                    (await ReadEntitlementsAsync(version.Id, row.Id, ct))
+                                        .ToDictionary(x => x.FeatureKey, StringComparer.Ordinal))
+                                : (IReadOnlyList<string>)Array.Empty<string>();
+
+                            // J-08 (H-18): a version move that loses deals /
+                            // advanced reports / phone alerts names the loss
+                            // in the renewal audit (the scheduling response
+                            // warned already for scheduled changes; a same-
+                            // plan re-snapshot had no scheduling moment).
+                            if (lossWarnings.Count > 0)
+                                versionMoveNote = (versionMoveNote is null ? "" : versionMoveNote + " ")
+                                    + string.Join(" ", lossWarnings);
 
                             var periodEnd = AddCycle(periodStart, row.BillingCycle);
                             var operationKey = $"cycle:{row.Id:N}:{periodStart.Ticks}";

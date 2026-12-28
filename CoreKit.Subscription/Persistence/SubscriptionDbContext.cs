@@ -53,6 +53,7 @@ public sealed class SubscriptionDbContext : DbContext
     public DbSet<TenantAlertRead> TenantAlertReads => Set<TenantAlertRead>();
     public DbSet<SubscriptionAuditLog> AuditLogs => Set<SubscriptionAuditLog>();
     public DbSet<SubscriptionMoneyCorrection> MoneyCorrections => Set<SubscriptionMoneyCorrection>();
+    public DbSet<SubscriptionAgreement> Agreements => Set<SubscriptionAgreement>();
     public DbSet<CommissionRate> CommissionRates => Set<CommissionRate>();
     public DbSet<CommissionEnablement> CommissionEnablements => Set<CommissionEnablement>();
     public DbSet<CommissionAccrual> CommissionAccruals => Set<CommissionAccrual>();
@@ -268,6 +269,41 @@ public sealed class SubscriptionDbContext : DbContext
             e.ToTable("SUB_AuditLogs"); e.HasKey(x => x.Id); e.Property(x => x.Operation).HasMaxLength(80).IsRequired();
             e.Property(x => x.EntityType).HasMaxLength(80).IsRequired(); e.Property(x => x.EntityId).HasMaxLength(80).IsRequired();
             e.Property(x => x.Reason).HasMaxLength(500); e.HasIndex(x => new { x.TenantId, x.OccurredAtUtc });
+        });
+        b.Entity<SubscriptionAgreement>(e =>
+        {
+            // J-09: explicit agreement record, tenant-direct with the
+            // fail-closed filter; platform reads/writes bypass explicitly
+            // behind platform.subscriptions.manage. RLS policies ship in
+            // the same migration that creates the table.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("SUB_Agreements", t =>
+            {
+                t.HasCheckConstraint("CK_SUB_Agreements_Price", "\"AgreedPrice\" >= 0");
+                t.HasCheckConstraint("CK_SUB_Agreements_Validity",
+                    "\"ValidUntilUtc\" IS NULL OR \"ValidUntilUtc\" > \"ValidFromUtc\"");
+                t.HasCheckConstraint("CK_SUB_Agreements_RenewalBehaviour",
+                    "\"RenewalBehaviour\" IN ('KeepAgreedPrice', 'FollowCatalogue')");
+                t.HasCheckConstraint("CK_SUB_Agreements_Status",
+                    "\"Status\" IN ('Active', 'Ended', 'Superseded')");
+            });
+            e.HasKey(x => x.Id);
+            e.Property(x => x.AgreedPrice).HasPrecision(18, 2);
+            e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
+            e.Property(x => x.BillingCycle).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.Terms).HasMaxLength(2000).IsRequired();
+            e.Property(x => x.RenewalBehaviour).HasConversion<string>().HasMaxLength(24);
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(16);
+            e.Property(x => x.EndReason).HasMaxLength(500);
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            // One Active agreement per subscription; history rows exempt.
+            e.HasIndex(x => x.SubscriptionId).IsUnique().HasFilter("\"Status\" = 'Active'")
+                .HasDatabaseName("UX_SUB_Agreements_Subscription_Active");
+            e.HasIndex(x => new { x.TenantId, x.Status });
+            e.HasOne<TenantSubscription>().WithMany()
+                .HasForeignKey(x => new { x.TenantId, x.SubscriptionId })
+                .HasPrincipalKey(x => new { x.TenantId, x.Id })
+                .OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<SubscriptionMoneyCorrection>(e =>
         {

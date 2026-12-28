@@ -172,6 +172,7 @@ public sealed class CommissionRateHttpTests : IAsyncLifetime
     [Fact]
     public async Task PlanRate_PublishedEffectiveRateOnPublicPricing()
     {
+        await _fx.SeedRegistryFeaturesAsync();
         var (status, body) = await _fx.SendAsync(HttpMethod.Post,
             "/platform/subscriptions/plans", _platformToken,
             new
@@ -186,7 +187,7 @@ public sealed class CommissionRateHttpTests : IAsyncLifetime
                 currency = "PKR",
                 trialDays = 0,
                 gracePeriodDays = 7,
-                entitlements = Array.Empty<object>(),
+                entitlements = PlanFixtureHttp.Complete(),
                 commissionRatePercent = 3m,
             });
         Assert.True(status == HttpStatusCode.OK, $"create plan: {(int)status} {body}");

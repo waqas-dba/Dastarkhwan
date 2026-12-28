@@ -116,9 +116,11 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
                 Assert.Equal(JsonValueKind.Null, growth.GetProperty("monthlyPrice").ValueKind);
         }
 
+        // D-175: merchant self-selection retired — always refused.
         (status, body) = await Post("/subscription/plans", tenantA,
             new { planVersionId = growthVersionId, billingCycle = 0, startTrial = true });
-        Assert.True(status == HttpStatusCode.NotFound, $"choose future plan refused: {(int)status} {body}");
+        Assert.True(status == HttpStatusCode.Conflict, $"choose plan refused: {(int)status} {body}");
+        Assert.Contains("subscription.plan_assigned_by_platform", body);
 
         // ---- A buyable plan + public pricing truth ------------------------
         var basicId = await CreatePlan("BASIC_D", "Basic D", visibility: 0, monthly: 1000m,
@@ -141,15 +143,42 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         // pricing page can show the words the owner typed, not the key.
         Assert.Contains("Rider delivery", body);
 
-        // ---- Tenant subscribe → pay → reject → resubmit → verify ----------
+        // ---- Default assignment → pay → reject → resubmit → verify -------
         (status, body) = await Get("/subscription/current", tenantA);
-        Assert.Equal(HttpStatusCode.NotFound, status); // no plan yet = picker state
+        Assert.Equal(HttpStatusCode.NotFound, status); // no plan yet = setup pending
 
-        (status, body) = await Post("/subscription/plans", tenantA,
-            new { planVersionId = basicVersionId, billingCycle = 0, startTrial = true });
-        Assert.True(status == HttpStatusCode.OK, $"choose basic: {(int)status} {body}");
+        // Platform sets the default plan VERSION; the owner heals
+        // via the retry (business creation predates the default).
+        (status, body) = await Send(HttpMethod.Put, "/platform/subscription/default-plan",
+            _platform, new
+            {
+                planId = basicId, versionId = basicVersionId,
+                reason = "launch default", concurrencyToken = (string?)null,
+            });
+        Assert.True(status == HttpStatusCode.OK, $"set default: {(int)status} {body}");
         using (var doc = JsonDocument.Parse(body))
-            Assert.Equal(0, doc.RootElement.GetProperty("status").GetInt32()); // Pending (no trial, unpaid)
+        {
+            var current = doc.RootElement.GetProperty("current");
+            Assert.Equal(basicVersionId, current.GetProperty("versionId").GetString());
+            Assert.True(current.GetProperty("eligible").GetBoolean());
+            Assert.True(current.GetProperty("isCurrentVersion").GetBoolean());
+            Assert.True(current.GetProperty("isCurrentPublishedVersion").GetBoolean());
+            Assert.Equal(basicVersionId,
+                current.GetProperty("currentPublishedVersionId").GetString());
+            Assert.Equal(0, current.GetProperty("billingCycle").GetInt32()); // Monthly enum
+        }
+        (status, body) = await Post("/subscription/default-assignment/retry", tenantA, new { });
+        Assert.True(status == HttpStatusCode.OK, $"assign default: {(int)status} {body}");
+        using (var doc = JsonDocument.Parse(body))
+        {
+            Assert.Equal("assigned", doc.RootElement.GetProperty("assignmentState").GetString());
+            Assert.Equal("Pending", doc.RootElement.GetProperty("subscriptionStatus").GetString());
+            Assert.Equal(1000m, doc.RootElement.GetProperty("amountDue").GetDecimal());
+        }
+        // Kitchen verdict without subscription.view facts: Pending = paused.
+        (status, body) = await Get("/subscription/kitchen-board-access", tenantA);
+        Assert.True(status == HttpStatusCode.OK, $"kitchen verdict: {(int)status} {body}");
+        Assert.Contains("\"paused\"", body);
 
         (status, body) = await Get("/subscription/invoices?page=1&pageSize=50", tenantA);
         string invoiceId;
@@ -223,10 +252,11 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         using (var doc = JsonDocument.Parse(body))
             Assert.Equal(2, doc.RootElement.GetProperty("status").GetInt32()); // Active
 
-        // ---- Plan change (same plan, yearly) + renewal --------------------
+        // ---- Cycle change refused (D-175) + monthly renewal ---------------
         (status, body) = await Post("/subscription/plan-change", tenantA,
             new { planVersionId = basicVersionId, billingCycle = 1, atNextRenewal = true, reason = (string?)null });
-        Assert.True(status == HttpStatusCode.OK, $"cycle-only change: {(int)status} {body}");
+        Assert.True(status == HttpStatusCode.Conflict, $"cycle-only change refused: {(int)status} {body}");
+        Assert.Contains("subscription.cycle_change_not_allowed", body);
 
         (status, body) = await Post("/subscription/renewals", tenantA, null);
         Assert.True(status == HttpStatusCode.OK, $"renewal bill: {(int)status} {body}");
@@ -234,12 +264,41 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
         using (var doc = JsonDocument.Parse(body))
         {
             renewalInvoiceId = doc.RootElement.GetProperty("id").GetString()!;
-            Assert.Equal(10000m, doc.RootElement.GetProperty("outstanding").GetDecimal()); // yearly price
+            Assert.Equal(1000m, doc.RootElement.GetProperty("outstanding").GetDecimal()); // monthly preserved
         }
         // Cash recording settles it exactly.
         (status, body) = await Post($"/platform/subscriptions/{_fx.PublicTenantId}/payments/record-cash",
-            _platform, new { invoiceId = renewalInvoiceId, amount = 10000m, note = "Paid at office" });
+            _platform, new { invoiceId = renewalInvoiceId, amount = 1000m, note = "Paid at office" });
         Assert.True(status == HttpStatusCode.OK, $"record cash: {(int)status} {body}");
+
+        // ---- Pausing the current default is refused (D-175) ---------------
+        (status, body) = await Send(HttpMethod.Put,
+            $"/platform/subscriptions/plans/{basicId}/status/Inactive", _platform, new { });
+        Assert.True(status == HttpStatusCode.Conflict, $"pause default refused: {(int)status} {body}");
+        Assert.Contains("subscription.default_plan_in_use", body);
+        // Re-point the default to another eligible version, then pause.
+        var otherId = await CreatePlan("OTHER_D", "Other D", visibility: 0, monthly: 500m,
+            annual: 5000m, trialDays: 0, graceDays: 5, entitlements: PlanFixtureHttp.Complete(
+                ("ordering.delivery", true, null)));
+        (status, body) = await Post($"/platform/subscriptions/plans/{otherId}/publish", _platform,
+            new { effectiveAtUtc = DateTime.UtcNow.ToString("o") });
+        Assert.True(status == HttpStatusCode.OK, $"publish other: {(int)status} {body}");
+        string otherVersionId;
+        using (var doc = JsonDocument.Parse(body))
+            otherVersionId = doc.RootElement.GetProperty("publishedVersionId").GetString()!;
+        (status, body) = await Get("/platform/subscription/default-plan", _platform);
+        Assert.True(status == HttpStatusCode.OK, $"get default: {(int)status} {body}");
+        string token;
+        using (var doc = JsonDocument.Parse(body))
+            token = doc.RootElement.GetProperty("current")
+                .GetProperty("concurrencyToken").GetString()!;
+        (status, body) = await Send(HttpMethod.Put, "/platform/subscription/default-plan",
+            _platform, new
+            {
+                planId = otherId, versionId = otherVersionId,
+                reason = "move default", concurrencyToken = token,
+            });
+        Assert.True(status == HttpStatusCode.OK, $"re-point default: {(int)status} {body}");
 
         // ---- Pausing a plan must not break existing subscribers -----------
         (status, body) = await Send(HttpMethod.Put,

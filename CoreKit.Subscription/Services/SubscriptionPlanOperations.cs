@@ -286,6 +286,38 @@ public sealed partial class SubscriptionService
             return Fail<PlanDto>("subscription.validation", "Use draft editing and publishing operations to change plan versions.");
         var plan = await _db.Plans.Include(x => x.Versions).ThenInclude(x => x.Entitlements).FirstOrDefaultAsync(x => x.Id == planId, ct);
         if (plan is null) return Fail<PlanDto>("subscription.not_found", "Plan was not found.", 404);
+        // D-175: the current default plan cannot be paused or
+        // archived out from under new signups — that would strand
+        // every new shop in setup-pending. Change the default
+        // first, as a deliberate act; it never silently re-points.
+        if (await IsCurrentDefaultPlanAsync(planId, ct))
+            return Fail<PlanDto>("subscription.default_plan_in_use",
+                $"\"{plan.Name}\" is the default plan for new shops, so it cannot be "
+                + (status == PlanStatus.Archived ? "archived" : "paused")
+                + " yet. Choose a different default plan first, then "
+                + (status == PlanStatus.Archived ? "archive" : "pause") + " this one.", 409);
+        // D-175 fix cycle 1 (P1-2): a plan that is the TARGET of a
+        // pending plan change cannot be paused or archived either —
+        // mirror of the default guard above. Archiving an upgrade
+        // target stranded a verified payment (invoice Paid, change
+        // never applies, restriction forever, cancel refused as
+        // paid); archiving a scheduled-downgrade target stranded
+        // the renewal the same way. The pending changes must apply
+        // or be cancelled first, as a deliberate act.
+        // Platform/system operation: cross-tenant by design (permission-guarded).
+        var versionIds = plan.Versions.Select(v => v.Id).ToList();
+        if (versionIds.Count > 0 && await _db.Subscriptions.IgnoreQueryFilters().AnyAsync(x =>
+                x.PendingPlanVersionId != null && versionIds.Contains(x.PendingPlanVersionId.Value)
+                && (x.Status == SubscriptionStatus.Pending || x.Status == SubscriptionStatus.Trialing
+                    || x.Status == SubscriptionStatus.Active || x.Status == SubscriptionStatus.PastDue
+                    || x.Status == SubscriptionStatus.Suspended), ct))
+            return Fail<PlanDto>("subscription.plan_pending_change_target",
+                $"\"{plan.Name}\" cannot be "
+                + (status == PlanStatus.Archived ? "archived" : "paused")
+                + " yet: a shop is waiting to move to this plan "
+                + "(an upgrade awaiting payment, or a change scheduled for renewal). "
+                + "Let that plan change take effect or be cancelled first, then "
+                + (status == PlanStatus.Archived ? "archive" : "pause") + " this plan.", 409);
         // Platform/system operation: cross-tenant by design (permission-guarded).
         if (status == PlanStatus.Archived && await _db.Subscriptions.IgnoreQueryFilters().AnyAsync(x => x.PlanId == planId
                 && (x.Status == SubscriptionStatus.Pending || x.Status == SubscriptionStatus.Trialing
@@ -327,6 +359,13 @@ public sealed partial class SubscriptionService
             return Fail<FeatureDto>("subscription.feature_key_unknown",
                 $"Feature key '{key}' is not a key the application reads, so it would change nothing for customers and cannot be created. Pick one of the known keys instead.", 400);
         }
+        // D-175: kitchen.display is Mandatory=false by ruling —
+        // mandatory would force the board on in every plan and
+        // forbid override-off, destroying the packaging (Basic
+        // excludes the board).
+        if (key == KnownEntitlementKeys.KitchenDisplay && input.Mandatory)
+            return Fail<FeatureDto>("subscription.feature_mandatory_not_allowed",
+                "Kitchen board cannot be a mandatory feature: plans must be able to leave it out. Create it without mandatory.", 409);
         if (await _db.Features.AnyAsync(x => x.Key == key, ct)) return Fail<FeatureDto>("subscription.feature_duplicate", "Feature key already exists.", 409);
         // B2: creating a feature already mandatory must not silently make
         // live plans unassignable (see PlansBlockingMandatoryAsync).

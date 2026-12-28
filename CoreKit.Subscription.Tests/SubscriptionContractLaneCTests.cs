@@ -60,8 +60,7 @@ public sealed class SubscriptionContractLaneCTests : IDisposable
         var basic = await CreatePublishedPlanAsync("LANECBASIC");
         var pro = await CreatePublishedPlanAsync("LANECPRO", monthlyPrice: 2000m);
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(
-            new TenantPlanRequest(basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess, requested.Failure?.Code);
         Assert.Null(requested.Value!.PendingPlanChangeStatus);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
@@ -79,14 +78,16 @@ public sealed class SubscriptionContractLaneCTests : IDisposable
             overridden.Value.Entitlements.Single(e => e.FeatureKey == "store.digital_menu").Source);
 
         var change = await _service.RequestChangeAsync(
-            new ChangePlanRequest(pro.Value!.PublishedVersionId!.Value, BillingCycle.Annual, AtNextRenewal: true));
+            new ChangePlanRequest(pro.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
         Assert.True(change.IsSuccess, change.Failure?.Code);
         var current = (await _service.GetCurrentAsync()).Value!;
         Assert.Equal("Pending", current.PendingPlanChangeStatus);
         Assert.Equal(pro.Value.PublishedVersionId, current.PendingPlanVersionId);
         Assert.Equal("Plan LANECPRO", current.PendingPlanName);
-        Assert.Equal(BillingCycle.Annual, current.PendingBillingCycle);
-        Assert.NotNull(current.PendingChangeAtUtc);
+        Assert.Equal(BillingCycle.Monthly, current.PendingBillingCycle);
+        Assert.Equal(PendingChangeKinds.Upgrade, current.PendingChangeKind);
+        Assert.NotNull(current.PendingChangeInvoiceId);
+        Assert.Null(current.PendingChangeAtUtc);
         Assert.NotNull(current.PendingChangeRequestedAtUtc);
 
         // The platform list projection carries the same fields.

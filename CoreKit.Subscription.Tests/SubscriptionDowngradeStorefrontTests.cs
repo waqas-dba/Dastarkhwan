@@ -82,8 +82,7 @@ public sealed class SubscriptionDowngradeStorefrontTests : IDisposable
         var big = await CreatePublishedPlanAsync("SHOP", 3000m, storefront: true);
         var small = await CreatePublishedPlanAsync("PHONE", 1000m, storefront: false);
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(
-            new TenantPlanRequest(big, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, big, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess, requested.Failure?.Code);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
@@ -95,7 +94,7 @@ public sealed class SubscriptionDowngradeStorefrontTests : IDisposable
     }
 
     [Fact]
-    public async Task Downgrade_losing_published_menu_and_theme_is_blocked_with_plain_reason()
+    public async Task Downgrade_losing_published_menu_and_theme_schedules_with_plain_warning()
     {
         var small = await SetupAsync();
         _usage.HasPublishedMenu = true;
@@ -103,10 +102,15 @@ public sealed class SubscriptionDowngradeStorefrontTests : IDisposable
 
         var change = await _service.RequestChangeAsync(new ChangePlanRequest(small, BillingCycle.Monthly));
 
-        Assert.False(change.IsSuccess);
-        Assert.Equal("subscription.downgrade_blocked", change.Failure!.Code);
-        Assert.Contains("online menu", change.Failure.Message);
-        Assert.Contains("colours and style", change.Failure.Message);
+        // D-175 owner extension: scheduling is not blocked by
+        // usage; the loss is warned plainly, nothing is deleted,
+        // and the snapshot applies at renewal.
+        Assert.True(change.IsSuccess, change.Failure?.Code);
+        Assert.Equal(PendingChangeKinds.Downgrade, change.Value!.PendingChangeKind);
+        Assert.NotNull(change.Value.PendingChangeAtUtc);
+        var warnings = string.Join(" ", change.Value.PlanChangeWarnings ?? Array.Empty<string>());
+        Assert.Contains("online menu", warnings);
+        Assert.Contains("colours and style", warnings);
     }
 
     [Fact]

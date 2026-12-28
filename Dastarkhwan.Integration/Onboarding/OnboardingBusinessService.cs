@@ -1,4 +1,5 @@
 using CoreKit.Access.Contracts;
+using CoreKit.Subscription.Contracts;
 using CoreKit.Identity.Interfaces;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Common;
@@ -18,11 +19,22 @@ public sealed class OnboardingBusinessResult
     public bool AlreadyExisted { get; init; }
     public Guid? TenantId { get; init; }
     public string? Name { get; init; }
-    /// <summary>Always false since D-146F: business creation starts no subscription;
-    /// the owner chooses a plan explicitly in the onboarding plan step.</summary>
+    /// <summary>D-175: true exactly when a current subscription
+    /// exists after the auto-assignment step (assigned now, or an
+    /// existing one that won). False only in setup_pending.</summary>
     public bool SubscriptionStarted { get; init; }
-    /// <summary>Always null since D-146F (kept for contract compatibility).</summary>
+    /// <summary>The assigned/existing plan's name; null in
+    /// setup_pending (a private default's name never leaks before
+    /// assignment).</summary>
     public string? PlanName { get; init; }
+    /// <summary>D-175 assignment truth: "assigned" | "existing" |
+    /// "setup_pending".</summary>
+    public string AssignmentState { get; init; } = "setup_pending";
+    public string? SubscriptionStatus { get; init; }
+    public decimal? AmountDue { get; init; }
+    public string? Currency { get; init; }
+    public DateTime? PeriodEndsAtUtc { get; init; }
+    public string? Message { get; init; }
     /// <summary>Freshly re-issued access token carrying the newly provisioned tenant_id claim.</summary>
     public string? AccessToken { get; init; }
     public DateTime? AccessTokenExpiresAt { get; init; }
@@ -39,9 +51,10 @@ public sealed class OnboardingBusinessResult
 ///
 /// OWNERSHIP (D-058, ARCH-3): Integration owns the onboarding WORKFLOW — the
 /// cross-module orchestration that sequences Identity (who is calling),
-/// Tenant (create the business) and Access (provision its roles) for one
-/// signup. Subscription is deliberately not touched here since D-146F:
-/// plan selection is the owner's explicit onboarding step. The business RULES the
+/// Tenant (create the business), Access (provision its roles) and
+/// Subscription (auto-assign the platform default plan, D-175) for one
+/// signup. The merchant chooses no plan and sends no plan input.
+/// The business RULES the
 /// workflow applies live in their owning modules and are consumed only
 /// through those modules' contracts: tenant creation rules in Tenant, role
 /// provisioning in Access. This service must not re-implement another
@@ -210,16 +223,23 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
         // Tenant transaction has committed by now; idempotent ProvisionScopeAsync ensures default roles exist.
         await _maintenance.ProvisionScopeAsync(AccessScope.ForTenant(tenant.Id), ct);
 
-        // Plan selection is the owner's explicit choice during store creation
-        // (D-146F, owner directive 2026-12-10; supersedes D-026's automatic
-        // recommended-plan trial). Business creation deliberately starts NO
-        // subscription: the onboarding wizard's plan step calls
-        // POST /subscription/plans (RequestPlanAsync), which starts the chosen
-        // plan's trial when it has one, or a Pending subscription with an
-        // initial invoice when it does not. Until a plan is chosen (and, for a
-        // trial-less plan, paid and verified) the entitlement reader grants
-        // nothing, so branch creation, channel enables, menu building and
-        // ordering all refuse fail-closed — no plan, no operations.
+        // D-175 (owner 2026-12-28, reversing D-146F's merchant
+        // selection leg; no-auto-trial stands): the platform default
+        // plan is auto-assigned here, at business creation — the ONE
+        // assignment trigger (never also at store creation). The
+        // step is idempotent by tenant: an existing current
+        // subscription always wins, a retry after a failed step
+        // heals a never-subscribed/setup-pending shop (an ended
+        // cancelled/expired episode is NOT rejoined here — rejoin
+        // is the explicit Plan & bills retry), and a
+        // missing/ineligible default leaves the shell
+        // with NO subscription/invoice and setup_pending truth
+        // (operations fail closed; the heal retry in Plan & bills
+        // assigns once the platform fixes the default). Assignment
+        // failure never deletes the tenant and never claims success.
+        // No plan/cycle/trial/price input exists on this request —
+        // forged fields have nowhere to land.
+        var assignment = await AssignDefaultPlanAsync(tenant.Id, ct);
 
         if (outcome.AlreadyExisted)
         {
@@ -245,14 +265,51 @@ public sealed class OnboardingBusinessService : IOnboardingBusinessService
             AlreadyExisted = outcome.AlreadyExisted,
             TenantId = tenant.Id,
             Name = tenant.Name,
-            // D-146F: no subscription is started here (see above); the fields
-            // stay on the contract so existing clients keep parsing.
-            SubscriptionStarted = false,
-            PlanName = null,
+            SubscriptionStarted = assignment.SubscriptionStarted,
+            PlanName = assignment.PlanName,
+            AssignmentState = assignment.AssignmentState,
+            SubscriptionStatus = assignment.SubscriptionStatus,
+            AmountDue = assignment.AmountDue,
+            Currency = assignment.Currency,
+            PeriodEndsAtUtc = assignment.PeriodEndsAtUtc,
+            Message = assignment.Message,
             AccessToken = refreshedToken?.AccessToken,
             AccessTokenExpiresAt = refreshedToken?.AccessTokenExpiresAt
         };
     }
+
+    private async Task<DefaultAssignmentDto> AssignDefaultPlanAsync(
+        Guid tenantId, CancellationToken ct)
+    {
+        var assigner = _services.GetService<IDefaultPlanAssignmentService>();
+        if (assigner is null)
+        {
+            // Composition without Subscription wired (hand-built
+            // instances): honest setup_pending, never fake success.
+            _logger.LogError(
+                "Default plan assignment is not wired; tenant {TenantId} created with no plan.",
+                tenantId);
+            return SetupPending();
+        }
+        try
+        {
+            return await assigner.AssignDefaultPlanAsync(tenantId, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // Partial provisioning honesty: shell exists, operations
+            // fail closed, retry heals. This is a platform incident,
+            // not a merchant error — words say so.
+            _logger.LogError(ex,
+                "Default plan assignment failed for tenant {TenantId}; shop shell created, setup pending.",
+                tenantId);
+            return SetupPending();
+        }
+    }
+
+    private static DefaultAssignmentDto SetupPending() => new(
+        "setup_pending", false, null, null, null, null, null,
+        "Your shop is created. We are finishing its plan setup — if this does not clear soon, please contact support.");
 
     // OB-09: FluentValidation property path -> JSON camelCase field path.
     private static string JsonFieldPath(string? propertyName)

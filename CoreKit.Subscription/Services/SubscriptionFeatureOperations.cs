@@ -52,6 +52,13 @@ public sealed partial class SubscriptionService
             return Fail<FeatureDto>("subscription.feature_key_unknown",
                 $"Feature '{row.Key}' is not a key the application reads, so it cannot be made mandatory or shown on pricing. Switch those off, or delete it and use one of the known keys instead.", 409);
 
+        // D-175: kitchen.display stays Mandatory=false (see
+        // CreateFeatureAsync) — the edit path must not bless what
+        // creation refuses.
+        if (row.Key == KnownEntitlementKeys.KitchenDisplay && request.Mandatory)
+            return Fail<FeatureDto>("subscription.feature_mandatory_not_allowed",
+                "Kitchen board cannot be a mandatory feature: plans must be able to leave it out. Switch mandatory off.", 409);
+
         // Same shape rules as creation (name/unit/description limits),
         // validated through the one FeatureInputValidator with the stored
         // key/kind, so create and edit can never drift apart.

@@ -39,7 +39,7 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
     public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
     [Fact]
-    public async Task Overwriting_a_plan_change_voids_the_old_bill_and_reissues_at_the_new_price()
+    public async Task Second_plan_change_is_refused_one_pending_maximum()
     {
         var (basic, pro, max) = await CreatePlansAsync();
         var tenantId = Guid.NewGuid();
@@ -51,22 +51,22 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
         // B-14: the line names the billed (Pro) plan, not the outgoing Basic.
         Assert.Contains("Plan PRO", preIssued.Value.Lines.Single().Description);
 
-        // Overwrite with Max: the Pro-priced bill must not stay payable.
+        // D-175 owner extension: ONE pending change maximum — a
+        // second request is a plain conflict, never an overwrite.
+        // The Pro upgrade bill stays payable exactly as issued.
         var overwritten = await _service.RequestChangeAsync(new ChangePlanRequest(max, BillingCycle.Monthly));
-        Assert.True(overwritten.IsSuccess, overwritten.Failure?.Code);
-        Assert.Equal(max, overwritten.Value!.PendingPlanVersionId);
+        Assert.False(overwritten.IsSuccess);
+        Assert.Equal("subscription.plan_change_pending", overwritten.Failure!.Code);
+        Assert.Equal(409, overwritten.Failure.HttpStatus);
         _db.ChangeTracker.Clear();
-        var voided = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Id == preIssued.Value.Id);
-        Assert.Equal(InvoiceStatus.Void, voided.Status);
-
-        var reissued = await _service.RenewAsync();
-        Assert.True(reissued.IsSuccess);
-        Assert.Equal(3000m, reissued.Value!.Total);
-        Assert.Contains("Plan MAX", reissued.Value.Lines.Single().Description);
+        var standing = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Id == preIssued.Value.Id);
+        Assert.Equal(InvoiceStatus.Issued, standing.Status);
+        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
+        Assert.Equal(pro, row.PendingPlanVersionId);
     }
 
     [Fact]
-    public async Task Overwriting_a_plan_change_is_refused_when_its_bill_is_paid()
+    public async Task Second_plan_change_is_refused_even_when_first_bill_is_paid()
     {
         var (basic, pro, max) = await CreatePlansAsync();
         var tenantId = Guid.NewGuid();
@@ -85,13 +85,13 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
         var result = await _service.RequestChangeAsync(new ChangePlanRequest(max, BillingCycle.Monthly));
 
         Assert.False(result.IsSuccess);
-        Assert.Equal("subscription.plan_change_paid", result.Failure!.Code);
+        Assert.Equal("subscription.plan_change_pending", result.Failure!.Code);
         var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(pro, row.PendingPlanVersionId);
     }
 
     [Fact]
-    public async Task Overwriting_a_plan_change_is_refused_while_payment_is_under_review()
+    public async Task Second_plan_change_is_refused_while_payment_is_under_review()
     {
         var (basic, pro, max) = await CreatePlansAsync();
         var tenantId = Guid.NewGuid();
@@ -107,7 +107,7 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
         var result = await _service.RequestChangeAsync(new ChangePlanRequest(max, BillingCycle.Monthly));
 
         Assert.False(result.IsSuccess);
-        Assert.Equal("subscription.payment_pending", result.Failure!.Code);
+        Assert.Equal("subscription.plan_change_pending", result.Failure!.Code);
         var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(pro, row.PendingPlanVersionId);
     }
@@ -182,7 +182,7 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
         var (basic, _, _) = await CreatePlansAsync();
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(basic, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, basic, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var row = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Id == invoice.Id);
@@ -250,8 +250,7 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
     private async Task ActivatePaidSubscriptionAsync(Guid tenantId, Guid planVersionId, string key)
     {
         _tenant.Id = tenantId;
-        var requested = await _service.RequestPlanAsync(
-            new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, planVersionId, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess, requested.Failure?.Code);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(

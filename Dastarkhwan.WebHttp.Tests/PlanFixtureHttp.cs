@@ -9,7 +9,7 @@ namespace Dastarkhwan.WebHttp.Tests;
 /// plan state complete values. Stated values win; every unstated
 /// registry key gets its explicit fail-closed value (off / 0). Feature
 /// rows are seeded by <see cref="WebHttpFixture.SeedRegistryFeaturesAsync"/>
-/// (direct seed, like the fixture's branch row — creating thirteen
+/// (direct seed, like the fixture's branch row — creating fourteen
 /// features over HTTP would burn the platform write rate limit).
 /// </summary>
 internal static class PlanFixtureHttp

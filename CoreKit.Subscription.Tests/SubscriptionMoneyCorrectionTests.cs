@@ -60,8 +60,7 @@ public sealed class SubscriptionMoneyCorrectionTests : IDisposable
         var published = await _service.PublishAsync(created.Value!.Id, new PublishPlanRequest(_time.Now.UtcDateTime));
         Assert.True(published.IsSuccess, published.Failure?.Code);
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess, requested.Failure?.Code);
         return (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
     }
@@ -198,6 +197,50 @@ public sealed class SubscriptionMoneyCorrectionTests : IDisposable
             },
             history.Items.Select(x => x.Kind).OrderBy(k => k).ToArray());
         Assert.All(history.Items, x => Assert.False(string.IsNullOrWhiteSpace(x.Reason)));
+    }
+
+    // P2: exact-full cash replay is Approved-only. After the recorded
+    // payment is voided the bill reopens, and re-recording the same
+    // amount must record a NEW payment — never a false success
+    // returning the voided row while nothing is paid.
+    [Fact]
+    public async Task Cash_rerecorded_after_void_records_new_payment_not_false_success()
+    {
+        var invoice = await OpenInvoiceAsync();
+        var first = await _service.RecordCashPaymentAsync(TenantId,
+            new RecordCashPaymentRequest(invoice.Id, 1000m, "Counter cash"));
+        Assert.True(first.IsSuccess, first.Failure?.Code);
+        // While it stands Approved, the exact retry replays it.
+        var replay = await _service.RecordCashPaymentAsync(TenantId,
+            new RecordCashPaymentRequest(invoice.Id, 1000m, "Counter cash"));
+        Assert.True(replay.IsSuccess, replay.Failure?.Code);
+        Assert.Equal(first.Value!.Id, replay.Value!.Id);
+
+        var voided = await _service.VoidPaymentAsync(first.Value.Id,
+            new VoidPaymentRequest("Recorded against the wrong shop."));
+        Assert.True(voided.IsSuccess, voided.Failure?.Code);
+        Assert.Equal(0m, (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single().Paid);
+
+        var second = await _service.RecordCashPaymentAsync(TenantId,
+            new RecordCashPaymentRequest(invoice.Id, 1000m, "Counter cash, corrected"));
+        Assert.True(second.IsSuccess, second.Failure?.Code);
+        Assert.NotEqual(first.Value.Id, second.Value!.Id);
+        Assert.Equal(ManualPaymentStatus.Approved, second.Value.Status);
+        var settled = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
+        Assert.Equal(1000m, settled.Paid);
+        Assert.Equal(InvoiceStatus.Paid, settled.Status);
+        var payments = await _db.Payments.IgnoreQueryFilters().ToListAsync();
+        Assert.Equal(2, payments.Count);
+        Assert.Single(payments, x => x.Status == ManualPaymentStatus.Voided);
+        Assert.Single(payments, x => x.Status == ManualPaymentStatus.Approved);
+
+        // A retry of the re-recording replays the new payment; no
+        // third row appears.
+        var secondReplay = await _service.RecordCashPaymentAsync(TenantId,
+            new RecordCashPaymentRequest(invoice.Id, 1000m, "Counter cash, corrected"));
+        Assert.True(secondReplay.IsSuccess, secondReplay.Failure?.Code);
+        Assert.Equal(second.Value.Id, secondReplay.Value!.Id);
+        Assert.Equal(2, await _db.Payments.IgnoreQueryFilters().CountAsync());
     }
 
     [Fact]

@@ -102,6 +102,41 @@ internal sealed class SubscriptionPaymentRecorder
             // Platform/system operation: cross-tenant by design (permission-guarded).
             var invoice = await _db.Invoices.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
             if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
+            // Idempotent replay of an exact-full cash recording: the
+            // deterministic key below already prevented a duplicate;
+            // a retried request now returns the recorded payment
+            // instead of an invoice_settled conflict. (Partial/over
+            // recordings are legitimately repeatable real money and
+            // keep unique keys — no replay is inferred for them.)
+            // P2: only an Approved recording replays. A voided cash
+            // payment reopened the invoice, so re-recording the same
+            // amount is new money that must actually record — never a
+            // false success returning the voided row. Re-recordings
+            // after a void carry a "-r" generation key (the voided
+            // row still holds the deterministic key under the unique
+            // index), and those replay the same way.
+            var recordedKey = $"platform-cash-{invoice.Id:N}";
+            var recordedGenerationPrefix = recordedKey + "-r";
+            var recorded = await _db.Payments.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.TenantId == tenantId
+                    && (x.IdempotencyKey == recordedKey
+                        || x.IdempotencyKey.StartsWith(recordedGenerationPrefix))
+                    && x.Status == ManualPaymentStatus.Approved
+                    && x.Amount == request.Amount)
+                .OrderByDescending(x => x.SubmittedAtUtc).ThenByDescending(x => x.Id)
+                .FirstOrDefaultAsync(ct);
+            if (recorded is not null)
+            {
+                var recordedPlanName = await _db.Subscriptions.IgnoreQueryFilters()
+                    .Where(x => x.Id == invoice.SubscriptionId)
+                    .Select(x => x.PlanNameSnapshot).FirstOrDefaultAsync(ct);
+                return SubscriptionResult<ManualPaymentDto>.Success(
+                    ToPaymentDto(recorded) with
+                    {
+                        TenantId = tenantId, InvoiceNumber = invoice.Number,
+                        PlanName = recordedPlanName, Purpose = invoice.Purpose
+                    });
+            }
             var outstanding = invoice.Total - invoice.Paid;
             if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding <= 0m)
                 return Fail<ManualPaymentDto>("subscription.invoice_settled", "This invoice has no outstanding balance.", 409);
@@ -118,6 +153,15 @@ internal sealed class SubscriptionPaymentRecorder
             // Platform/system operation: cross-tenant by design (permission-guarded).
             var planName = await _db.Subscriptions.IgnoreQueryFilters().Where(x => x.Id == invoice.SubscriptionId)
                 .Select(x => x.PlanNameSnapshot).FirstOrDefaultAsync(ct);
+            var exactFull = request.Amount == outstanding;
+            // P2: the deterministic key may already be held by a
+            // voided recording (or an approved one for a different
+            // amount after a refund reopened part of the bill). The
+            // unique index would refuse the re-recording outright, so
+            // it takes a "-r" generation key — and a fresh receipt
+            // reference — instead of colliding with the earlier row.
+            var deterministicKeyTaken = exactFull && await _db.Payments.IgnoreQueryFilters()
+                .AnyAsync(x => x.TenantId == tenantId && x.IdempotencyKey == recordedKey, ct);
             var payment = new ManualPayment
             {
                 Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id,
@@ -127,14 +171,16 @@ internal sealed class SubscriptionPaymentRecorder
                 // Exact full settlement keeps the deterministic key (one
                 // recording per invoice); partial/over recordings are
                 // legitimately repeatable, so they carry a unique key.
-                IdempotencyKey = request.Amount == outstanding
-                    ? $"platform-cash-{invoice.Id:N}"
-                    : $"platform-cash-{invoice.Id:N}-{Guid.NewGuid():N}",
+                IdempotencyKey = exactFull && !deterministicKeyTaken
+                    ? recordedKey
+                    : exactFull
+                        ? $"{recordedKey}-r{Guid.NewGuid():N}"
+                        : $"{recordedKey}-{Guid.NewGuid():N}",
                 Amount = request.Amount, Currency = invoice.Currency, Method = PaymentMethod.Cash.ToString(),
                 // The system receipt reference for cash: it embeds the unique invoice number,
                 // so the reference-uniqueness rule (SUB-04/D-027(c)) can never collide with a
                 // payment for another invoice.
-                Reference = request.Amount == outstanding
+                Reference = exactFull && !deterministicKeyTaken
                     ? $"CASH-{invoice.Number}"
                     : $"CASH-{invoice.Number}-{Guid.NewGuid():N}"[..40],
                 PaidAtUtc = UtcNow, Remarks = note,

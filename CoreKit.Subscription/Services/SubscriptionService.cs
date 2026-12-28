@@ -532,7 +532,8 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // ---------------------------------------------------------------------------
 
     private async Task VoidOpenInvoicesAsync(TenantSubscription row, DateTime? periodStartAtOrAfter, CancellationToken ct,
-        string? purpose = null, string? voidReason = null)
+        string? purpose = null, string? voidReason = null,
+        IReadOnlyCollection<Guid>? invoiceIds = null)
     {
         // Platform/system operation: cross-tenant by design (the lifecycle
         // sweep and platform paths run without the owning tenant ambient).
@@ -540,8 +541,14 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         // Bills B1 voids only the PlanChange bill a cancelled scheduled
         // change priced, leaving a Renewal bill for the same period due);
         // the optional reason is what the invoice.voided audit records.
+        // The optional id set narrows further to exactly the bills the
+        // caller scoped (D-175 fix cycle 1, P1-1): cancelling a pending
+        // upgrade passes only the PlanChange bills issued for THAT
+        // request, so an unrelated pre-existing open PlanChange renewal
+        // bill is never voided by the cancel.
         var open = await _db.Invoices.IgnoreQueryFilters()
             .Where(x => x.SubscriptionId == row.Id
+                && (invoiceIds == null || invoiceIds.Contains(x.Id))
                 && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
                 && x.Paid < x.Total
                 // BILL-07 (§8.2): commission debt is never voided by a
@@ -658,12 +665,31 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     {
         string? pendingPlanName = null;
         Guid? pendingPlanId = null;
+        Guid? pendingChangeInvoiceId = null;
+        decimal? pendingChangePrice = null;
         if (row.PendingPlanVersionId is { } pendingId)
         {
             var pending = await _db.PlanVersions.AsNoTracking().Where(x => x.Id == pendingId)
-                .Select(x => new { x.Name, x.PlanId }).FirstOrDefaultAsync(ct);
+                .Select(x => new { x.Name, x.PlanId, x.MonthlyPrice, x.AnnualPrice })
+                .FirstOrDefaultAsync(ct);
             pendingPlanName = pending?.Name;
             pendingPlanId = pending?.PlanId;
+            pendingChangePrice = pending is null ? null
+                : (row.PendingBillingCycle ?? row.BillingCycle) == BillingCycle.Annual
+                    ? pending.AnnualPrice : pending.MonthlyPrice;
+            // D-175 upgrade: name the open upgrade bill so Plan &
+            // bills can take the owner straight to payment. Scoped
+            // to bills issued for THIS request (P1-1 family): an
+            // unrelated pre-existing open PlanChange bill must never
+            // be named as the upgrade bill.
+            if (row.PendingChangeKind == PendingChangeKinds.Upgrade)
+                pendingChangeInvoiceId = await _db.Invoices.IgnoreQueryFilters().AsNoTracking()
+                    .Where(x => x.SubscriptionId == row.Id && x.Purpose == "PlanChange"
+                        && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
+                        && (row.PendingChangeRequestedAtUtc == null
+                            || x.IssuedAtUtc >= row.PendingChangeRequestedAtUtc.Value))
+                    .OrderByDescending(x => x.IssuedAtUtc)
+                    .Select(x => (Guid?)x.Id).FirstOrDefaultAsync(ct);
         }
         // B3: an earlier episode of this tenant already consumed the
         // plan-default trial (durable TrialStartedAtUtc marker, F-01).
@@ -674,7 +700,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             .AnyAsync(x => x.TenantId == row.TenantId && x.Id != row.Id
                 && x.TrialStartedAtUtc != null && x.TrialStartedAtUtc <= row.StartsAtUtc, ct);
         return Summary(row, await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct), pendingPlanName,
-            trialAlreadyUsed, pendingPlanId);
+            trialAlreadyUsed, pendingPlanId, pendingChangeInvoiceId, pendingChangePrice);
     }
 
     // D-146C: the one summary projection — pending plan-change markers ride
@@ -683,7 +709,8 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     // composed by the Integration endpoint layer.
     private SubscriptionSummaryDto Summary(TenantSubscription row,
         IReadOnlyList<EntitlementInput> entitlements, string? pendingPlanName, bool trialAlreadyUsed = false,
-        Guid? pendingPlanId = null)
+        Guid? pendingPlanId = null, Guid? pendingChangeInvoiceId = null,
+        decimal? pendingChangePrice = null)
         => new(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
             row.PlanNameSnapshot, row.PlanVersionNumber, row.Status, row.BillingCycle, row.AgreedPrice,
             row.Currency, row.StartsAtUtc, row.CurrentPeriodEndsAtUtc, row.TrialEndsAtUtc, row.GraceEndsAtUtc,
@@ -692,12 +719,25 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             PendingBillingCycle: row.PendingBillingCycle, PendingChangeAtUtc: row.PendingChangeAtUtc,
             PendingChangeRequestedAtUtc: row.PendingChangeRequestedAtUtc,
             PendingPlanChangeStatus: row.PendingPlanVersionId is null ? null : "Pending",
+            PendingChangeKind: row.PendingChangeKind,
+            PendingChangeInvoiceId: pendingChangeInvoiceId,
             TrialAlreadyUsed: trialAlreadyUsed,
             EffectiveStatus: EffectiveStatusOf(row, UtcNow),
             // Null exactly when no change is pending (the version lookup
             // above only runs for a recorded pending version).
             PendingPlanId: pendingPlanId,
-            CancellationReason: row.CancellationReason);
+            CancellationReason: row.CancellationReason,
+            // D-175 FE reconciliation: direction/price/restriction
+            // derived from the same pending markers the reader
+            // enforces, so the surface can never disagree with
+            // the gate. A pre-extension scheduled row (kind null)
+            // behaves as a downgrade and reads as one.
+            PendingChangeDirection: row.PendingPlanVersionId is null ? null
+                : row.PendingChangeKind ?? PendingChangeKinds.Downgrade,
+            PendingChangePrice: row.PendingPlanVersionId is null ? null : pendingChangePrice,
+            OperationsRestricted: row.PendingChangeKind == PendingChangeKinds.Upgrade,
+            RestrictionReason: row.PendingChangeKind == PendingChangeKinds.Upgrade
+                ? "upgrade_payment_pending" : null);
 
     // Audit B-07: the entitlement reader's effective-status computation
     // (SubscriptionEntitlementReader.GetStatusAsync), shared so the summary
@@ -739,10 +779,24 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         var pendingIds = rows.Where(x => x.PendingPlanVersionId is not null)
             .Select(x => x.PendingPlanVersionId!.Value).Distinct().ToArray();
         var pendingVersions = pendingIds.Length == 0
-            ? new Dictionary<Guid, (string Name, Guid PlanId)>()
+            ? new Dictionary<Guid, (string Name, Guid PlanId, decimal MonthlyPrice, decimal AnnualPrice)>()
             : (await _db.PlanVersions.AsNoTracking().Where(x => pendingIds.Contains(x.Id))
-                .Select(x => new { x.Id, x.Name, x.PlanId }).ToListAsync(ct))
-                .ToDictionary(x => x.Id, x => (x.Name, x.PlanId));
+                .Select(x => new { x.Id, x.Name, x.PlanId, x.MonthlyPrice, x.AnnualPrice }).ToListAsync(ct))
+                .ToDictionary(x => x.Id, x => (x.Name, x.PlanId, x.MonthlyPrice, x.AnnualPrice));
+        // D-175: open upgrade bills for the page, one query.
+        var upgradeSubscriptionIds = rows
+            .Where(x => x.PendingChangeKind == PendingChangeKinds.Upgrade)
+            .Select(x => x.Id).ToArray();
+        var upgradeInvoices = upgradeSubscriptionIds.Length == 0
+            ? new Dictionary<Guid, Guid>()
+            : (await _db.Invoices.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => upgradeSubscriptionIds.Contains(x.SubscriptionId)
+                    && x.Purpose == "PlanChange"
+                    && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue))
+                .OrderByDescending(x => x.IssuedAtUtc)
+                .Select(x => new { x.SubscriptionId, x.Id }).ToListAsync(ct))
+                .GroupBy(x => x.SubscriptionId)
+                .ToDictionary(g => g.Key, g => g.First().Id);
         if (overrides.Count > 0)
         {
             // B5: overrides on inactive/missing features drop out, matching
@@ -784,12 +838,18 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
                 foreach (var value in tenantOverrides.Values)
                     if (values.All(x => x.FeatureKey != value.FeatureKey)) values.Add(value);
             }
-            (string Name, Guid PlanId)? pending = row.PendingPlanVersionId is { } pid
+            (string Name, Guid PlanId, decimal MonthlyPrice, decimal AnnualPrice)? pending =
+                row.PendingPlanVersionId is { } pid
                 && pendingVersions.TryGetValue(pid, out var version) ? version : null;
             return Summary(row, values, pending?.Name,
                 trialMarkers.Any(m => m.TenantId == row.TenantId && m.Id != row.Id
                     && m.TrialStartedAtUtc <= row.StartsAtUtc),
-                pending?.PlanId);
+                pending?.PlanId,
+                upgradeInvoices.TryGetValue(row.Id, out var upgradeInvoiceId)
+                    ? upgradeInvoiceId : null,
+                pending is null ? null
+                    : (row.PendingBillingCycle ?? row.BillingCycle) == BillingCycle.Annual
+                        ? pending.Value.AnnualPrice : pending.Value.MonthlyPrice);
         }).ToArray();
     }
 
@@ -821,6 +881,18 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             warnings.Add($"Advanced reports are not included {subject}: the basic sales summary and exporting your orders stay available.");
         if (Lost(KnownEntitlementKeys.NotificationsPushAlerts))
             warnings.Add($"Phone alerts are not included {subject}: alerts inside the app keep working, but new-order alerts will not reach your phone.");
+        // D-175: losing the kitchen board never strands orders
+        // (Orders-page Preparing/Ready and ticket printing keep
+        // working), so it warns like deals/reports/alerts instead
+        // of blocking. A legacy shop (no explicit current value,
+        // board grandfathered) moving to an explicit off is a real
+        // loss too, so absent-current counts here.
+        var kitchenLost = (!current.TryGetValue(KnownEntitlementKeys.KitchenDisplay, out var kitchenCur)
+                || kitchenCur.BooleanValue == true)
+            && target.TryGetValue(KnownEntitlementKeys.KitchenDisplay, out var kitchenNext)
+            && kitchenNext.BooleanValue != true;
+        if (kitchenLost)
+            warnings.Add($"Kitchen board is not included {subject}: orders keep working in Orders, but the kitchen board screen will stop showing.");
         return warnings;
     }
 

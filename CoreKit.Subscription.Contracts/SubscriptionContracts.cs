@@ -207,14 +207,15 @@ public sealed record KnownEntitlementKeyDto(string Key, EntitlementType Type, st
 
 /// <summary>
 /// The single backend source of truth for entitlement keys consumed by
-/// application code (audited 2026-12-11, extended 2026-12-20 and
-/// 2026-12-21: every GetEntitlementAsync / HasFeatureAsync call site
-/// resolves to one of these thirteen — twelve through Store's
-/// StoreFeatureKeys constants (that class stays a literal mirror
-/// because Store.Contracts references no other project by architecture
-/// rule; a Store.Tests pin asserts the two never drift) plus
-/// notifications.push_alerts, read by the Notifications module and
-/// deliberately not Store's. Feature creation
+/// application code (audited 2026-12-11, extended 2026-12-20,
+/// 2026-12-21 and 2026-12-28 (D-175): every GetEntitlementAsync /
+/// HasFeatureAsync call site resolves to one of these fourteen —
+/// twelve through Store's StoreFeatureKeys constants (that class
+/// stays a literal mirror because Store.Contracts references no
+/// other project by architecture rule; a Store.Tests pin asserts
+/// the two never drift) plus notifications.push_alerts, read by
+/// the Notifications module, and kitchen.display, read by the
+/// Integration kitchen-board gate — neither is Store's. Feature creation
 /// validates against this registry: a known key created with the wrong
 /// kind is refused, and an unknown key is refused unconditionally
 /// (T6-01). Adding a key here without code that reads it, or code
@@ -235,6 +236,7 @@ public static class KnownEntitlementKeys
     public const string ReportsAdvanced = "reports.advanced";
     public const string CatalogDeals = "catalog.deals";
     public const string NotificationsPushAlerts = "notifications.push_alerts";
+    public const string KitchenDisplay = "kitchen.display";
 
     // Plain names are the lane-13 matrix words the frontend already uses
     // for pricing/pickers; the two Numeric keys are counts, so their
@@ -292,6 +294,28 @@ public static class KnownEntitlementKeys
             "Allows phone alerts for new orders, plan and payment reminders, and account safety alerts. Alerts inside the app keep working without it.",
             "Notifications",
             "Phone alerts"),
+        // Owner 2026-12-28 (D-175): the kitchen BOARD screen only.
+        // Definition only — no plan values are invented in code and
+        // nothing seeds true; Basic does NOT include it (owner
+        // ruling), higher plans may. Mandatory=false is part of the
+        // ruling: the feature row must never be made mandatory
+        // (that would force the board on in every plan and forbid
+        // override-off, destroying the packaging) — create/update
+        // refuse mandatory=true for this key. Scope is the board
+        // surface (kitchen queue + kitchen transitions to
+        // Preparing/Ready) only: moving orders to Preparing/Ready
+        // from Orders and printing kitchen tickets stay available
+        // without it, so a shop without the board can still cook.
+        // Cutover (values before enforcement): a pinned plan
+        // version with NO explicit kitchen.display value is a
+        // pre-key legacy shop and keeps the board until renewal or
+        // an override gives an explicit value; explicit false
+        // denies, explicit true allows. See
+        // ISubscriptionEntitlementReader.GetKitchenBoardAccessAsync.
+        new KnownEntitlementKeyDto(KitchenDisplay, EntitlementType.Boolean,
+            "Shows the kitchen board screen — the kitchen queue screen where kitchen staff start preparing orders and mark them ready. Without it, orders can still be moved to Preparing and Ready from the Orders page, and kitchen ticket printing keeps working.",
+            "Kitchen",
+            "Kitchen board"),
     };
 
     private static readonly IReadOnlyDictionary<string, KnownEntitlementKeyDto> ByKey =
@@ -343,6 +367,21 @@ public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, Pla
 /// CancellationReason (2026-12-16, additive) projects the stored reason
 /// recorded with a scheduled/performed cancellation (cleaned, max 500);
 /// null when none was given or the cancellation was undone.</summary>
+/// <summary>D-175 owner extension: the two pending plan-change
+/// kinds. Upgrade = full target price invoiced at request, no
+/// proration/credit/refund, renewal date preserved, entitlements
+/// switch only after verified payment, normal operations
+/// restricted while the upgrade bill is unpaid/awaiting
+/// verification. Downgrade = scheduled at next renewal, current
+/// entitlements until then, no refund/credit, snapshot applies at
+/// the effective date, over-limit resources are never auto-deleted
+/// (additions over the new limits are refused instead).</summary>
+public static class PendingChangeKinds
+{
+    public const string Upgrade = "Upgrade";
+    public const string Downgrade = "Downgrade";
+}
+
 public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId, Guid PlanVersionId, string PlanName,
     int PlanVersion, SubscriptionStatus Status, BillingCycle BillingCycle, decimal AgreedPrice, string Currency,
     DateTime StartsAtUtc, DateTime? CurrentPeriodEndsAtUtc, DateTime? TrialEndsAtUtc, DateTime? GraceEndsAtUtc,
@@ -351,6 +390,10 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
     Guid? PendingPlanVersionId = null, string? PendingPlanName = null,
     BillingCycle? PendingBillingCycle = null, DateTime? PendingChangeAtUtc = null,
     DateTime? PendingChangeRequestedAtUtc = null, string? PendingPlanChangeStatus = null,
+    // D-175 owner extension (additive): "Upgrade" (invoice issued,
+    // restricted until verified payment) or "Downgrade" (scheduled
+    // at renewal); PendingChangeInvoiceId is the upgrade bill to pay.
+    string? PendingChangeKind = null, Guid? PendingChangeInvoiceId = null,
     bool TrialAlreadyUsed = false,
     // Audit B-07 (additive): the entitlement reader's effective status at
     // read time, which can differ from the stored Status between period/
@@ -364,7 +407,19 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
     // deals keep working; only new creation/reporting/alerting stops),
     // so the owner hears about them at scheduling time, not after.
     // Populated on the scheduling response only; null elsewhere.
-    IReadOnlyList<string>? PlanChangeWarnings = null);
+    IReadOnlyList<string>? PlanChangeWarnings = null,
+    // D-175 FE reconciliation (additive): same facts as
+    // PendingChangeKind under the names the Plan & bills surface
+    // reads. PendingChangeDirection is "Upgrade"/"Downgrade"
+    // (a pre-extension scheduled row reads "Downgrade" — that is
+    // how it behaves), null when nothing is pending.
+    // PendingChangePrice is the target version's catalogue price
+    // for the (preserved) cycle. OperationsRestricted is true
+    // exactly while an upgrade invoice is unpaid / awaiting
+    // verification; RestrictionReason is then the stable code
+    // "upgrade_payment_pending", else null.
+    string? PendingChangeDirection = null, decimal? PendingChangePrice = null,
+    bool OperationsRestricted = false, string? RestrictionReason = null);
 // MVP-18 recorded default: trial is OPT-IN (D-146F no auto-trial);
 // an untouched choice never starts a trial.
 /// <summary>MVP-19: platform attention counts (pending/ageing payments,
@@ -747,6 +802,147 @@ public sealed record EffectiveEntitlementDto(string FeatureKey, EntitlementType 
 public sealed record OperationsEntitledDto(bool IsEntitled, SubscriptionStatus? EffectiveStatus,
     string ReasonCode, string Message);
 
+/// <summary>D-175: one included feature/limit of a default-plan
+/// option, in plain words for the platform card. Value is already
+/// formatted ("On" / "Off" / "5" / "Unlimited") — clients never
+/// humanize keys or values themselves.</summary>
+public sealed record DefaultPlanFeatureDto(string Key, string Name, string Value);
+
+/// <summary>D-175: the platform's current default plan (the plan
+/// every NEW shop is auto-assigned at business creation), resolved
+/// to its current published version for display. Version/price
+/// facts are null when the plan currently has no published,
+/// already-effective version; Eligible + EligibilityIssues say
+/// plainly whether new shops can be assigned it right now (a
+/// default that rotted after being set — paused, incomplete —
+/// stays visible here instead of silently assigning nothing).
+/// BillingCycle is always Monthly (the enum, serialized like
+/// every other subscription DTO): auto-assignment's cycle is
+/// server-fixed, never a browser or config choice. IsPrivate
+/// defaults are allowed and must never leak into the merchant
+/// catalogue or plan-change pickers. ChangedByName is composed by
+/// the Integration endpoint from Identity facts (Subscription
+/// never resolves user names); ChangedById rides along for that
+/// composition. ConcurrencyToken is the optimistic-concurrency
+/// stamp the next PUT must echo.</summary>
+public sealed record DefaultPlanCurrentDto(Guid PlanId, string PlanName,
+    Guid? VersionId, int? VersionNumber, decimal? Price, string? Currency,
+    BillingCycle BillingCycle, bool IsPrivate, bool Eligible,
+    IReadOnlyList<string> EligibilityIssues, string? ChangedByName,
+    DateTime ChangedAtUtc, string? Reason, string ConcurrencyToken,
+    decimal? CommissionRatePercent, Guid? ChangedById = null,
+    // D-175 owner extension: the default is a specific VERSION.
+    // IsCurrentVersion is false when a newer published version of
+    // the same plan exists — new shops still get the configured
+    // version until the admin re-points; Latest* names the newer
+    // version so the card can flag it.
+    bool IsCurrentVersion = true, Guid? LatestVersionId = null,
+    int? LatestVersionNumber = null,
+    // FE reconciliation aliases of the three fields above:
+    // IsCurrentPublishedVersion == IsCurrentVersion;
+    // CurrentPublishedVersion* == Latest* (the plan's newest
+    // published effective version, which equals the configured
+    // version when IsCurrentPublishedVersion is true).
+    bool IsCurrentPublishedVersion = true,
+    Guid? CurrentPublishedVersionId = null,
+    int? CurrentPublishedVersionNumber = null);
+
+/// <summary>D-175: one plan the platform may pick as the default
+/// right now — published, current version complete with an
+/// explicit value for every registry key, mandatory features
+/// satisfied. Private plans are included (platform surface only).
+/// Price is the monthly catalogue price a new shop would be
+/// billed; CommissionRatePercent is the resolved version's plan
+/// commission leg (null = inherit platform) so the card shows
+/// what every new shop would carry when commission enables.</summary>
+public sealed record DefaultPlanOptionDto(Guid PlanId, string PlanName,
+    Guid VersionId, int VersionNumber, decimal Price, string Currency,
+    BillingCycle BillingCycle, bool IsPrivate, decimal? CommissionRatePercent,
+    IReadOnlyList<DefaultPlanFeatureDto> Features,
+    // True when this is the plan's newest published effective
+    // version; older eligible versions are listed too because the
+    // default may deliberately pin one.
+    bool IsCurrentVersion = true,
+    bool IsCurrentPublishedVersion = true);
+
+/// <summary>D-175: one structured default-plan change (old/new
+/// plan, actor, reason, time) — reconstructable without parsing
+/// audit reason text. OldPlanName is null for the first setting.
+/// ChangedByName is endpoint-composed like the current row's.</summary>
+public sealed record DefaultPlanHistoryDto(string? OldPlanName, string NewPlanName,
+    string? ChangedByName, string Reason, DateTime ChangedAtUtc,
+    Guid? ChangedById = null, int? OldVersionNumber = null,
+    int? NewVersionNumber = null);
+
+/// <summary>D-175: one shop whose default assignment failed and
+/// which still has no current subscription — the platform
+/// attention surface for a missing/ineligible default, so the
+/// failure is discovered by the platform, not by merchants.
+/// TenantName is endpoint-composed from Tenant facts.</summary>
+public sealed record DefaultAssignmentFailureDto(Guid TenantId, string? TenantName,
+    string Reason, DateTime OccurredAtUtc);
+
+/// <summary>D-175: default-plan attention facts: recent
+/// unresolved assignment failures (newest first, one per shop)
+/// and how many shops currently have no current subscription.</summary>
+public sealed record DefaultPlanAttentionDto(
+    IReadOnlyList<DefaultAssignmentFailureDto> AssignmentFailures,
+    int PlanLessTenantCount);
+
+/// <summary>D-175: GET/PUT /platform/subscription/default-plan
+/// shape. Current is null when no default has ever been set —
+/// new shops then get NO subscription (explicit setup-pending,
+/// never a silent fallback plan).</summary>
+public sealed record DefaultPlanSettingsDto(DefaultPlanCurrentDto? Current,
+    IReadOnlyList<DefaultPlanOptionDto> EligiblePlans,
+    IReadOnlyList<DefaultPlanHistoryDto> History,
+    DefaultPlanAttentionDto Attention);
+
+/// <summary>D-175: set the default plan VERSION (PlanId +
+/// VersionId; the version must belong to the plan). Reason is
+/// required (a pricing/entitlement decision for every future
+/// shop). ConcurrencyToken echoes the token from the last GET
+/// (null when no default is set yet); a stale token is a plain
+/// 409, never a silent last-write-wins.</summary>
+public sealed record SetDefaultPlanRequest(Guid PlanId, string? Reason,
+    string? ConcurrencyToken = null, Guid VersionId = default);
+
+/// <summary>D-175: the truthful outcome of one default-assignment
+/// attempt (business creation, heal retry). AssignmentState is
+/// "assigned" (this attempt created the subscription),
+/// "existing" (a current subscription already existed and always
+/// wins — never replaced or corrected to the default), or
+/// "setup_pending" (no default configured, or the default is
+/// ineligible: the shop shell exists, NO subscription or invoice
+/// was created, operations stay fail-closed, and a later retry
+/// heals once the platform fixes the default; ALSO the answer
+/// when business creation re-runs for a shop whose episode has
+/// ended — SubscriptionStatus then names the ended status and
+/// nothing is assigned, because rejoin is the explicit retry
+/// endpoint, never an onboarding side effect).
+/// SubscriptionStarted is true exactly when a current
+/// subscription exists after the attempt. Auto-assignment is not
+/// payment: a paid default lands Pending with AmountDue owed and
+/// the period clock already running from assignment; a free
+/// default lands Active with AmountDue 0. Trial is forced to 0
+/// even when the plan version carries trial days.</summary>
+public sealed record DefaultAssignmentDto(string AssignmentState,
+    bool SubscriptionStarted, string? PlanName, string? SubscriptionStatus,
+    decimal? AmountDue, string? Currency, DateTime? PeriodEndsAtUtc,
+    string Message);
+
+/// <summary>D-175 kitchen-board verdict for staff surfaces,
+/// readable without subscription.view and carrying no billing
+/// facts. State is "included" (entitled + explicit true),
+/// "not_included" (entitled + explicit false / mis-typed /
+/// inactive feature), "legacy_included" (entitled + no explicit
+/// value on the pinned version — a pre-key shop grandfathered
+/// until renewal/override states a value), or "paused" (no
+/// entitled subscription: none, Pending, Suspended, Expired or
+/// Cancelled — the board refuses, but the plan may include it
+/// once the shop is entitled again).</summary>
+public sealed record KitchenBoardAccessDto(string State);
+
 /// <summary>Usage facts Subscription needs for safer downgrades (B-10).
 /// Implemented in Integration over Store contracts; Subscription itself
 /// never references Store. Null/unavailable fails closed for a reduction.</summary>
@@ -959,6 +1155,21 @@ public interface IPlatformSubscriptionService
     /// test fakes compiling; SubscriptionService implements the filter.</summary>
     Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, string? operation, CancellationToken ct = default)
         => ListAuditAsync(tenantId, page, pageSize, ct);
+    /// <summary>D-175: the default-plan card read (current default,
+    /// eligible plans, structured history, assignment attention).
+    /// platform.subscriptions.manage, read fresh — never cached.
+    /// Default body keeps fakes compiling.</summary>
+    Task<SubscriptionResult<DefaultPlanSettingsDto>> GetDefaultPlanAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<DefaultPlanSettingsDto>.Fail(
+            "subscription.not_found", "Default plan settings are not available.", 404));
+    /// <summary>D-175: set/change the default plan for NEW shops
+    /// only — existing shops are never touched. Eligible plans
+    /// only, reason required, optimistic concurrency (stale token
+    /// = plain 409). Returns the fresh GET shape.</summary>
+    Task<SubscriptionResult<DefaultPlanSettingsDto>> SetDefaultPlanAsync(
+        SetDefaultPlanRequest request, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<DefaultPlanSettingsDto>.Fail(
+            "subscription.not_found", "Default plan settings are not available.", 404));
 }
 
 /// <summary>
@@ -1018,6 +1229,25 @@ public interface ITenantSubscriptionService
     Task<SubscriptionResult<OperationsEntitledDto>> GetOperationsEntitledAsync(CancellationToken ct = default)
         => Task.FromResult(SubscriptionResult<OperationsEntitledDto>.Success(
             new OperationsEntitledDto(false, null, "no_subscription", "No active plan was found.")));
+    /// <summary>D-175 heal/rejoin: idempotently assign the
+    /// platform default plan to the caller's own shop when it has
+    /// no current subscription (covers a missing-default signup
+    /// after the platform fixes the default, and rejoin after
+    /// cancel/expire — rejoin is default re-assignment, never
+    /// merchant self-selection). An existing current subscription
+    /// always wins. subscription.manage, fresh-checked.
+    /// Default body keeps fakes compiling.</summary>
+    Task<SubscriptionResult<DefaultAssignmentDto>> RetryDefaultAssignmentAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<DefaultAssignmentDto>.Fail(
+            "subscription.not_found", "Default assignment is not available.", 404));
+    /// <summary>D-175: kitchen-board verdict for any authenticated
+    /// tenant member — deliberately NO subscription.view, so
+    /// kitchen staff without billing visibility still get a
+    /// truthful included/not-included/paused answer. No billing
+    /// facts. Default body keeps fakes compiling.</summary>
+    Task<SubscriptionResult<KitchenBoardAccessDto>> GetKitchenBoardAccessAsync(CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<KitchenBoardAccessDto>.Success(
+            new KitchenBoardAccessDto("paused")));
     Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     Task<IReadOnlyList<PaymentInstructionDto>> ListTenantPaymentInstructionsAsync(CancellationToken ct = default);
     Task<SubscriptionPage<TenantAlertDto>> ListTenantAlertsAsync(int page, int pageSize, CancellationToken ct = default);
@@ -1234,6 +1464,37 @@ public interface ISubscriptionEntitlementReader
     /// reader overrides it.</summary>
     Task<bool> HasFeatureForNotificationsAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
         => HasFeatureAsync(tenantId, featureKey, ct);
+    /// <summary>D-175: the kitchen-board verdict with the
+    /// values-before-enforcement cutover rule — entitled +
+    /// explicit Boolean true = "included"; entitled + explicit
+    /// false / mis-typed numeric / inactive feature =
+    /// "not_included" (strict Boolean, fail closed); entitled +
+    /// NO explicit value on the pinned version (and no override)
+    /// = "legacy_included" (pre-key shop, grandfathered until
+    /// renewal/override states a value, so existing boards never
+    /// switch off on deploy); no entitled episode (none /
+    /// Pending / Suspended / Expired / Cancelled) = "paused".
+    /// An explicit override always wins over the plan value.
+    /// Default body derives the same states from
+    /// GetEntitlementAsync + GetStatusAsync for fakes; the real
+    /// reader overrides it with the precise row-level read
+    /// (inactive-feature and override shapes included).</summary>
+    async Task<KitchenBoardAccessDto> GetKitchenBoardAccessAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        var entitlement = await GetEntitlementAsync(
+            tenantId, KnownEntitlementKeys.KitchenDisplay, ct);
+        if (entitlement.Configured)
+            return new KitchenBoardAccessDto(
+                entitlement.Type == EntitlementType.Boolean
+                    && entitlement.BooleanValue == true
+                    ? "included" : "not_included");
+        var status = await GetStatusAsync(tenantId, ct);
+        return new KitchenBoardAccessDto(
+            status is SubscriptionStatus.Active or SubscriptionStatus.Trialing
+                or SubscriptionStatus.PastDue
+                ? "legacy_included" : "paused");
+    }
     Task<decimal?> GetNumericLimitAsync(Guid tenantId, string featureKey, CancellationToken ct = default);
     Task<bool> IsWithinLimitAsync(Guid tenantId, string featureKey, decimal currentUsage, CancellationToken ct = default);
     Task<SubscriptionStatus?> GetStatusAsync(Guid tenantId, CancellationToken ct = default);
@@ -1268,6 +1529,24 @@ public interface IEntitlementChangeNotifier
     /// active flag flipped): the feature's scope is platform-wide, so every
     /// tenant's answer for that key may have changed.</summary>
     void NotifyFeatureEntitlementChanged(string featureKey);
+}
+
+/// <summary>D-175: trusted system entry for default-plan
+/// auto-assignment at business creation. The ONLY production
+/// caller is Integration's onboarding workflow (after the tenant
+/// and its roles exist); endpoint handlers must never call this
+/// — merchants reach assignment through business creation or the
+/// permission-guarded heal retry, never by naming a tenant.
+/// Idempotent by tenant: an existing current subscription always
+/// wins; missing/ineligible default creates nothing and answers
+/// setup_pending truthfully. This onboarding entry heals only a
+/// never-subscribed / setup-pending shop — an ended
+/// (cancelled/expired) episode is NOT rejoined here; rejoin is
+/// the explicit retry endpoint. No plan/cycle/trial/price input
+/// exists on this surface by design.</summary>
+public interface IDefaultPlanAssignmentService
+{
+    Task<DefaultAssignmentDto> AssignDefaultPlanAsync(Guid tenantId, CancellationToken ct = default);
 }
 
 /// <summary>Audit F-04: permanent tenant deletion purge. Trusted system

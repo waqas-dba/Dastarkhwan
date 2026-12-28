@@ -10,7 +10,7 @@ using Xunit;
 
 namespace CoreKit.Subscription.Tests;
 
-/// <summary>Review R3 (M-4): downgrade re-check at renewal + platform
+/// <summary>Review R3 (M-4), D-175 amended: downgrade applies at renewal + platform
 /// force-override path.</summary>
 public sealed class ReviewRound3SubscriptionTests : IDisposable
 {
@@ -64,8 +64,7 @@ public sealed class ReviewRound3SubscriptionTests : IDisposable
         var small = await CreatePublishedPlanAsync("SMALL", 1000m, 1);
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
-        var requested = await _service.RequestPlanAsync(
-            new TenantPlanRequest(big, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, big, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess, requested.Failure?.Code);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
@@ -79,7 +78,7 @@ public sealed class ReviewRound3SubscriptionTests : IDisposable
     private Guid _small;
 
     [Fact]
-    public async Task Downgrade_rechecked_at_renewal_when_usage_grew()
+    public async Task Downgrade_applies_at_renewal_even_when_usage_grew_over_limit()
     {
         var tenantId = await SetupAsync();
         _usage.ActiveBranches = 1; // fits SMALL at scheduling time
@@ -96,10 +95,13 @@ public sealed class ReviewRound3SubscriptionTests : IDisposable
         await _service.ProcessDueAsync(50);
 
         var after = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
-        Assert.Equal(bigVersion, after.PlanVersionId);       // still on BIG
-        Assert.Equal(_small, after.PendingPlanVersionId);    // change held, not dropped
-        Assert.True(await _db.AuditLogs.IgnoreQueryFilters().AnyAsync(
-            x => x.TenantId == tenantId && x.Operation == "subscription.plan_change_blocked"));
+        // D-175 owner extension: the scheduled downgrade snapshot
+        // applies at renewal even over the new limit — resources
+        // are never auto-deleted; additions over the limit are
+        // refused by the limit gates from here on.
+        Assert.Equal(_small, after.PlanVersionId);
+        Assert.Null(after.PendingPlanVersionId);
+        Assert.Equal(1000m, after.AgreedPrice);
     }
 
     [Fact]

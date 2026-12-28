@@ -300,6 +300,7 @@ public static class PipelineComposition
             platform.MapPlatformStaff();
             platform.MapPlatformTenants("/tenants", "/platform/tenants");
             platform.MapPlatformSubscriptions();
+            platform.MapPlatformDefaultPlan();
             platform.MapPlatformOrdersDataErasure();
             // D-127 (B-17/B-20): the read-only platform support surface
             // (tenant detail, store and order reads) and the operations

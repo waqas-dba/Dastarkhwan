@@ -67,6 +67,30 @@ public sealed partial class SubscriptionService
 
                 var existing = await _db.Agreements.IgnoreQueryFilters()
                     .FirstOrDefaultAsync(x => x.SubscriptionId == row.Id && x.Status == AgreementStatus.Active, innerCt);
+                // Idempotent replay: re-recording the identical
+                // agreement (same price/terms/validity/behaviour on
+                // the same plan/cycle) returns the standing record —
+                // no supersede churn, no duplicate audit. An omitted
+                // ValidFromUtc means "from now" on first record, so
+                // it matches the standing start on a replay.
+                // P2: an EXPIRED identical agreement never replays as
+                // success — it is not the current agreement (the
+                // reads above present it as none and renewal follows
+                // catalogue terms), so returning it would promise
+                // terms nothing honours. The record act falls
+                // through and records fresh (superseding the expired
+                // row, audited) instead.
+                if (existing is not null
+                    && (existing.ValidUntilUtc is null || existing.ValidUntilUtc > UtcNow)
+                    && existing.PlanId == row.PlanId
+                    && existing.BillingCycle == row.BillingCycle
+                    && existing.AgreedPrice == (request.AgreedPrice ?? row.AgreedPrice)
+                    && existing.Terms == request.Terms.Trim()
+                    && existing.RenewalBehaviour == request.RenewalBehaviour
+                    && existing.ValidUntilUtc == validUntil
+                    && (request.ValidFromUtc is null || existing.ValidFromUtc == validFrom))
+                    return SubscriptionResult<SubscriptionAgreementDto>.Success(
+                        ToAgreementDto(existing));
                 var before = existing is null
                     ? $"no agreement; price {Money(row.AgreedPrice)} {row.Currency}"
                     : $"agreement {existing.Id:N} price {Money(existing.AgreedPrice)} {existing.Currency}, "

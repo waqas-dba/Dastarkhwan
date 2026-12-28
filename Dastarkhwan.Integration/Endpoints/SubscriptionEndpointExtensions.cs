@@ -145,6 +145,21 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/operations-entitled", async (ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.GetOperationsEntitledAsync(ct)))
             .RequireAuthorization();
+        // D-175 heal/rejoin: assign the platform default to the
+        // caller's own shop when it has no current subscription.
+        // No body, no plan input — forged plan/cycle/trial/price
+        // fields have nowhere to land. Owner-grade permission,
+        // verified email, tenant.write rate limit (money write).
+        group.MapPost("/default-assignment/retry", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.RetryDefaultAssignmentAsync(ct)))
+            .RequireAuthorization().RequireVerifiedEmail()
+            .RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
+        // D-175 kitchen-board verdict: authenticated tenant
+        // membership only, deliberately NO subscription.view (the
+        // operations-entitled shape), no billing facts.
+        group.MapGet("/kitchen-board-access", async (ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.GetKitchenBoardAccessAsync(ct)))
+            .RequireAuthorization();
         return app;
     }
 
@@ -564,6 +579,74 @@ public static class SubscriptionEndpointExtensions
                 contacts, tenants, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.audit");
         return app;
+    }
+
+    /// <summary>D-175 default-plan card, mounted by the host inside
+    /// the platform group at /platform/subscription/default-plan
+    /// (singular, per the FE contract; the rest of the platform
+    /// subscription surface lives under /platform/subscriptions).
+    /// platform.subscriptions.manage; the service re-checks.
+    /// Actor/tenant names are composed here from Identity/Tenant
+    /// facts Subscription never reads.</summary>
+    public static IEndpointRouteBuilder MapPlatformDefaultPlan(
+        this IEndpointRouteBuilder app, string prefix = "/subscription/default-plan")
+    {
+        var group = app.MapGroup(prefix).WithTags("Platform.Subscriptions");
+        group.MapGet("", async (ISubscriptionService service, IUserContactReader contacts,
+                ITenantService tenants, CancellationToken ct) =>
+            {
+                var result = await service.GetDefaultPlanAsync(ct);
+                return result.IsSuccess
+                    ? Results.Ok(await EnrichDefaultPlanAsync(result.Value!, contacts, tenants, ct))
+                    : ToHttp(result);
+            })
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        group.MapPut("", async (SetDefaultPlanRequest request, ISubscriptionService service,
+                IUserContactReader contacts, ITenantService tenants, CancellationToken ct) =>
+            {
+                var result = await service.SetDefaultPlanAsync(request, ct);
+                return result.IsSuccess
+                    ? Results.Ok(await EnrichDefaultPlanAsync(result.Value!, contacts, tenants, ct))
+                    : ToHttp(result);
+            })
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
+        return app;
+    }
+
+    private static async Task<DefaultPlanSettingsDto> EnrichDefaultPlanAsync(
+        DefaultPlanSettingsDto settings, IUserContactReader contacts,
+        ITenantService tenants, CancellationToken ct)
+    {
+        var actorIds = new List<Guid>();
+        if (settings.Current?.ChangedById is { } currentActor) actorIds.Add(currentActor);
+        actorIds.AddRange(settings.History
+            .Where(x => x.ChangedById is not null).Select(x => x.ChangedById!.Value));
+        var actorContacts = actorIds.Count == 0
+            ? new Dictionary<Guid, UserContact>()
+            : new Dictionary<Guid, UserContact>(
+                await contacts.GetContactsAsync(actorIds.Distinct().ToList(), ct));
+        string? ActorName(Guid? id) => id is { } actorId
+            && actorContacts.TryGetValue(actorId, out var contact)
+                ? contact.DisplayName ?? contact.Email : null;
+        var failures = new List<DefaultAssignmentFailureDto>();
+        foreach (var failure in settings.Attention.AssignmentFailures)
+        {
+            var tenant = await tenants.GetAsync(failure.TenantId, ct);
+            failures.Add(failure with
+            {
+                TenantName = tenant.IsSuccess ? tenant.Value!.Name : null
+            });
+        }
+        return settings with
+        {
+            Current = settings.Current is null ? null : settings.Current with
+            {
+                ChangedByName = ActorName(settings.Current.ChangedById)
+            },
+            History = settings.History
+                .Select(x => x with { ChangedByName = ActorName(x.ChangedById) }).ToList(),
+            Attention = settings.Attention with { AssignmentFailures = failures },
+        };
     }
 
     /// <summary>B9 (UX-048): stamps plain actor + tenant names onto one

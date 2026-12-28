@@ -274,11 +274,33 @@ public static class OrdersEndpointExtensions
         // can name only one permission, so the two families are two routes
         // onto the SAME service operation; the service enforces the transition
         // table and the per-target permission again in-layer.
+        // D-175 R-08 disposition: the Orders transition route is
+        // NEVER kitchen-gated — Preparing/Ready from Orders is how
+        // a shop without the kitchen board still cooks, and how
+        // in-flight orders complete after board loss. Same for
+        // /changes, /counts, /notifications, /export.csv, /summary,
+        // /table-sessions, /{id}/fulfillment and the Delivery
+        // module's transitions: core operations data/work, not the
+        // board screen. Do not "fix" these into the gate.
         group.MapPost("/{orderId:guid}/transition", async (Guid orderId, OrderTransitionRequest request, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.TransitionAsync(orderId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
-        group.MapPost("/kitchen/{orderId:guid}/transition", async (Guid orderId, OrderTransitionRequest request, IOrderService service, CancellationToken ct) =>
-            ToHttp(await service.TransitionAsync(orderId, request, ct)))
+        // D-175: kitchen transitions to Preparing/Ready are the
+        // board's write leg and require kitchen.display on top of
+        // kitchen.update (permission filter first, entitlement
+        // second — a caller with no kitchen job learns nothing
+        // about the plan). Non-kitchen targets through this route
+        // (cancel/complete by an orders.update holder) are NOT
+        // board work and stay ungated, exactly as on the Orders
+        // route; the service still enforces per-target permission
+        // and branch scope in-layer.
+        group.MapPost("/kitchen/{orderId:guid}/transition", async (Guid orderId, OrderTransitionRequest request,
+                IOrderService service, ICurrentTenant tenant,
+                ISubscriptionEntitlementReader entitlements, CancellationToken ct) =>
+            request.TargetStatus is OrderStatus.Preparing or OrderStatus.Ready
+                && !await KitchenBoardEntitlementGate.IsEntitledAsync(tenant, entitlements, ct)
+                ? KitchenBoardNotEntitled()
+                : ToHttp(await service.TransitionAsync(orderId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("kitchen.update").RequireRateLimiting("tenant.write");
         // Pickup fulfillment advance: HandedOver for Takeaway/WalkIn/DineIn,
         // legal only from Ready. Delivery fulfilment advances through the
@@ -314,7 +336,8 @@ public static class OrdersEndpointExtensions
         // no customer PII beyond what handover needs.
         group.MapGet("/kitchen/queue", async (Guid branchId, IOrderService service, CancellationToken ct) =>
             ToHttp(await service.GetKitchenQueueAsync(branchId, ct)))
-            .RequireAuthorization().RequireAccessPermission("kitchen.view");
+            .RequireAuthorization().RequireAccessPermission("kitchen.view")
+            .RequireKitchenBoardEntitlement();
         return app;
     }
 
@@ -751,6 +774,32 @@ public static class OrdersEndpointExtensions
     /// composition layer like the WhatsApp-handoff gate (Q-02); the
     /// service still re-checks both permission legs in-layer, and
     /// these endpoints are the reports' only production callers.</summary>
+    /// <summary>D-175 kitchen.display filter for the kitchen
+    /// queue. Added AFTER the kitchen.view permission filter so
+    /// the permission leg answers first. Plain 403 naming the
+    /// plan — never a fake-empty queue (orders exist; the board
+    /// is what the plan does not include). The FE stops polling
+    /// on this answer and explains in context.</summary>
+    private static RouteHandlerBuilder RequireKitchenBoardEntitlement(
+        this RouteHandlerBuilder builder)
+        => builder.AddEndpointFilter(async (context, next) =>
+        {
+            var services = context.HttpContext.RequestServices;
+            var entitled = await KitchenBoardEntitlementGate.IsEntitledAsync(
+                services.GetService<ICurrentTenant>(),
+                services.GetService<ISubscriptionEntitlementReader>(),
+                context.HttpContext.RequestAborted);
+            return entitled
+                ? await next(context)
+                : KitchenBoardNotEntitled();
+        });
+
+    private static IResult KitchenBoardNotEntitled()
+        => CanonicalProblem.Create("orders", "orders.kitchen_board_not_entitled",
+            "The kitchen board screen is not included in your plan, or your plan is not active right now. "
+            + "Orders keep working in Orders — check Plan & bills, or contact support.",
+            StatusCodes.Status403Forbidden);
+
     private static RouteHandlerBuilder RequireAdvancedReportsEntitlement(
         this RouteHandlerBuilder builder)
         => builder.AddEndpointFilter(async (context, next) =>

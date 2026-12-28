@@ -112,6 +112,13 @@ public sealed class TenantSubscription
     public DateTime? CancelledAtUtc { get; set; }
     public string? CancellationReason { get; set; }
     public Guid? PendingPlanVersionId { get; set; }
+    // D-175 owner extension: "Upgrade" (full-price invoice issued at
+    // request, entitlements switch only on verified payment, normal
+    // operations restricted while unpaid) or "Downgrade" (scheduled
+    // at renewal, current entitlements until then). Null on rows
+    // scheduled before the kind was recorded — those keep the
+    // scheduled-at-renewal behaviour they were created under.
+    public string? PendingChangeKind { get; set; }
     public BillingCycle? PendingBillingCycle { get; set; }
     public DateTime? PendingChangeAtUtc { get; set; }
     // When the pending change was requested. An invoice issued before this moment was priced
@@ -350,4 +357,60 @@ public sealed class SubscriptionAgreement
     public DateTime? EndedAtUtc { get; set; }
     public string? EndReason { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>
+/// D-175: the platform default plan VERSION — the single version
+/// every NEW shop is auto-assigned at business creation. Singleton
+/// by construction (Id is pinned to 1 by a check constraint): the
+/// config references the specific VERSION (owner extension
+/// 2026-12-28), and assignment pins the new subscription to
+/// exactly that version even after a newer version publishes —
+/// publishing reaches nobody until the admin deliberately
+/// re-points the default, and existing shops keep their pinned
+/// version either way. Absent row = not set: new shops then get
+/// no subscription at all (explicit setup-pending, never a silent
+/// fallback plan). Platform/system data only — RLS grants no
+/// tenant leg, and the EF query filter matches nothing so every
+/// read must opt out explicitly behind a platform/system guard.
+/// </summary>
+public sealed class SubscriptionDefaultPlan
+{
+    public int Id { get; set; }
+    public Guid PlanId { get; set; }
+    // D-175 owner extension: the default is a specific plan VERSION,
+    // not "whatever is current at signup". Assignment pins exactly
+    // this version even after a newer one publishes; the admin
+    // re-points deliberately. PlanId is kept beside it for the
+    // pause/archive guard and history readability.
+    public Guid PlanVersionId { get; set; }
+    public Guid? ChangedBy { get; set; }
+    public DateTime ChangedAtUtc { get; set; }
+    public string Reason { get; set; } = null!;
+    public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
+}
+
+/// <summary>
+/// D-175: structured default-plan change history (old/new plan,
+/// actor, reason, time) — the audit log's free-text reason alone
+/// truncates at 500 chars and cannot reconstruct old→new, so the
+/// history is rows, append-only, written in the same save as the
+/// config change. Plan names are snapshots: renaming a plan later
+/// must not rewrite what the default was called when it changed.
+/// Platform/system only, like the config row.
+/// </summary>
+public sealed class SubscriptionDefaultPlanChange
+{
+    public Guid Id { get; set; }
+    public Guid? OldPlanId { get; set; }
+    public string? OldPlanName { get; set; }
+    public Guid? OldPlanVersionId { get; set; }
+    public int? OldVersionNumber { get; set; }
+    public Guid NewPlanId { get; set; }
+    public string NewPlanName { get; set; } = null!;
+    public Guid NewPlanVersionId { get; set; }
+    public int NewVersionNumber { get; set; }
+    public Guid? ActorId { get; set; }
+    public string Reason { get; set; } = null!;
+    public DateTime ChangedAtUtc { get; set; }
 }

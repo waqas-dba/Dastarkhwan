@@ -65,8 +65,7 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         _tenant.Id = Guid.NewGuid();
         _notifier.Clear();
 
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            plan.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
 
         Assert.True(requested.IsSuccess);
         Assert.Equal(new[] { _tenant.Id.Value }, _notifier.TenantNotifications);
@@ -136,8 +135,7 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         var plan = await CreatePublishedPlanAsync("NOTIFYTRIAL", trialDays: 5);
         _tenant.Id = Guid.NewGuid();
         // MVP-18: trial is opt-in — request it explicitly.
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            plan.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 5));
         Assert.True(requested.IsSuccess);
         Assert.Equal(SubscriptionStatus.Trialing, requested.Value!.Status);
         _notifier.Clear();
@@ -167,8 +165,7 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("NOTIFYCASH");
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            plan.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         _notifier.Clear();
@@ -188,8 +185,7 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("NOTIFYVERIFY");
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            plan.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
@@ -217,8 +213,7 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("NOTIFYREJECT");
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            plan.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,

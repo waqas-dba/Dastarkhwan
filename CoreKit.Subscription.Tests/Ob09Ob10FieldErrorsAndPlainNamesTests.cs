@@ -106,8 +106,7 @@ public sealed class Ob09Ob10FieldErrorsAndPlainNamesTests : IDisposable
         Assert.True(published.IsSuccess, published.Failure?.Code);
 
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess, requested.Failure?.Code);
         var branches = requested.Value!.Entitlements.Single(e => e.FeatureKey == "store.max_branches");
         Assert.Equal("Branches", branches.FeatureName);

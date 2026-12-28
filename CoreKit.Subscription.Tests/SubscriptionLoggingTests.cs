@@ -137,8 +137,7 @@ public sealed class SubscriptionLoggingTests : IDisposable
 
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         return tenantId;
     }

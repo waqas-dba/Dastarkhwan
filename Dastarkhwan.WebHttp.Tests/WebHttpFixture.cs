@@ -57,7 +57,7 @@ public sealed class WebHttpFixture : IAsyncLifetime
     /// <summary>Seeds any missing registry feature rows directly (the
     /// branch-row seam): J-07 publish completeness requires a plan to
     /// state every registry key, whose entitlements must reference
-    /// active features, and creating thirteen features over HTTP would
+    /// active features, and creating fourteen features over HTTP would
     /// burn the platform write rate limit. Features a test already
     /// created over HTTP keep their stated name/visibility.</summary>
     public async Task SeedRegistryFeaturesAsync()

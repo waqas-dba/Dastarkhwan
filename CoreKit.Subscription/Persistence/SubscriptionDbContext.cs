@@ -54,6 +54,8 @@ public sealed class SubscriptionDbContext : DbContext
     public DbSet<SubscriptionAuditLog> AuditLogs => Set<SubscriptionAuditLog>();
     public DbSet<SubscriptionMoneyCorrection> MoneyCorrections => Set<SubscriptionMoneyCorrection>();
     public DbSet<SubscriptionAgreement> Agreements => Set<SubscriptionAgreement>();
+    public DbSet<SubscriptionDefaultPlan> DefaultPlans => Set<SubscriptionDefaultPlan>();
+    public DbSet<SubscriptionDefaultPlanChange> DefaultPlanChanges => Set<SubscriptionDefaultPlanChange>();
     public DbSet<CommissionRate> CommissionRates => Set<CommissionRate>();
     public DbSet<CommissionEnablement> CommissionEnablements => Set<CommissionEnablement>();
     public DbSet<CommissionAccrual> CommissionAccruals => Set<CommissionAccrual>();
@@ -115,6 +117,7 @@ public sealed class SubscriptionDbContext : DbContext
             e.ToTable("SUB_Subscriptions"); e.HasKey(x => x.Id); e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
             e.Property(x => x.BillingCycle).HasConversion<string>().HasMaxLength(16); e.Property(x => x.Currency).HasMaxLength(3).IsRequired();
             e.Property(x => x.PlanNameSnapshot).HasMaxLength(160).IsRequired(); e.Property(x => x.TermsReason).HasMaxLength(500);
+            e.Property(x => x.PendingChangeKind).HasMaxLength(16);
             e.Property(x => x.CancellationReason).HasMaxLength(500); e.Property(x => x.AgreedPrice).HasPrecision(18, 2);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasAlternateKey(x => new { x.TenantId, x.Id }).HasName("AK_SUB_Subscriptions_Tenant_Id");
@@ -303,6 +306,42 @@ public sealed class SubscriptionDbContext : DbContext
             e.HasOne<TenantSubscription>().WithMany()
                 .HasForeignKey(x => new { x.TenantId, x.SubscriptionId })
                 .HasPrincipalKey(x => new { x.TenantId, x.Id })
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<SubscriptionDefaultPlan>(e =>
+        {
+            // D-175: singleton platform config. The query filter
+            // matches nothing on purpose — platform/system data with
+            // no tenant leg (RLS mirrors this in the migration);
+            // every legitimate read opts out with IgnoreQueryFilters
+            // behind a platform guard or the onboarding system scope,
+            // so a tenant-scoped context can never read the default.
+            e.HasQueryFilter(x => false);
+            e.ToTable("SUB_DefaultPlan", t => t.HasCheckConstraint(
+                "CK_SUB_DefaultPlan_Singleton", "\"Id\" = 1"));
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedNever();
+            e.Property(x => x.Reason).HasMaxLength(500).IsRequired();
+            e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+            e.HasOne<SubscriptionPlan>().WithMany().HasForeignKey(x => x.PlanId)
+                .OnDelete(DeleteBehavior.Restrict);
+            e.HasOne<SubscriptionPlanVersion>().WithMany().HasForeignKey(x => x.PlanVersionId)
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+        b.Entity<SubscriptionDefaultPlanChange>(e =>
+        {
+            // D-175: append-only structured history, same
+            // platform/system-only posture as the config row.
+            e.HasQueryFilter(x => false);
+            e.ToTable("SUB_DefaultPlanChanges");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.OldPlanName).HasMaxLength(160);
+            e.Property(x => x.NewPlanName).HasMaxLength(160).IsRequired();
+            e.Property(x => x.Reason).HasMaxLength(500).IsRequired();
+            e.HasIndex(x => x.ChangedAtUtc);
+            e.HasOne<SubscriptionPlan>().WithMany().HasForeignKey(x => x.NewPlanId)
+                .OnDelete(DeleteBehavior.Restrict);
+            e.HasOne<SubscriptionPlanVersion>().WithMany().HasForeignKey(x => x.NewPlanVersionId)
                 .OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<SubscriptionMoneyCorrection>(e =>

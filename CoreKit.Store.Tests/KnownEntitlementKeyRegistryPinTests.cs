@@ -33,23 +33,31 @@ public sealed class KnownEntitlementKeyRegistryPinTests
         // making TWELVE; owner 2026-12-21 added
         // notifications.push_alerts, read by the Notifications
         // module — deliberately NOT a Store key, so the Store mirror
-        // stays twelve and the registry is thirteen. Adding/removing
+        // stays twelve. D-175 (2026-12-28) added kitchen.display,
+        // read by the Orders kitchen board gate — also NOT a Store
+        // key, so the mirror stays twelve and the registry is
+        // fourteen. Adding/removing
         // a key is a deliberate registry change and must update this
         // pin.
-        Assert.Equal(13, KnownEntitlementKeys.All.Count);
+        Assert.Equal(14, KnownEntitlementKeys.All.Count);
         Assert.Equal(12, storeKeys.Length);
         Assert.Contains("reports.advanced", storeKeys);
         Assert.Contains("catalog.deals", storeKeys);
         Assert.Contains("storefront.customization", storeKeys);
         Assert.DoesNotContain(KnownEntitlementKeys.NotificationsPushAlerts, storeKeys);
+        Assert.DoesNotContain(KnownEntitlementKeys.KitchenDisplay, storeKeys);
         Assert.Equal(
-            storeKeys.Concat(new[] { KnownEntitlementKeys.NotificationsPushAlerts })
+            storeKeys.Concat(new[] { KnownEntitlementKeys.NotificationsPushAlerts, KnownEntitlementKeys.KitchenDisplay })
                 .OrderBy(x => x, StringComparer.Ordinal).ToArray(),
             KnownEntitlementKeys.All.Select(x => x.Key).OrderBy(x => x, StringComparer.Ordinal).ToArray());
         Assert.Equal(EntitlementType.Boolean,
             KnownEntitlementKeys.All.Single(x => x.Key == KnownEntitlementKeys.NotificationsPushAlerts).Type);
         Assert.Equal("Phone alerts",
             KnownEntitlementKeys.All.Single(x => x.Key == KnownEntitlementKeys.NotificationsPushAlerts).Name);
+        Assert.Equal(EntitlementType.Boolean,
+            KnownEntitlementKeys.All.Single(x => x.Key == KnownEntitlementKeys.KitchenDisplay).Type);
+        Assert.Equal("Kitchen board",
+            KnownEntitlementKeys.All.Single(x => x.Key == KnownEntitlementKeys.KitchenDisplay).Name);
         Assert.Equal(KnownEntitlementKeys.StoreMaxBranches, StoreFeatureKeys.MaxBranches);
         Assert.Equal(EntitlementType.Numeric,
             KnownEntitlementKeys.All.Single(x => x.Key == StoreFeatureKeys.MaxBranches).Type);

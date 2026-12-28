@@ -152,7 +152,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         // trial tests request it explicitly, including the second requests
         // in the trial-once tests below, so "no second trial" proves the
         // trial-once rule rather than passing trivially from the default.
-        var result = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
+        var result = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 2));
 
         Assert.True(result.IsSuccess);
         Assert.Equal(SubscriptionStatus.Trialing, result.Value!.Status);
@@ -171,7 +171,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("PAID", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = await _service.ListTenantInvoicesAsync(1, 10);
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Items.Single().Id,
             "BankTransfer", "TXN-001", _time.Now.UtcDateTime, 1000m, "Paid", "request-1"));
@@ -198,7 +198,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("IDEM", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var request = new SubmitManualPaymentRequest(invoice.Id,
             "BankTransfer", "TXN-IDEM-1", _time.Now.UtcDateTime, 1000m, "Paid", "idem-1");
@@ -225,7 +225,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("CASHNS", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = await _service.ListTenantInvoicesAsync(1, 10);
 
@@ -253,7 +253,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("METHODS", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
 
         var unknown = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
@@ -281,7 +281,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("REJECTWHY", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
             "BankTransfer", "REF-REJ", _time.Now.UtcDateTime, 1000m, null, "reject-key"));
@@ -309,7 +309,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("REJECTNOREASON", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
             "BankTransfer", "REF-NOREASON", _time.Now.UtcDateTime, 1000m, null, "reject-noreason-key"));
@@ -346,7 +346,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("EXPIRE", trialDays: 0);
         var tenantA = Guid.NewGuid();
         _tenant.Id = tenantA;
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceA = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
             "Easypaisa", "EXP-1", _time.Now.UtcDateTime, 1000m, null, "expiry-key-a"));
@@ -372,7 +372,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         // And the expired payment's reference is free for another tenant's invoice —
         // before expiry this exact submission returns subscription.payment_reference_used.
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
             "Easypaisa", "EXP-1", _time.Now.UtcDateTime, 1000m, null, "expiry-key-b"));
@@ -391,7 +391,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("SLAWARN", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
             "BankTransfer", "SLA-1", _time.Now.UtcDateTime, 1000m, null, "sla-key-1"));
@@ -614,7 +614,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("IDEMPOTENT", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var request = new SubmitManualPaymentRequest(invoice.Id, "BankTransfer", "REF-A", _time.Now.UtcDateTime, 1000m, null, "same-key");
         Assert.True((await _service.SubmitPaymentAsync(request)).IsSuccess);
@@ -632,7 +632,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("IDEMPOTENTMETHOD", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var request = new SubmitManualPaymentRequest(invoice.Id, "BankTransfer", "REF-M", _time.Now.UtcDateTime, 1000m, null, "method-key");
         var first = await _service.SubmitPaymentAsync(request);
@@ -842,7 +842,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("ISOLATION", trialDays: 0);
         var owner = Guid.NewGuid();
         _tenant.Id = owner;
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
 
         _tenant.Id = Guid.NewGuid();
@@ -897,8 +897,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("VALIDATION", trialDays: 0, monthlyPrice: 0);
         _tenant.Id = Guid.NewGuid();
-        var invalidCycle = await _service.RequestPlanAsync(new TenantPlanRequest(
-            plan.Value!.PublishedVersionId!.Value, (BillingCycle)77, StartTrial: false));
+        var invalidCycle = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, (BillingCycle)77, TrialDays: 0));
         var invalidFeatureType = await _service.CreateFeatureAsync(new CreateFeatureRequest(
             new FeatureInput("invalid_type", "Invalid type", null, (EntitlementType)77)));
         var nullEntitlementKey = await _service.CreatePlanAsync(new CreatePlanRequest("NULLKEY", "Null key",
@@ -968,11 +967,11 @@ public sealed class SubscriptionServiceTests : IDisposable
         _time.Now = _time.Now.AddMinutes(2);
 
         _tenant.Id = Guid.NewGuid();
-        var oldVersion = await _service.RequestPlanAsync(new TenantPlanRequest(v1, BillingCycle.Monthly, StartTrial: false));
+        var oldVersion = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, v1, BillingCycle.Monthly, TrialDays: 0));
         Assert.False(oldVersion.IsSuccess);
         Assert.Equal("subscription.plan_unavailable", oldVersion.Failure!.Code);
 
-        var current = await _service.RequestPlanAsync(new TenantPlanRequest(republished.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var current = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, republished.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(current.IsSuccess);
         Assert.Equal(1500m, current.Value!.AgreedPrice);
     }
@@ -984,14 +983,14 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("ONETRIAL", trialDays: 5);
         _tenant.Id = Guid.NewGuid();
 
-        var first = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
+        var first = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 5));
         Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
 
         var cancelled = await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false));
         Assert.True(cancelled.IsSuccess);
         Assert.Equal(SubscriptionStatus.Cancelled, cancelled.Value!.Status);
 
-        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
+        var second = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: null));
         Assert.True(second.IsSuccess);
         Assert.NotEqual(SubscriptionStatus.Trialing, second.Value!.Status);
         Assert.Null(second.Value.TrialEndsAtUtc);
@@ -1012,7 +1011,7 @@ public sealed class SubscriptionServiceTests : IDisposable
 
         // Conversion cleared TrialEndsAtUtc, but the durable marker still suppresses a
         // second plan-default trial (F-01).
-        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
+        var second = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: null));
         Assert.True(second.IsSuccess);
         Assert.NotEqual(SubscriptionStatus.Trialing, second.Value!.Status);
         Assert.Null(second.Value.TrialEndsAtUtc);
@@ -1024,7 +1023,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("ROLLOVER", trialDays: 5);
         _tenant.Id = Guid.NewGuid();
-        var first = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
+        var first = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 5));
         Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
 
         // The lifecycle worker rolls the trial into the first paid period, which also
@@ -1038,7 +1037,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var cancelled = await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false));
         Assert.True(cancelled.IsSuccess);
 
-        var second = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
+        var second = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: null));
         Assert.True(second.IsSuccess);
         Assert.NotEqual(SubscriptionStatus.Trialing, second.Value!.Status);
         Assert.Null(second.Value.TrialEndsAtUtc);
@@ -1064,7 +1063,7 @@ public sealed class SubscriptionServiceTests : IDisposable
 
     private async Task ConvertTrialViaPaymentAsync(Guid planVersionId)
     {
-        var first = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: true));
+        var first = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, planVersionId, BillingCycle.Monthly, TrialDays: 5));
         Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
         // A trialing subscription has no invoice yet — by design nothing is charged during a
         // free trial. The conversion path is RenewAsync: it issues the first paid period's
@@ -1090,7 +1089,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var basic = await CreatePublishedPlanAsync("BASIC", trialDays: 0);
         var pro = await CreatePublishedPlanAsync("PRO", trialDays: 0, monthlyPrice: 2000m);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-BASIC", _time.Now.UtcDateTime, 1000m, null, "key-basic"));
         Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
@@ -1121,7 +1120,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var basic = await CreatePublishedPlanAsync("EARLYBASIC", trialDays: 0);
         var pro = await CreatePublishedPlanAsync("EARLYPRO", trialDays: 0, monthlyPrice: 2000m);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-EARLY-1", _time.Now.UtcDateTime, 1000m, null, "key-early-1"));
         Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
@@ -1461,13 +1460,13 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("REFUSE", trialDays: 0);
         var tenantA = Guid.NewGuid();
         _tenant.Id = tenantA;
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceA = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         Assert.True((await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
             "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-a"))).IsSuccess);
 
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
             "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-b"));
@@ -1481,13 +1480,13 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("REFCASE", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceA = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         Assert.True((await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
             "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-case-a"))).IsSuccess);
 
         _tenant.Id = Guid.NewGuid();
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         // Same real-world payment, re-typed in different case (F-02).
         var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
@@ -1503,7 +1502,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("CASH", trialDays: 0);
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         Assert.False(await _entitlements.HasFeatureAsync(tenantId, "store.digital_menu"));
@@ -1542,7 +1541,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("CASHAMT", trialDays: 0);
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
 
         // MVP-05: exact-amount-only refusal is gone — 999 of 1000 is a
@@ -1563,13 +1562,19 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("CASHDONE", trialDays: 0);
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         Assert.True((await _service.RecordCashPaymentAsync(tenantId, new RecordCashPaymentRequest(invoice.Id, 1000m))).IsSuccess);
 
+        // Repeating the exact-full recording is an idempotent
+        // replay of the recorded payment, never a duplicate.
         var again = await _service.RecordCashPaymentAsync(tenantId, new RecordCashPaymentRequest(invoice.Id, 1000m));
-        Assert.False(again.IsSuccess);
-        Assert.Equal("subscription.invoice_settled", again.Failure!.Code);
+        Assert.True(again.IsSuccess, again.Failure?.Code);
+        Assert.Single(await _db.Payments.Where(x => x.TenantId == tenantId).ToListAsync());
+        // A different amount on the settled invoice still rejects.
+        var different = await _service.RecordCashPaymentAsync(tenantId, new RecordCashPaymentRequest(invoice.Id, 500m));
+        Assert.False(different.IsSuccess);
+        Assert.Equal("subscription.invoice_settled", different.Failure!.Code);
 
         // An invoice id quoted under a different tenant is simply not found.
         var stranger = await _service.RecordCashPaymentAsync(Guid.NewGuid(), new RecordCashPaymentRequest(invoice.Id, 1000m));
@@ -1584,7 +1589,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("CASHPEND", trialDays: 0);
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
             "BankTransfer", "TXN-PENDING", _time.Now.UtcDateTime, 1000m, null, "key-cash-pending"));
@@ -1605,7 +1610,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var plan = await CreatePublishedPlanAsync("QUEUE", trialDays: 0);
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
-        await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
             "Easypaisa", "EFT-QUEUE", _time.Now.UtcDateTime, 1000m, null, "key-queue"));
@@ -1627,7 +1632,7 @@ public sealed class SubscriptionServiceTests : IDisposable
     private async Task<InvoiceDto> CreateInvoiceForTenantAsync(Guid tenantId, Guid planVersionId)
     {
         _tenant.Id = tenantId;
-        var result = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: false));
+        var result = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, planVersionId, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(result.IsSuccess);
         return (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
     }
@@ -1644,7 +1649,7 @@ public sealed class SubscriptionServiceTests : IDisposable
     private async Task ActivatePaidSubscriptionAsync(Guid tenantId, Guid planVersionId, string key)
     {
         _tenant.Id = tenantId;
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, planVersionId, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
@@ -1840,7 +1845,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await AddFeaturesAsync();
         var plan = await CreatePublishedPlanAsync("GRACECXL", trialDays: 0);
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var cancelled = await _service.RequestCancellationAsync(new CancelSubscriptionRequest(AtPeriodEnd: false));
         Assert.True(cancelled.IsSuccess);

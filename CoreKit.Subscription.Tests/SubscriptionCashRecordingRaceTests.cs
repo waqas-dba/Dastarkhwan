@@ -96,8 +96,7 @@ public sealed class SubscriptionCashRecordingRaceTests : IDisposable
         Assert.True(published.IsSuccess);
 
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(
-            published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, published.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         return (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
     }

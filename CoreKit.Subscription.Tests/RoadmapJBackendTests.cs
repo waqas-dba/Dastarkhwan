@@ -265,6 +265,46 @@ public sealed class RoadmapJBackendTests : IDisposable
         Assert.Equal(1000m, rowPrice);
     }
 
+    // P2: re-recording the identical agreement after it has expired
+    // must not replay the expired row as success — it records fresh
+    // (superseding the expired record, history kept), while an
+    // identical re-record inside validity still replays.
+    [Fact]
+    public async Task Expired_identical_agreement_rerecord_records_fresh_not_replay()
+    {
+        var validFrom = _time.Now.UtcDateTime;
+        var validUntil = _time.Now.AddDays(10).UtcDateTime;
+        var tenantId = await AssignWithAgreementAsync(800m, validUntil: validUntil);
+        var standing = Assert.Single((await _service.ListAgreementHistoryAsync(tenantId)).Value!);
+
+        // Identical inside validity: replay, no churn.
+        var replay = await _service.RecordAgreementAsync(tenantId, new RecordAgreementRequest(
+            800m, "Partner price while the agreement runs.", "Retry.",
+            ValidFromUtc: validFrom, ValidUntilUtc: validUntil));
+        Assert.True(replay.IsSuccess, replay.Failure?.Code);
+        Assert.Equal(standing.Id, replay.Value!.Id);
+        Assert.Single((await _service.ListAgreementHistoryAsync(tenantId)).Value!);
+
+        // After expiry the same request records a fresh agreement
+        // instead of returning the expired one as success.
+        _time.Now = _time.Now.AddDays(11);
+        Assert.Null((await _service.GetAgreementAsync(tenantId)).Value);
+        var fresh = await _service.RecordAgreementAsync(tenantId, new RecordAgreementRequest(
+            800m, "Partner price while the agreement runs.", "Re-recorded after expiry.",
+            ValidFromUtc: validFrom, ValidUntilUtc: validUntil));
+        Assert.True(fresh.IsSuccess, fresh.Failure?.Code);
+        Assert.NotEqual(standing.Id, fresh.Value!.Id);
+        var history = (await _service.ListAgreementHistoryAsync(tenantId)).Value!;
+        Assert.Equal(2, history.Count);
+        Assert.Equal(fresh.Value.Id, history[0].Id);
+        Assert.Equal(AgreementStatus.Active, history[0].Status);
+        Assert.Equal(standing.Id, history[1].Id);
+        Assert.Equal(AgreementStatus.Superseded, history[1].Status);
+        // The fresh record carries the same (past) window, so it is
+        // still not presented as current and the price is untouched.
+        Assert.Null((await _service.GetAgreementAsync(tenantId)).Value);
+    }
+
     // Fix cycle 1 (P1-1): FollowCatalogue reprices at sweep renewal
     // even when the catalogue version never moved.
     [Fact]

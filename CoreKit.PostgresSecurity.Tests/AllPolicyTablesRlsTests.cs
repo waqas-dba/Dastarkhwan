@@ -9,7 +9,7 @@ namespace CoreKit.PostgresSecurity.Tests;
 
 /// <summary>
 /// Lane B assurance (2026-12-22): machine inventory of every policied
-/// table (102) across the twelve module schemas, with executed CRUD
+/// table (104) across the twelve module schemas, with executed CRUD
 /// probes as the restricted runtime role for each one — tenant A
 /// positive, tenant B negative (and vice versa), no context, unknown
 /// tenant guid, and malformed tenant GUC — plus platform/system legs.
@@ -104,7 +104,7 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         // (statements/tenant states/credits/applications split
         // policies, refund drives system-only) + SUB_Agreements
         // (J-09 split policies).
-        Assert.Equal(102, policied.Count);
+        Assert.Equal(104, policied.Count); // +SUB_DefaultPlan +SUB_DefaultPlanChanges (D-175)
         Assert.Equal(new[]
         {
             "identity.Identity_AccountDeletionRequests",
@@ -162,9 +162,9 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         }
 
         Assert.True(_failures.Count == 0,
-            $"{_failures.Count} all-policy-table RLS failure(s); seeded {seededTables}/102:\n"
+            $"{_failures.Count} all-policy-table RLS failure(s); seeded {seededTables}/104:\n"
             + string.Join("\n", _failures));
-        Assert.Equal(102 - SeedGapAllowlist.Count, seededTables);
+        Assert.Equal(104 - SeedGapAllowlist.Count, seededTables);
     }
 
     // ------------------------------------------------------------------
@@ -684,6 +684,13 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         if (table.Name == "SUB_Agreements"
             && name is "ValidUntilUtc" or "EndedAtUtc" or "EndReason")
             return null;
+        // D-175 SUB_DefaultPlan: singleton config — CK_SUB_DefaultPlan_
+        // Singleton pins Id = 1, so seed and INSERT-probe rows must
+        // both synthesize 1 (the probe pre-deletes the seeded row
+        // under system scope, so the PK cannot mask the RLS verdict;
+        // tenant-context inserts still meet the WITH CHECK first).
+        if (table.Name == "SUB_DefaultPlan" && name == "Id")
+            return 1;
 
         // Check-constraint vocabulary first for text columns.
         if (IsText(column.Type))

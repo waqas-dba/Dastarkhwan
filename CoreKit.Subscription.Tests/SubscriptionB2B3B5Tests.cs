@@ -127,8 +127,7 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         Assert.Equal("subscription.mandatory_feature_missing", assigned.Failure!.Code);
 
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(
-            new TenantPlanRequest(plan.Value.PublishedVersionId.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value.PublishedVersionId.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.False(requested.IsSuccess);
         Assert.Equal("subscription.mandatory_feature_missing", requested.Failure!.Code);
     }
@@ -202,8 +201,7 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         var tenantId = Guid.NewGuid();
         _tenant.Id = tenantId;
 
-        var first = await _service.RequestPlanAsync(
-            new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: true));
+        var first = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 5));
         Assert.True(first.IsSuccess);
         Assert.Equal(SubscriptionStatus.Trialing, first.Value!.Status);
         Assert.False(first.Value.TrialAlreadyUsed);
@@ -212,11 +210,10 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
             new CancelSubscriptionRequest(AtPeriodEnd: false))).IsSuccess);
         _time.Now = _time.Now.AddDays(1);
 
-        // The plan still advertises 5 trial days, but the tenant already
-        // consumed one: no trial, first bill straight away — and the DTO
-        // now says why instead of zeroing silently.
-        var second = await _service.RequestPlanAsync(
-            new TenantPlanRequest(plan.Value.PublishedVersionId.Value, BillingCycle.Monthly, StartTrial: true));
+        // The plan still advertises 5 trial days, but omitting
+        // TrialDays never auto-grants one (no-auto-trials): first
+        // bill straight away — and the DTO says a trial was used.
+        var second = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value.PublishedVersionId.Value, BillingCycle.Monthly, TrialDays: null));
         Assert.True(second.IsSuccess);
         Assert.Equal(SubscriptionStatus.Pending, second.Value!.Status);
         Assert.Null(second.Value.TrialEndsAtUtc);
@@ -237,8 +234,7 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         var plan = await CreatePublishedPlanAsync("PENDCANCEL", trialDays: 0);
         Assert.True(plan.IsSuccess);
         _tenant.Id = Guid.NewGuid();
-        var requested = await _service.RequestPlanAsync(
-            new TenantPlanRequest(plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         Assert.Equal(SubscriptionStatus.Pending, requested.Value!.Status);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
@@ -398,8 +394,7 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
     private async Task ActivatePaidSubscriptionAsync(Guid tenantId, Guid planVersionId, string key)
     {
         _tenant.Id = tenantId;
-        var requested = await _service.RequestPlanAsync(
-            new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, planVersionId, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         await PayInvoiceAsync(invoice.Id, invoice.Total, key);

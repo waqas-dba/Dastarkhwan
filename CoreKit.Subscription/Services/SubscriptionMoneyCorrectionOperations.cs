@@ -303,6 +303,32 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
         if (invoice.Total <= 0m || invoice.Paid < invoice.Total) return false;
         if (subscription.Status is SubscriptionStatus.Cancelled or SubscriptionStatus.Suspended)
             return false;
+        // D-175 upgrade bill settled by held credit: apply the
+        // upgrade, preserve the period (its invoice period IS the
+        // current period, which the generic guards below would
+        // otherwise refuse as already-active). Scoped to bills
+        // issued for THIS request (P1-1 family): an older
+        // PlanChange bill settled by credit never applies or
+        // converts a later pending upgrade. P1-2: a converted
+        // outcome is handled here too — generic activation must
+        // not run over the voided bill.
+        if (invoice.Purpose == "PlanChange"
+            && subscription.PendingChangeKind == PendingChangeKinds.Upgrade
+            && (subscription.PendingChangeRequestedAtUtc is not { } upgradeRequestedAt
+                || invoice.IssuedAtUtc >= upgradeRequestedAt))
+        {
+            var outcome = await ApplyPendingUpgradeAsync(
+                subscription, invoice, paymentId: null, ct);
+            if (outcome != PendingUpgradeOutcome.NotPending)
+            {
+                subscription.ConcurrencyStamp = Guid.NewGuid();
+                await ResolveAlertsForInvoiceAsync(invoice.Id, ct);
+                if (outcome == PendingUpgradeOutcome.Applied)
+                    await AddAuditAsync(subscription.TenantId, "invoice.settled", "invoice", invoice.Id,
+                        "Upgrade bill settled by held credit; upgrade took effect.", ct);
+                return true;
+            }
+        }
         if (invoice.PeriodEndUtc <= subscription.CurrentPeriodStartsAtUtc) return false;
         if (subscription.Status == SubscriptionStatus.Active
             && subscription.CurrentPeriodStartsAtUtc == invoice.PeriodStartUtc
@@ -314,12 +340,8 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
         {
             var pending = await _db.PlanVersions.Include(x => x.Plan)
                 .FirstOrDefaultAsync(x => x.Id == pendingId, ct);
-            var downgradeBlock = pending is null ? null
-                : await PendingDowngradeBlockAsync(subscription, pendingId, ct);
-            if (downgradeBlock is not null)
-                await AddAuditAsync(subscription.TenantId, "subscription.plan_change_blocked",
-                    "subscription", subscription.Id, downgradeBlock, ct);
-            else if (pending is not null && pending.Status == PlanStatus.Published
+            // D-175: scheduled downgrade applies even over-limit.
+            if (pending is not null && pending.Status == PlanStatus.Published
                 && pending.Plan.Status is PlanStatus.Published or PlanStatus.Inactive)
             {
                 subscription.PlanVersionId = pending.Id; subscription.PlanId = pending.PlanId;
@@ -328,7 +350,7 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                 subscription.AgreedPrice = invoice.Total; subscription.Currency = pending.Currency;
                 subscription.GracePeriodDays = pending.GracePeriodDays;
                 subscription.PendingPlanVersionId = null; subscription.PendingBillingCycle = null;
-                subscription.PendingChangeAtUtc = null; subscription.PendingChangeRequestedAtUtc = null;
+                subscription.PendingChangeAtUtc = null; subscription.PendingChangeRequestedAtUtc = null; subscription.PendingChangeKind = null;
                 await AddAuditAsync(subscription.TenantId, "subscription.plan_changed", "subscription", subscription.Id, null, ct);
             }
         }

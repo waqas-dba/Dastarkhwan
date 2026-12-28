@@ -94,6 +94,9 @@ public sealed class SubscriptionLaunchReadinessTests : IDisposable
             [KnownEntitlementKeys.CatalogDeals] = Bool(KnownEntitlementKeys.CatalogDeals, true),
             // 2026-12-21 key: explicit value, same launch rule.
             [KnownEntitlementKeys.NotificationsPushAlerts] = Bool(KnownEntitlementKeys.NotificationsPushAlerts, true),
+            // D-175 key: explicit off (Basic does not include the
+            // kitchen board), same launch rule.
+            [KnownEntitlementKeys.KitchenDisplay] = Bool(KnownEntitlementKeys.KitchenDisplay, false),
         };
         tweak?.Invoke(entitlements);
         foreach (var row in entitlements.Values) version.Entitlements.Add(row);
@@ -129,6 +132,21 @@ public sealed class SubscriptionLaunchReadinessTests : IDisposable
         return result.Value!;
     }
 
+    // D-175: launch also requires an eligible default plan version.
+    private async Task SetDefaultAsync()
+    {
+        await _db.SaveChangesAsync();
+        foreach (var version in _pendingPublish) version.Status = PlanStatus.Published;
+        _pendingPublish.Clear();
+        await _db.SaveChangesAsync();
+        var plan = await _db.Plans.AsNoTracking().Include(x => x.Versions)
+            .OrderBy(x => x.Code).FirstAsync();
+        var chosen = plan.Versions.OrderByDescending(x => x.VersionNumber).First();
+        var set = await _service.SetDefaultPlanAsync(new SetDefaultPlanRequest(
+            plan.Id, "launch default", null, chosen.Id));
+        Assert.True(set.IsSuccess, set.Failure?.Message);
+    }
+
     private static LaunchCheckDto Check(LaunchReadinessDto dto, string code)
         => dto.Checks.Single(x => x.Code == code);
 
@@ -158,6 +176,7 @@ public sealed class SubscriptionLaunchReadinessTests : IDisposable
         SeedFeatures();
         SeedPlan();
         SeedInstructions();
+        await SetDefaultAsync();
         var dto = await CheckAsync();
         Assert.True(dto.Ready, string.Join(" | ", dto.Checks.Where(x => !x.Passed).Select(x => x.Detail)));
         Assert.All(dto.Checks, x => Assert.True(x.Passed, x.Detail));
@@ -235,6 +254,7 @@ public sealed class SubscriptionLaunchReadinessTests : IDisposable
         // and only ONE payment method active (bank transfer).
         SeedPlan(code: "STARTER", monthly: 2999m, annual: 29990m);
         SeedInstructions(jazzCashActive: false, easypaisaActive: false);
+        await SetDefaultAsync();
         var before = await CheckAsync();
         Assert.False(before.Ready);
         Assert.Equal("STARTER", Check(before, "plan.STARTER.price").AcknowledgePlanCode);

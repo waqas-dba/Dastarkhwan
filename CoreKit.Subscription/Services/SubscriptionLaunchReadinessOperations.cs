@@ -69,6 +69,11 @@ public sealed partial class SubscriptionService
                     ? "No plans exist yet. Seed or create the launch plans, then publish them — a new business cannot choose a plan until then."
                     : $"{plans.Count} plan(s) exist, but none is published, public and in effect yet — a new business cannot choose a plan. Publish a public plan version with an effective date that has arrived."));
 
+        // D-175 (R-05): the default plan new shops are auto-assigned
+        // must be set and eligible, or launch signups strand in
+        // setup-pending. Same eligibility rule as assignment.
+        checks.Add(await DefaultPlanReadinessCheckAsync(ct));
+
         var acknowledgedVersionIds = await AcknowledgedPriceVersionIdsAsync(
             sellable.Select(x => x.Version.Id).ToArray(), ct);
         foreach (var (plan, version) in sellable)

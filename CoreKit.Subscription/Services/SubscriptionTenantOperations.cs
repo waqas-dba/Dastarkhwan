@@ -38,10 +38,14 @@ public sealed partial class SubscriptionService
         if (startsAt < UtcNow.AddDays(-366) || startsAt > UtcNow.AddDays(366))
             return Fail<SubscriptionSummaryDto>("subscription.validation",
                 "The subscription start date must be within one year of today.");
-        var trialDays = request.TrialDays ?? version.TrialDays;
-        // The plan's default trial is granted once per tenant (SUB-02). An explicit TrialDays from
-        // a platform operator is a deliberate, audited exception and is honoured as given (D-027).
-        if (request.TrialDays is null && trialDays > 0 && await HasUsedTrialAsync(request.TenantId, ct, crossTenant: true)) trialDays = 0;
+        // D-175 / owner no-auto-trials: omitting TrialDays grants NO
+        // trial — the plan version's TrialDays is catalogue data,
+        // never an automatic grant on any assignment path (default
+        // auto-assignment already forced 0; platform assignment now
+        // agrees). Only an explicit TrialDays from a platform
+        // operator grants a trial, as a deliberate audited act
+        // (D-027); explicit 0 and omitted both mean no trial.
+        var trialDays = request.TrialDays ?? 0;
         // J-09: explicit agreement terms are validated before anything
         // is staged; an invalid validity window must not half-assign.
         if (request.AgreementTerms is { Length: > 2000 })
@@ -178,132 +182,363 @@ public sealed partial class SubscriptionService
             : SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
     }
 
+    /// <summary>D-175: merchant initial self-selection is RETIRED.
+    /// The platform default plan is auto-assigned at business
+    /// creation (AssignDefaultPlanAsync); rejoin after cancel/expire
+    /// is default re-assignment (RetryDefaultAssignmentAsync), and
+    /// later plan changes keep the established RequestChangeAsync
+    /// path. This route refuses ALWAYS — public or private version
+    /// id, with or without a current subscription — so a merchant
+    /// who guesses a plan-version id cannot self-select a richer
+    /// plan and the "merchant does not choose" rule is enforced by
+    /// the API, not just unlinked in the UI. Permission leg first,
+    /// so a caller without subscription.manage learns nothing.</summary>
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default)
     {
         if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
-        if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Plan selection is required.");
-        if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
-        // Shape validation (billing cycle) — lifted into TenantPlanRequestValidator.
-        if (await FirstValidationErrorAsync(_tenantPlanValidator, request, ct) is { } validation)
-            return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
-        var version = await PublishedVersionAsync(request.PlanVersionId, ct, requirePublic: true);
-        if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
-        // B2: same mandatory enforcement as platform assignment.
-        var missingMandatory = await MissingMandatoryKeysAsync(version.Entitlements, ct);
-        if (missingMandatory.Count > 0)
-            return Fail<SubscriptionSummaryDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
-        if (await HasCurrentSubscriptionAsync(tenantId, ct)) return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription. Request a plan change instead.", 409);
-
-        var trialDays = request.StartTrial && !await HasUsedTrialAsync(tenantId, ct) ? version.TrialDays : 0;
-        var row = NewSubscription(tenantId, version, request.BillingCycle, UtcNow, PriceFor(version, request.BillingCycle), trialDays, null);
-        // BILL-07 (§8.5.3): same transaction wrap as AssignAsync so
-        // the initial invoice's credit application holds the
-        // per-tenant money lock.
-        var requestStrategy = _db.Database.CreateExecutionStrategy();
-        var requestConflict = await requestStrategy.ExecuteAsync(async () =>
-        {
-            await using var tx = await BeginMoneyTransactionAsync(ct);
-            try
-            {
-                _db.Subscriptions.Add(row);
-                if (row.Status is SubscriptionStatus.Pending or SubscriptionStatus.Active)
-                    await CreateInitialInvoiceAsync(row, ct);
-                await AddAuditAsync(tenantId, "subscription.requested", "subscription", row.Id, null, ct);
-                await _db.SaveChangesAsync(ct);
-                if (tx is not null) await tx.CommitAsync(ct);
-                return false;
-            }
-            catch (DbUpdateException ex) when (IsUniqueViolation(ex))
-            {
-                // The filtered unique index (one current subscription per tenant) is the arbiter of races.
-                if (tx is not null) await tx.RollbackAsync(ct);
-                _db.ChangeTracker.Clear();
-                return true;
-            }
-        });
-        if (requestConflict)
-            return Fail<SubscriptionSummaryDto>("subscription.exists", "Tenant already has a current subscription.", 409);
-        NotifyEntitlementChanged(tenantId);
-        return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, ct));
+        return Fail<SubscriptionSummaryDto>("subscription.plan_assigned_by_platform",
+            "Your plan is assigned by Dastarkhwan when your shop is created, so there is no plan to choose here. "
+            + "If your shop has no plan yet, use the plan setup retry in Plan & bills; "
+            + "to change your plan later, use Plan & bills or contact support.", 409);
     }
 
+    /// <summary>D-175 owner extension plan-change policies. The
+    /// target price for the CURRENT cycle classifies the change:
+    /// dearer = Upgrade, cheaper-or-equal = Downgrade.
+    /// Upgrade: full target price invoiced at request for the
+    /// current cycle — no proration, credit or refund — renewal
+    /// date preserved (invoice period is the current period),
+    /// entitlements switch only after verified payment, and
+    /// normal operations are restricted while the upgrade bill is
+    /// unpaid/awaiting verification (reader + operations gate).
+    /// Downgrade: scheduled at next renewal, current entitlements
+    /// until then, no refund/credit, next invoice at the target
+    /// snapshot; over-limit resources are never auto-deleted and
+    /// scheduling is not blocked by usage (additions over the new
+    /// limits are refused by the limit gates after it applies).
+    /// Cycle never changes here. ONE pending change maximum: a
+    /// second request is a plain conflict, never an overwrite —
+    /// cancel the pending change first. All under the per-tenant
+    /// advisory lock, so concurrent requests yield one pending.</summary>
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default)
     {
         if (await GuardTenantAsync<SubscriptionSummaryDto>(SubscriptionPermissionNames.Manage, fresh: true, ct) is { } denied) return denied;
         if (request is null) return Fail<SubscriptionSummaryDto>("subscription.validation", "Plan change details are required.");
         if (CurrentTenantId is not { } tenantId) return Fail<SubscriptionSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
-        // Shape validation (billing cycle) — lifted into ChangePlanRequestValidator.
-        // The at-next-renewal policy check below stays a service rule.
         if (await FirstValidationErrorAsync(_changePlanValidator, request, ct) is { } validation)
             return Fail<SubscriptionSummaryDto>("subscription.validation", validation);
-        if (!request.AtNextRenewal) return Fail<SubscriptionSummaryDto>("subscription.policy", "Immediate plan changes are not enabled; changes are scheduled for renewal.", 409);
-        // Audit B-02: overwriting a scheduled change is the same money
-        // surface as cancelling one, so it runs under the same per-tenant
-        // advisory lock SubmitPaymentAsync/CancelPendingPlanChangeAsync
-        // take, with the same paid/pending refusals. An open PlanChange
-        // bill priced from the superseded plan is voided before the new
-        // change is recorded, so the next renewal reissues at the new
-        // plan's price instead of settling the old price for a period on
-        // the old plan. The lock wrapper saves/commits on success.
-        return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+        var result = await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
         {
             var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, innerCt);
             if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
             if (row.Status is not (SubscriptionStatus.Active or SubscriptionStatus.Trialing or SubscriptionStatus.PastDue))
-                return Fail<SubscriptionSummaryDto>("subscription.transition", "This subscription cannot change plans in its current status.", 409);
+                return Fail<SubscriptionSummaryDto>("subscription.transition",
+                    row.Status == SubscriptionStatus.Pending
+                        ? "Your first plan bill is not paid yet, so your plan cannot be changed here. "
+                          + "Pay the first bill first, then you can change plans — "
+                          + "or contact support if you need a different plan before paying."
+                        : "This subscription cannot change plans in its current status.", 409);
+            // One pending change maximum — never overwrite.
+            if (row.PendingPlanVersionId is not null)
+                return Fail<SubscriptionSummaryDto>("subscription.plan_change_pending",
+                    "A plan change is already waiting. Cancel that change first if you want a different one — "
+                    + "nothing was changed.", 409);
+            // Cycle preservation: no silent monthly/annual switch.
+            if (request.BillingCycle != row.BillingCycle)
+                return Fail<SubscriptionSummaryDto>("subscription.cycle_change_not_allowed",
+                    $"Your billing cycle stays {row.BillingCycle} when you change plans. "
+                    + "To change the billing cycle itself, contact support — nothing was changed.", 409);
             var version = await PublishedVersionAsync(request.PlanVersionId, innerCt, requirePublic: true);
             if (version is null) return Fail<SubscriptionSummaryDto>("subscription.plan_unavailable", "The selected public plan version is not available.", 404);
-            // B2: a scheduled change is an assignment at renewal — its target
-            // version must already carry every mandatory feature.
             var missingMandatory = await MissingMandatoryKeysAsync(version.Entitlements, innerCt);
             if (missingMandatory.Count > 0)
                 return Fail<SubscriptionSummaryDto>("subscription.mandatory_feature_missing", MandatoryMissingMessage(missingMandatory), 409);
+            var effective = row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc;
+            if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no renewal date.", 409);
             var currentMap = await EffectiveEntitlementMapAsync(row, innerCt);
             var targetMap = version.Entitlements.Where(x => x.Feature.Active)
                 .ToDictionary(x => x.FeatureKey,
                     x => new EntitlementInput(x.FeatureKey, x.BooleanValue, x.NumericValue, x.Unlimited),
                     StringComparer.Ordinal);
-            // Overrides survive a plan change in this model, so they remain
-            // part of target effective entitlements.
             foreach (var o in row.Overrides)
                 targetMap[o.FeatureKey] = new EntitlementInput(o.FeatureKey, o.BooleanValue, o.NumericValue, o.Unlimited);
-            if (await DowngradeBlockAsync(tenantId, currentMap, targetMap, innerCt) is { } downgrade)
-                return Fail<SubscriptionSummaryDto>("subscription.downgrade_blocked", downgrade, 409);
-            var effective = row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc;
-            if (effective is null) return Fail<SubscriptionSummaryDto>("subscription.period_missing", "The subscription has no renewal date.", 409);
-            // Paid-but-unapplied PlanChange bill for the pending period:
-            // overwriting would strand money paid for the superseded plan
-            // (mirror CancelPendingPlanChangeAsync's refusal).
-            if (await _db.Invoices.IgnoreQueryFilters().AnyAsync(x => x.SubscriptionId == row.Id
-                    && x.Purpose == "PlanChange"
-                    && (x.Status == InvoiceStatus.Paid || x.Paid > 0m)
-                    && x.PeriodStartUtc >= effective.Value, innerCt))
-                return Fail<SubscriptionSummaryDto>("subscription.plan_change_paid",
-                    "The bill for the scheduled plan change has already been paid, so the plan change cannot be changed here. Please contact support so we can sort it out for you.", 409);
-            var planChangeInvoiceIds = await _db.Invoices.IgnoreQueryFilters()
-                .Where(x => x.SubscriptionId == row.Id && x.Purpose == "PlanChange"
-                    && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
-                    && x.PeriodStartUtc >= effective.Value)
-                .Select(x => x.Id).ToListAsync(innerCt);
-            if (planChangeInvoiceIds.Count > 0 && await _db.Payments.IgnoreQueryFilters()
-                    .AnyAsync(x => planChangeInvoiceIds.Contains(x.InvoiceId)
-                        && x.Status == ManualPaymentStatus.PendingReview, innerCt))
-                return Fail<SubscriptionSummaryDto>("subscription.payment_pending",
-                    "A payment for the renewal bill is being checked, so the scheduled plan change cannot be changed until that payment is decided.", 409);
-            await VoidOpenInvoicesAsync(row, effective, innerCt, purpose: "PlanChange",
-                voidReason: "The scheduled plan change this invoice was priced from was replaced before its period began.");
-            row.PendingPlanVersionId = version.Id; row.PendingBillingCycle = request.BillingCycle; row.PendingChangeAtUtc = effective;
+            var targetPrice = PriceFor(version, row.BillingCycle);
+            var isUpgrade = targetPrice > row.AgreedPrice;
+            var warnings = EntitlementLossWarnings(currentMap, targetMap).ToList();
+            // Over-limit usage warns, never blocks and never
+            // deletes: resources stay, additions over the new limits
+            // are refused once the snapshot applies. This covers a
+            // downgrade AND a dearer-but-smaller upgrade (price up,
+            // limits down) — the warning is about the limits, not
+            // the direction of the price.
+            if (await DowngradeBlockAsync(tenantId, currentMap, targetMap, innerCt) is { } overLimit)
+                warnings.Add(PlanChangeOverLimitWarning(overLimit, isUpgrade));
+            row.PendingPlanVersionId = version.Id;
+            row.PendingBillingCycle = row.BillingCycle;
+            row.PendingChangeKind = isUpgrade
+                ? PendingChangeKinds.Upgrade : PendingChangeKinds.Downgrade;
+            // Upgrade takes effect on verified payment, not on a
+            // date; downgrade takes effect at renewal.
+            row.PendingChangeAtUtc = isUpgrade ? null : effective;
             row.PendingChangeRequestedAtUtc = UtcNow;
-            row.TermsReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
-            var warnings = EntitlementLossWarnings(currentMap, targetMap);
+            row.TermsReason = CleanReason(request.Reason);
+            row.ConcurrencyStamp = Guid.NewGuid();
+            Guid? upgradeInvoiceId = null;
+            string auditReason;
+            if (isUpgrade)
+            {
+                // Full target price, current cycle, current period —
+                // renewal date preserved, no proration/credit/refund
+                // (applied overpayment credit is the tenant's own
+                // money already held, settled by CreateInvoiceAsync
+                // exactly as on any other bill).
+                var invoice = await CreateInvoiceAsync(row, "PlanChange",
+                    $"upgrade:{row.Id:N}:{version.Id:N}:{UtcNow.Ticks}",
+                    row.CurrentPeriodStartsAtUtc, effective.Value, targetPrice, innerCt,
+                    billedPlanName: version.Name, billedCycle: row.BillingCycle);
+                invoice.DueAtUtc = effective.Value;
+                upgradeInvoiceId = invoice.Id;
+                auditReason =
+                    $"Upgrade requested: \"{row.PlanNameSnapshot}\" ({row.Currency} {row.AgreedPrice:0.00}/{row.BillingCycle}) "
+                    + $"to \"{version.Name}\" version {version.VersionNumber} "
+                    + $"({version.Currency} {targetPrice:0.00}/{row.BillingCycle}); full-price invoice {invoice.Number} issued, "
+                    + $"renewal date {effective.Value:yyyy-MM-dd} preserved, operations restricted until payment is verified."
+                    + (warnings.Count == 0 ? "" : " " + string.Join(" ", warnings))
+                    + (string.IsNullOrWhiteSpace(request.Reason) ? "" : $" {request.Reason}");
+                // Credit already held covering the whole bill is
+                // verified money: activate now, no restriction.
+                // (P1-2: a target archived in the race since the
+                // eligibility check converts the credit back to held
+                // credit instead of stranding it — then there is no
+                // pending change and no bill to point at.)
+                if (invoice.Paid >= invoice.Total && invoice.Total > 0m
+                    && await ApplyPendingUpgradeAsync(row, invoice, paymentId: null, innerCt)
+                        == PendingUpgradeOutcome.ConvertedToCredit)
+                {
+                    upgradeInvoiceId = null;
+                    auditReason += " The target plan became unavailable before the "
+                        + "upgrade took effect, so the held credit was returned to "
+                        + "the balance and no restriction stands.";
+                }
+            }
+            else
+            {
+                auditReason =
+                    $"Downgrade scheduled: \"{row.PlanNameSnapshot}\" ({row.Currency} {row.AgreedPrice:0.00}/{row.BillingCycle}) "
+                    + $"to \"{version.Name}\" version {version.VersionNumber} "
+                    + $"({version.Currency} {targetPrice:0.00}/{row.BillingCycle}) at renewal {effective.Value:yyyy-MM-dd}; "
+                    + "no refund or credit."
+                    + (warnings.Count == 0 ? "" : " " + string.Join(" ", warnings))
+                    + (string.IsNullOrWhiteSpace(request.Reason) ? "" : $" {request.Reason}");
+            }
             await AddAuditAsync(tenantId, "subscription.plan_change_requested", "subscription", row.Id,
-                warnings.Count == 0 ? request.Reason
-                    : string.Join(" ", warnings) + (string.IsNullOrWhiteSpace(request.Reason) ? "" : $" {request.Reason}"),
-                innerCt);
+                auditReason, innerCt);
             var summary = await ToSummaryAsync(row, innerCt);
+            // The just-issued upgrade bill is authoritative: it is
+            // still staged (invisible to the summary's database
+            // query), which could otherwise name an unrelated
+            // pre-existing open PlanChange bill instead.
+            if (upgradeInvoiceId is not null)
+                summary = summary with { PendingChangeInvoiceId = upgradeInvoiceId };
             return SubscriptionResult<SubscriptionSummaryDto>.Success(
                 warnings.Count == 0 ? summary : summary with { PlanChangeWarnings = warnings });
         }, ct);
+        // Restriction (upgrade) / its absence must reach entitlement
+        // consumers immediately, not at cache expiry.
+        if (result.IsSuccess) NotifyEntitlementChanged(tenantId);
+        return result;
+    }
+
+    /// <summary>Rewords a DowngradeBlockAsync refusal into the
+    /// warning a SCHEDULED/REQUESTED plan change carries. The
+    /// change is going ahead, so the warning must never say
+    /// "cannot be scheduled yet", "reduce usage first" or "try
+    /// again" — including the usage-could-not-be-checked message,
+    /// which the old string-replace missed (it matched neither
+    /// replaced fragment, so a scheduled downgrade told the owner
+    /// to try again).</summary>
+    private static string PlanChangeOverLimitWarning(string block, bool isUpgrade)
+    {
+        if (block.Contains("current usage could not be checked", StringComparison.Ordinal))
+            return "Heads up — this change reduces some plan limits, but current usage "
+                + "could not be checked just now. Nothing will be deleted; you will not "
+                + "be able to add more than the new limits allow once the change "
+                + "takes effect.";
+        return block.Replace(
+                "This downgrade cannot be scheduled yet: ",
+                isUpgrade
+                    ? "Heads up — when the upgrade takes effect: "
+                    : "Heads up — at renewal: ",
+                StringComparison.Ordinal)
+            .Replace(". Reduce usage first, then try again. Nothing was changed.",
+                ". Nothing will be deleted; you will not be able to add more until usage is under the new limits.",
+                StringComparison.Ordinal);
+    }
+
+    /// <summary>Outcome of settling a pending upgrade's bill:
+    /// NotPending (nothing to apply — generic settlement proceeds),
+    /// Applied (target snapshot in), ConvertedToCredit (target
+    /// unavailable despite the pause/archive guard — the settled
+    /// money became held credit, pending markers cleared,
+    /// restriction lifted; generic settlement must NOT proceed).</summary>
+    private enum PendingUpgradeOutcome { NotPending, Applied, ConvertedToCredit }
+
+    /// <summary>Applies a pending upgrade whose bill is fully
+    /// settled (verified payment or held credit): target version,
+    /// price and grace snapshot in, pending markers out, period and
+    /// renewal date untouched. Caller saves/notifies.
+    /// D-175 fix cycle 1 (P1-2): if the target is unavailable at
+    /// settlement (archived/unpublished despite the SetPlanStatus
+    /// guard — legacy rows, direct data, a race), the settled money
+    /// is NEVER stranded: it converts to held overpayment credit,
+    /// the pending change clears and the restriction lifts, all
+    /// audited. A bill that is not fully settled converts nothing.</summary>
+    private async Task<PendingUpgradeOutcome> ApplyPendingUpgradeAsync(
+        TenantSubscription row, SubscriptionInvoice invoice, Guid? paymentId, CancellationToken ct)
+    {
+        if (row.PendingChangeKind != PendingChangeKinds.Upgrade
+            || row.PendingPlanVersionId is not { } pendingId)
+            return PendingUpgradeOutcome.NotPending;
+        var pending = await _db.PlanVersions.Include(x => x.Plan)
+            .FirstOrDefaultAsync(x => x.Id == pendingId, ct);
+        if (pending is null || pending.Status != PlanStatus.Published
+            || pending.Plan.Status is not (PlanStatus.Published or PlanStatus.Inactive))
+        {
+            if (invoice.Total <= 0m || invoice.Paid < invoice.Total)
+                return PendingUpgradeOutcome.NotPending;
+            await ConvertStrandedUpgradeToCreditAsync(row, invoice, paymentId, pending, ct);
+            return PendingUpgradeOutcome.ConvertedToCredit;
+        }
+        var oldName = row.PlanNameSnapshot;
+        var oldPrice = row.AgreedPrice;
+        row.PlanVersionId = pending.Id; row.PlanId = pending.PlanId;
+        row.PlanVersionNumber = pending.VersionNumber; row.PlanNameSnapshot = pending.Name;
+        row.BillingCycle = row.PendingBillingCycle ?? row.BillingCycle;
+        row.AgreedPrice = invoice.Total; row.Currency = pending.Currency;
+        row.GracePeriodDays = pending.GracePeriodDays;
+        row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
+        row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null; row.PendingChangeKind = null;
+        if (row.Status == SubscriptionStatus.Trialing)
+            row.Status = SubscriptionStatus.Active;
+        row.ConcurrencyStamp = Guid.NewGuid();
+        await AddAuditAsync(row.TenantId, "subscription.plan_changed", "subscription", row.Id,
+            $"Upgrade took effect: \"{oldName}\" ({oldPrice:0.00}) to \"{pending.Name}\" "
+            + $"version {pending.VersionNumber} ({invoice.Total:0.00} {invoice.Currency}/{row.BillingCycle}); "
+            + $"invoice {invoice.Number} settled"
+            + (paymentId is { } pid ? $" by verified payment {pid:N}" : " by held credit")
+            + $"; renewal date {(row.CurrentPeriodEndsAtUtc?.ToString("yyyy-MM-dd") ?? "unchanged")} preserved.", ct);
+        return PendingUpgradeOutcome.Applied;
+    }
+
+    /// <summary>P1-2 safety conversion (see ApplyPendingUpgradeAsync):
+    /// the upgrade bill is fully settled but its target plan/version
+    /// is unavailable, so the change can never apply. The money the
+    /// tenant paid for it becomes held overpayment credit on the
+    /// correction ledger (applies to the next bill, refundable
+    /// excess-first, reversed/clawed back if its source payment is
+    /// voided — exactly like any overpayment): applied credit on
+    /// the bill returns to the balance, each approved payment's
+    /// allocated portion is re-recorded as OverpaymentCredit sourced
+    /// to that payment, the bill voids at Paid 0, pending markers
+    /// clear and the restriction lifts. Caller saves/notifies; runs
+    /// inside the caller's money transaction (the credit lock below
+    /// requires it on PostgreSQL).</summary>
+    private async Task ConvertStrandedUpgradeToCreditAsync(
+        TenantSubscription row, SubscriptionInvoice invoice, Guid? paymentId,
+        SubscriptionPlanVersion? pending, CancellationToken ct)
+    {
+        var targetName = pending?.Name ?? "(deleted plan version)";
+        var before = InvoiceFacts(invoice);
+        // Applied held credit returns to the balance first (takes
+        // its portion off Paid); what remains standing on Paid is
+        // real money from approved payments.
+        var restored = await RestoreAppliedCreditAsync(invoice,
+            "Upgrade target unavailable; applied overpayment credit returned to the balance.", ct);
+        var remaining = invoice.Paid;
+        var converted = 0m;
+        if (remaining > 0m)
+        {
+            await LockCreditBalanceAsync(row.TenantId, ct);
+            var ledger = await CreditLedgerAsync(row.TenantId, invoice.Currency, ct);
+            // Platform/system operation: cross-tenant by design (the
+            // invoice is already resolved as this subscription's).
+            var sources = await _db.Payments.IgnoreQueryFilters()
+                .Where(x => x.InvoiceId == invoice.Id
+                    && x.Status == ManualPaymentStatus.Approved)
+                .OrderBy(x => x.SubmittedAtUtc).ThenBy(x => x.Id)
+                .ToListAsync(ct);
+            // The settling payment may not be in the database yet
+            // (cash/credit recorded in this transaction) or may still
+            // read PendingReview there (verification in flight) —
+            // include its tracked instance explicitly.
+            if (paymentId is { } settlingId && sources.All(x => x.Id != settlingId))
+            {
+                var settling = _db.ChangeTracker.Entries<ManualPayment>()
+                    .Select(e => e.Entity).FirstOrDefault(x => x.Id == settlingId)
+                    ?? await _db.Payments.IgnoreQueryFilters()
+                        .FirstOrDefaultAsync(x => x.Id == settlingId, ct);
+                if (settling is not null) sources.Add(settling);
+            }
+            foreach (var source in sources)
+            {
+                if (converted >= remaining) break;
+                // Allocated = amount minus overpayment credit already
+                // recorded for it (ledger includes rows staged in
+                // this transaction, e.g. this settlement's excess)
+                // minus refunds already handed back.
+                var alreadyCredit = ledger
+                    .Where(x => x.PaymentId == source.Id
+                        && x.Kind == MoneyCorrectionKind.OverpaymentCredit)
+                    .Sum(x => x.Amount);
+                var allocated = Math.Max(0m, source.Amount - alreadyCredit
+                    - await RefundedAsync(source.Id, ct));
+                var portion = Math.Min(allocated, remaining - converted);
+                if (portion <= 0m) continue;
+                StageCorrection(row.TenantId, row.Id, invoice.Id, source.Id,
+                    MoneyCorrectionKind.OverpaymentCredit, portion, invoice.Currency, 0,
+                    "Upgrade target plan is no longer available, so the verified upgrade "
+                    + "payment is held as credit for the next bill (or refundable) instead.",
+                    before,
+                    $"{CorrectionMoney(portion, invoice.Currency)} of the upgrade payment "
+                    + "held as tenant credit; the upgrade did not take effect");
+                converted += portion;
+            }
+            invoice.Paid -= converted;
+        }
+        var stranded = invoice.Paid;
+        if (stranded <= 0m)
+        {
+            invoice.Paid = 0m;
+            invoice.Status = InvoiceStatus.Void;
+        }
+        invoice.ConcurrencyStamp = Guid.NewGuid();
+        row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
+        row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null;
+        row.PendingChangeKind = null; row.TermsReason = null;
+        row.ConcurrencyStamp = Guid.NewGuid();
+        await ResolveAlertsForInvoiceAsync(invoice.Id, ct);
+        if (stranded <= 0m)
+            await AddAuditAsync(row.TenantId, "invoice.voided", "invoice", invoice.Id,
+                $"Upgrade target \"{targetName}\" is no longer available, so the upgrade "
+                + "did not take effect and this bill was cancelled; its settled money "
+                + "is held as tenant credit for the next bill (or refundable).", ct);
+        await AddAuditAsync(row.TenantId, "subscription.plan_change_cancelled",
+            "subscription", row.Id,
+            $"Pending upgrade to \"{targetName}\" could not take effect because that plan "
+            + "is no longer available. The settled upgrade money "
+            + $"({CorrectionMoney(restored + converted, invoice.Currency)}) is held as "
+            + "tenant credit for the next bill (or refundable), the pending change is "
+            + "cleared and operations are unrestricted again."
+            + (stranded > 0m
+                ? $" {CorrectionMoney(stranded, invoice.Currency)} standing on invoice "
+                  + $"{invoice.Number} has no payment source to credit from and needs "
+                  + "support to refund."
+                : ""), ct);
+        _logger?.LogWarning(
+            "Pending upgrade for tenant {TenantId} converted to held credit: target "
+            + "unavailable at settlement of invoice {InvoiceId}; {Converted} {Currency} "
+            + "held as credit, restriction lifted.",
+            row.TenantId, invoice.Id, restored + converted, invoice.Currency);
     }
 
     // Plan & Bills B1 (owner-approved 2026-12-11): the escape hatch for a
@@ -345,7 +580,7 @@ public sealed partial class SubscriptionService
         // The lock wrapper saves and commits after the delegate returns
         // success (the ExtendTrialAsync pattern); a failure result rolls
         // back, so a refused cancel writes nothing.
-        return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+        var cancelResult = await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
         {
             var row = await CurrentSubscriptions().Include(x => x.Overrides).FirstOrDefaultAsync(x => x.TenantId == tenantId, innerCt);
             if (row is null) return Fail<SubscriptionSummaryDto>("subscription.not_found", "No current subscription was found.", 404);
@@ -355,6 +590,8 @@ public sealed partial class SubscriptionService
             if (row.PendingPlanVersionId is null)
                 return Fail<SubscriptionSummaryDto>("subscription.no_pending_change", "There is no scheduled plan change to cancel.", 409);
             var pendingChangeAt = row.PendingChangeAtUtc;
+            var pendingKind = row.PendingChangeKind;
+            var pendingRequestedAt = row.PendingChangeRequestedAtUtc;
             // Paid-but-unapplied (above): any PlanChange bill for the period
             // the change was to take effect in that carries money — Paid
             // status (a zero-price bill is born Paid with Paid == 0) or a
@@ -364,14 +601,23 @@ public sealed partial class SubscriptionService
             if (await _db.Invoices.IgnoreQueryFilters().AnyAsync(x => x.SubscriptionId == row.Id
                     && x.Purpose == "PlanChange"
                     && (x.Status == InvoiceStatus.Paid || x.Paid > 0m)
-                    && (pendingChangeAt == null || x.PeriodStartUtc >= pendingChangeAt.Value), innerCt))
+                    && (pendingChangeAt == null || x.PeriodStartUtc >= pendingChangeAt.Value)
+                    // Upgrade bills are scoped to this request: an
+                    // older settled PlanChange bill must not block
+                    // cancelling a later pending change.
+                    && (pendingKind != PendingChangeKinds.Upgrade
+                        || pendingRequestedAt == null
+                        || x.IssuedAtUtc >= pendingRequestedAt.Value), innerCt))
                 return Fail<SubscriptionSummaryDto>("subscription.plan_change_paid",
                     "The bill for this plan change has already been paid, so the scheduled plan change cannot be cancelled here. Please contact support so we can sort it out for you.", 409);
             // The open PlanChange bill(s) for the same period.
             var planChangeInvoiceIds = await _db.Invoices.IgnoreQueryFilters()
                 .Where(x => x.SubscriptionId == row.Id && x.Purpose == "PlanChange"
                     && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
-                    && (pendingChangeAt == null || x.PeriodStartUtc >= pendingChangeAt.Value))
+                    && (pendingChangeAt == null || x.PeriodStartUtc >= pendingChangeAt.Value)
+                    && (pendingKind != PendingChangeKinds.Upgrade
+                        || pendingRequestedAt == null
+                        || x.IssuedAtUtc >= pendingRequestedAt.Value))
                 .Select(x => x.Id).ToListAsync(innerCt);
             if (planChangeInvoiceIds.Count > 0 && await _db.Payments.IgnoreQueryFilters()
                     .AnyAsync(x => planChangeInvoiceIds.Contains(x.InvoiceId)
@@ -381,18 +627,28 @@ public sealed partial class SubscriptionService
             // Void only those PlanChange bills (alerts resolved, invoice.voided
             // audited, by the shared B5 path); a Renewal-purpose bill for the
             // same period is money still due at the current plan and stands.
+            // P1-1: void ONLY the scoped set computed above (for an
+            // upgrade, PlanChange bills issued at/after this request) —
+            // never every open PlanChange bill on the subscription.
             await VoidOpenInvoicesAsync(row, pendingChangeAt, innerCt, purpose: "PlanChange",
-                voidReason: "The scheduled plan change this invoice was priced from was cancelled before its period began.");
+                voidReason: "The scheduled plan change this invoice was priced from was cancelled before its period began.",
+                invoiceIds: planChangeInvoiceIds);
             row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
-            row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null;
+            row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null; row.PendingChangeKind = null;
             // RequestChangeAsync overwrote TermsReason with the change's
             // reason, so with the change withdrawn it describes terms that
             // never took effect — clear it with the markers.
             row.TermsReason = null;
             row.ConcurrencyStamp = Guid.NewGuid();
-            await AddAuditAsync(tenantId, "subscription.plan_change_cancelled", "subscription", row.Id, null, innerCt);
+            await AddAuditAsync(tenantId, "subscription.plan_change_cancelled", "subscription", row.Id,
+                pendingKind == PendingChangeKinds.Upgrade
+                    ? "Pending upgrade cancelled before payment; its invoice was voided and operations are unrestricted again."
+                    : "Scheduled plan change cancelled before it took effect.", innerCt);
             return SubscriptionResult<SubscriptionSummaryDto>.Success(await ToSummaryAsync(row, innerCt));
         }, ct);
+        // Cancelling a pending upgrade lifts the restriction.
+        if (cancelResult.IsSuccess) NotifyEntitlementChanged(tenantId);
+        return cancelResult;
     }
 
     public async Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default)
@@ -432,7 +688,7 @@ public sealed partial class SubscriptionService
             row.CancelAtUtc = effective; row.CancellationReason = CleanReason(request.Reason); row.ConcurrencyStamp = Guid.NewGuid();
             // A cancellation supersedes any scheduled plan change.
             row.PendingPlanVersionId = null; row.PendingBillingCycle = null;
-            row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null;
+            row.PendingChangeAtUtc = null; row.PendingChangeRequestedAtUtc = null; row.PendingChangeKind = null;
             if (effective <= UtcNow) { row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = UtcNow; }
             // B5: void the open invoices this cancellation makes unpayable —
             // every open invoice of a never-activated Pending episode; otherwise
@@ -714,6 +970,11 @@ public sealed partial class SubscriptionService
                 && InvoicePurposes.SubscriptionPurposes.Contains(x.Purpose))
             .OrderBy(x => x.IssuedAtUtc).FirstOrDefaultAsync(ct);
         if (openInvoice is not null) return SubscriptionResult<InvoiceDto>.Success(ToInvoiceDto(openInvoice));
+        // D-175: a pending upgrade's bill is the only bill to pay;
+        // renewal must not price a second PlanChange invoice.
+        if (subscription.PendingChangeKind == PendingChangeKinds.Upgrade)
+            return Fail<InvoiceDto>("subscription.plan_change_pending",
+                "Your plan upgrade is waiting for payment. Pay the upgrade bill in Plan & bills, or cancel the upgrade there.", 409);
         var periodStart = subscription.CurrentPeriodEndsAtUtc ?? subscription.TrialEndsAtUtc ?? UtcNow;
         // Plan changes take effect at renewal, never mid-period (D-025). A manual renewal therefore
         // only *prices* the renewal invoice: when a change is scheduled, the invoice is priced from
@@ -991,19 +1252,6 @@ public sealed partial class SubscriptionService
             ? await PublishedVersionAsync(id, ct, allowPausedPlan: allowPausedPlan)
             : null;
     }
-
-    // A business gets one plan-default trial, ever. Any earlier subscription that started a
-    // trial — in any status, including Expired or Cancelled — suppresses later default trials
-    // (SUB-02). The check uses the durable TrialStartedAtUtc marker, never TrialEndsAtUtc:
-    // the latter is current state and is cleared when a trial converts to a paid period or
-    // the lifecycle worker rolls the period over, which used to defeat this check (F-01).
-    // Platform callers (AssignAsync) act on an explicit tenant id with no ambient tenant, so
-    // they bypass the tenant query filter; tenant callers (RequestPlanAsync) pass their own
-    // resolved tenant and stay inside it.
-    private async Task<bool> HasUsedTrialAsync(Guid tenantId, CancellationToken ct, bool crossTenant = false)
-        // Platform/system operation: cross-tenant by design (permission-guarded).
-        => await (crossTenant ? _db.Subscriptions.IgnoreQueryFilters() : _db.Subscriptions)
-            .AnyAsync(x => x.TenantId == tenantId && x.TrialStartedAtUtc != null, ct);
 
     private async Task<bool> HasCurrentSubscriptionAsync(Guid tenantId, CancellationToken ct, bool crossTenant = false)
         // Platform/system operation: cross-tenant by design (permission-guarded).

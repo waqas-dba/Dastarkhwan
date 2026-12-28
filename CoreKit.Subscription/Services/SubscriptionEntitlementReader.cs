@@ -70,6 +70,7 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
         // mapping past-grace rows to Expired.
         var entitled = effective is SubscriptionStatus.Active or SubscriptionStatus.Trialing
                 or SubscriptionStatus.PastDue
+            && row.PendingChangeKind != PendingChangeKinds.Upgrade
             && row.StartsAtUtc <= now && (row.CancelAtUtc is null || row.CancelAtUtc > now);
         var state = effective switch
         {
@@ -199,7 +200,14 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
     /// episodes are not current and never answer (nor veto). The
     /// value lookup itself is LookupValueAsync verbatim:
     /// unset/off/inactive-feature fail closed exactly like the
-    /// general reader. No operational entitlement is granted here.</summary>
+    /// general reader. No operational entitlement is granted here.
+    /// D-175: this leg also bypasses the pending-upgrade
+    /// restriction that binds the general reader — phone alerts
+    /// (billing and security included) continue while an upgrade
+    /// bill is unpaid/awaiting verification, provided the plan
+    /// value is on. Deliberate: a shop that cannot trade until it
+    /// pays must still be reachable about the payment and about
+    /// account security.</summary>
     public async Task<bool> HasFeatureForNotificationsAsync(
         Guid tenantId, string featureKey, CancellationToken ct = default)
     {
@@ -242,6 +250,71 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
             return false;
         var entitlement = await LookupValueAsync(subscription, key, validUntil: null, ct);
         return IsGranted(entitlement);
+    }
+
+    /// <summary>D-175 kitchen-board verdict with the
+    /// values-before-enforcement cutover rule (contract doc on
+    /// ISubscriptionEntitlementReader.GetKitchenBoardAccessAsync).
+    /// The board is the ONLY surface this key gates: Orders-page
+    /// Preparing/Ready and kitchen ticket printing are deliberately
+    /// not gated, so a shop without the board can still cook.
+    /// Legacy rule, measurable per shop: entitled episode whose
+    /// pinned version carries NO explicit kitchen.display value
+    /// (and no override) keeps the board until renewal or an
+    /// override states a value — existing boards never switch off
+    /// because a key was added to the registry. A missing feature
+    /// catalogue row is the same pre-key state; an INACTIVE or
+    /// mis-typed feature row is an explicit platform act and fails
+    /// closed. Explicit override wins over the plan value.</summary>
+    public async Task<KitchenBoardAccessDto> GetKitchenBoardAccessAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        using var tenantScope = rls?.EnterTenant(tenantId);
+        var now = time.GetUtcNow().UtcDateTime;
+        // Platform/system operation: cross-tenant by design, explicit
+        // TenantId predicate scopes the read (the reader precedent).
+        // Episode selection mirrors the state summary: current
+        // episodes first, then newest — so a cancelled/expired
+        // newest episode reads paused, never shadowed by history.
+        var subscription = await db.Subscriptions.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId)
+            .OrderByDescending(x => x.Status == SubscriptionStatus.Pending
+                || x.Status == SubscriptionStatus.Trialing
+                || x.Status == SubscriptionStatus.Active
+                || x.Status == SubscriptionStatus.PastDue
+                || x.Status == SubscriptionStatus.Suspended ? 1 : 0)
+            .ThenByDescending(x => x.StartsAtUtc)
+            .FirstOrDefaultAsync(ct);
+        if (subscription is null || !IsEntitled(subscription, now))
+            return new KitchenBoardAccessDto("paused");
+
+        var feature = await db.Features.AsNoTracking()
+            .Where(x => x.Key == KnownEntitlementKeys.KitchenDisplay)
+            .Select(x => new { x.Active, x.Type })
+            .FirstOrDefaultAsync(ct);
+        if (feature is null)
+            return new KitchenBoardAccessDto("legacy_included");
+        if (!feature.Active || feature.Type != EntitlementType.Boolean)
+            return new KitchenBoardAccessDto("not_included");
+
+        var over = await db.Overrides.AsNoTracking()
+            .Where(o => o.SubscriptionId == subscription.Id
+                && o.FeatureKey == KnownEntitlementKeys.KitchenDisplay)
+            .Select(o => new { o.BooleanValue })
+            .FirstOrDefaultAsync(ct);
+        if (over is not null)
+            return new KitchenBoardAccessDto(
+                over.BooleanValue == true ? "included" : "not_included");
+
+        var plan = await db.PlanEntitlements.AsNoTracking()
+            .Where(p => p.PlanVersionId == subscription.PlanVersionId
+                && p.FeatureKey == KnownEntitlementKeys.KitchenDisplay)
+            .Select(p => new { p.BooleanValue })
+            .FirstOrDefaultAsync(ct);
+        if (plan is null || plan.BooleanValue is null)
+            return new KitchenBoardAccessDto("legacy_included");
+        return new KitchenBoardAccessDto(
+            plan.BooleanValue == true ? "included" : "not_included");
     }
 
     public async Task<decimal?> GetNumericLimitAsync(Guid tenantId, string featureKey, CancellationToken ct = default)
@@ -323,6 +396,14 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
 
     private static bool IsEntitled(TenantSubscription row, DateTime now)
     {
+        // D-175 upgrade restriction: while an upgrade bill is
+        // unpaid/awaiting verification, normal subscription-
+        // entitled operations are restricted. Account, billing
+        // reads and payment submission do not pass through this
+        // reader and stay available. Verified payment (or
+        // cancelling the pending upgrade) clears the kind and
+        // lifts the restriction.
+        if (row.PendingChangeKind == PendingChangeKinds.Upgrade) return false;
         if (row.StartsAtUtc > now || row.CancelAtUtc is { } cancelAt && cancelAt <= now) return false;
         // BL-4 (D-066): for Active/Trialing rows the grace end is COMPUTED here
         // (the row is not yet PastDue, so no stored GraceEndsAtUtc exists), and

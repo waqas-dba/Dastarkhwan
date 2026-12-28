@@ -15,40 +15,128 @@ using Xunit;
 namespace Dastarkhwan.Integration.Tests;
 
 /// <summary>
-/// D-146F (owner directive 2026-12-10) pins: business creation starts NO
-/// subscription. Plan selection is the owner's explicit onboarding step
-/// (POST /subscription/plans), superseding D-026's automatic
-/// recommended-plan trial (and the BL-8 fall-through walk it needed).
-/// These tests pin that CreateBusinessAsync never lists plans and never
-/// assigns one, while still creating the business.
+/// D-175 (owner 2026-12-28) pins, reversing D-146F's merchant
+/// selection leg: business creation auto-assigns the platform
+/// default plan exactly once, by tenant id, with no plan/cycle/
+/// trial/price input anywhere on the request. The merchant never
+/// lists or picks a plan here; no auto-trial returns (the
+/// assignment service forces trial 0). A missing/failing assigner
+/// leaves an honest setup_pending shell — never fake success,
+/// never a deleted tenant.
 /// </summary>
 public sealed class OnboardingTrialFallThroughTests
 {
     private static readonly Guid TenantId = Guid.NewGuid();
 
-    private static OnboardingBusinessService ServiceWith(FakeSubscriptionService subscriptions)
+    private static OnboardingBusinessService ServiceWith(
+        FakeDefaultPlanAssigner? assigner)
     {
-        var provider = new ServiceCollection()
-            .AddSingleton<ISubscriptionService>(subscriptions)
-            .BuildServiceProvider();
+        var services = new ServiceCollection();
+        if (assigner is not null)
+            services.AddSingleton<IDefaultPlanAssignmentService>(assigner);
         return new OnboardingBusinessService(
             new FakeTenantService(), new FakeAccessMaintenance(), new FakeAuthService(),
-            provider, NullLogger<OnboardingBusinessService>.Instance);
+            services.BuildServiceProvider(),
+            NullLogger<OnboardingBusinessService>.Instance);
     }
 
     [Fact]
-    public async Task Business_creation_starts_no_subscription_and_never_assigns_a_plan()
+    public async Task Business_creation_auto_assigns_the_default_plan_once_by_tenant()
     {
-        var subscriptions = new FakeSubscriptionService();
+        var periodEnd = new DateTime(2027, 1, 27, 0, 0, 0, DateTimeKind.Utc);
+        var assigner = new FakeDefaultPlanAssigner
+        {
+            Result = new DefaultAssignmentDto(
+                "assigned", true, "Basic", "Pending", 2500m, "PKR",
+                periodEnd, "Your shop is on the Basic plan. Please pay the first bill to start.")
+        };
 
-        var result = await ServiceWith(subscriptions).CreateBusinessAsync("Corner Shop");
+        var result = await ServiceWith(assigner).CreateBusinessAsync("Corner Shop");
 
         Assert.True(result.IsSuccess);
         Assert.Equal(TenantId, result.TenantId);
+        Assert.Equal(new[] { TenantId }, assigner.Calls);
+        Assert.Equal("assigned", result.AssignmentState);
+        Assert.True(result.SubscriptionStarted);
+        Assert.Equal("Basic", result.PlanName);
+        Assert.Equal("Pending", result.SubscriptionStatus);
+        Assert.Equal(2500m, result.AmountDue);
+        Assert.Equal("PKR", result.Currency);
+        Assert.Equal(periodEnd, result.PeriodEndsAtUtc);
+        Assert.False(string.IsNullOrWhiteSpace(result.Message));
+    }
+
+    [Fact]
+    public async Task Existing_subscription_wins_and_is_reported_as_existing()
+    {
+        var assigner = new FakeDefaultPlanAssigner
+        {
+            Result = new DefaultAssignmentDto(
+                "existing", true, "Premium", "Active", 0m, "PKR", null,
+                "Your shop already has a plan.")
+        };
+
+        var result = await ServiceWith(assigner).CreateBusinessAsync("Corner Shop");
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("existing", result.AssignmentState);
+        Assert.True(result.SubscriptionStarted);
+        Assert.Equal("Premium", result.PlanName);
+    }
+
+    [Fact]
+    public async Task Missing_default_is_setup_pending_with_no_fake_subscription()
+    {
+        var assigner = new FakeDefaultPlanAssigner
+        {
+            Result = new DefaultAssignmentDto(
+                "setup_pending", false, null, null, null, null, null,
+                "Your shop is created. We are finishing its plan setup.")
+        };
+
+        var result = await ServiceWith(assigner).CreateBusinessAsync("Corner Shop");
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("setup_pending", result.AssignmentState);
         Assert.False(result.SubscriptionStarted);
         Assert.Null(result.PlanName);
-        Assert.Equal(0, subscriptions.ListPlansCalls);
-        Assert.Empty(subscriptions.AssignAttempts);
+        Assert.Null(result.SubscriptionStatus);
+        Assert.Null(result.AmountDue);
+    }
+
+    [Fact]
+    public async Task Unwired_or_throwing_assigner_still_creates_shell_as_setup_pending()
+    {
+        var unwired = await ServiceWith(null).CreateBusinessAsync("Corner Shop");
+        Assert.True(unwired.IsSuccess);
+        Assert.Equal("setup_pending", unwired.AssignmentState);
+        Assert.False(unwired.SubscriptionStarted);
+
+        var throwing = new FakeDefaultPlanAssigner
+        {
+            Failure = new InvalidOperationException("boom")
+        };
+        var result = await ServiceWith(throwing).CreateBusinessAsync("Corner Shop");
+        Assert.True(result.IsSuccess);
+        Assert.Equal(TenantId, result.TenantId);
+        Assert.Equal("setup_pending", result.AssignmentState);
+        Assert.False(result.SubscriptionStarted);
+        Assert.Null(result.PlanName);
+    }
+
+    private sealed class FakeDefaultPlanAssigner : IDefaultPlanAssignmentService
+    {
+        public DefaultAssignmentDto? Result { get; init; }
+        public Exception? Failure { get; init; }
+        public List<Guid> Calls { get; } = new();
+
+        public Task<DefaultAssignmentDto> AssignDefaultPlanAsync(
+            Guid tenantId, CancellationToken ct = default)
+        {
+            Calls.Add(tenantId);
+            if (Failure is not null) throw Failure;
+            return Task.FromResult(Result!);
+        }
     }
 
     private sealed class FakeAuthService : IAuthService
@@ -124,110 +212,5 @@ public sealed class OnboardingTrialFallThroughTests
             => Task.CompletedTask;
         public Task InvalidateUserAccessAsync(AccessScope scope, Guid userId, CancellationToken ct = default)
             => Task.CompletedTask;
-    }
-
-    private sealed class FakeSubscriptionService : ISubscriptionService
-    {
-        public IReadOnlyList<PlanDto> Plans { get; init; } = Array.Empty<PlanDto>();
-        public IReadOnlyDictionary<Guid, PlanVersionDto?> CurrentVersions { get; init; }
-            = new Dictionary<Guid, PlanVersionDto?>();
-        public Func<AssignSubscriptionRequest, SubscriptionResult<SubscriptionSummaryDto>> Assign { get; init; }
-            = _ => throw new InvalidOperationException("Assign behaviour not configured.");
-        public List<Guid> AssignAttempts { get; } = new();
-        public int ListPlansCalls { get; private set; }
-
-        public Task<SubscriptionPage<PlanDto>> ListPlansAsync(bool includePrivate, int page, int pageSize, CancellationToken ct = default)
-        {
-            ListPlansCalls++;
-            return Task.FromResult(new SubscriptionPage<PlanDto>(Plans, page, pageSize, Plans.Count));
-        }
-
-        public Task<PlanVersionDto?> GetCurrentPlanVersionAsync(Guid planId, CancellationToken ct = default)
-            => Task.FromResult(CurrentVersions.TryGetValue(planId, out var version) ? version : null);
-
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> AssignAsync(AssignSubscriptionRequest request, CancellationToken ct = default)
-        {
-            AssignAttempts.Add(request.PlanVersionId);
-            return Task.FromResult(Assign(request));
-        }
-
-        public Task<SubscriptionResult<PlanDto>> CreatePlanAsync(CreatePlanRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<PlanDto>> UpdateDraftAsync(Guid planId, UpdateDraftPlanRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<PlanDto>> CreateNextDraftAsync(Guid planId, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<PlanDto>> PublishAsync(Guid planId, PublishPlanRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<PlanDto>> SetPlanStatusAsync(Guid planId, PlanStatus status, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<FeatureDto>> CreateFeatureAsync(CreateFeatureRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<FeatureDto>> SetFeatureActiveAsync(string key, bool active, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<IReadOnlyList<PlanVersionDto>> ListPlanVersionsAsync(Guid planId, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<FeatureDto>> ListFeaturesAsync(int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> SetOverridesAsync(Guid tenantId, IReadOnlyList<EntitlementInput> overrides, ChangeSubscriptionRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> SuspendAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> ReactivateAsync(Guid tenantId, ChangeSubscriptionRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> ExtendTrialAsync(Guid tenantId, int additionalDays, ChangeSubscriptionRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> ExtendGracePeriodAsync(Guid tenantId, ExtendGracePeriodRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<InvoiceDto>> ListInvoicesAsync(Guid tenantId, int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve, VerifyManualPaymentRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId, RecordCashPaymentRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<DuePaymentDto>> ListDuePaymentsAsync(int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<PaymentInstructionDto>> UpsertPaymentInstructionAsync(UpsertPaymentInstructionRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<IReadOnlyList<PaymentInstructionDto>> ListPaymentInstructionsAsync(CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<bool>> DeletePaymentInstructionAsync(Guid id, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<SubscriptionSummaryDto>> ListSubscriptionsAsync(Guid? tenantId, SubscriptionStatus? status, int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<SubscriptionAuditDto>> ListAuditAsync(Guid? tenantId, int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> GetCurrentAsync(CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<SubscriptionSummaryDto>> RequestCancellationAsync(CancelSubscriptionRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<InvoiceDto>> RenewAsync(CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<InvoiceDto>> ListTenantInvoicesAsync(int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<InvoiceDto>> GetTenantInvoiceAsync(Guid invoiceId, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<ManualPaymentDto>> SubmitPaymentAsync(SubmitManualPaymentRequest request, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<ManualPaymentDto>> ListTenantPaymentsAsync(int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<IReadOnlyList<PaymentInstructionDto>> ListTenantPaymentInstructionsAsync(CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<TenantSubscriptionAuditDto>> ListTenantAuditAsync(int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<SubscriptionSummaryDto>> ListTenantSubscriptionHistoryAsync(int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionPage<TenantAlertDto>> ListTenantAlertsAsync(int page, int pageSize, CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<int>> GetUnreadAlertCountAsync(CancellationToken ct = default)
-            => throw new NotImplementedException();
-        public Task<SubscriptionResult<TenantAlertDto>> MarkAlertReadAsync(Guid alertId, CancellationToken ct = default)
-            => throw new NotImplementedException();
     }
 }

@@ -268,7 +268,7 @@ public sealed class SubscriptionAlertTests : IDisposable
     private async Task ActivatePaidSubscriptionAsync(Guid tenantId, Guid planVersionId, BillingCycle cycle, string key)
     {
         _tenant.Id = tenantId;
-        var requested = await _service.RequestPlanAsync(new TenantPlanRequest(planVersionId, cycle, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, planVersionId, cycle, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         await PayInvoiceAsync(invoice.Id, invoice.Total, key);

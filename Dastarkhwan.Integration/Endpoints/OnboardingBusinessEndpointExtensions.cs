@@ -6,7 +6,10 @@ using Microsoft.AspNetCore.Routing;
 
 namespace Dastarkhwan.Integration.Endpoints;
 
-/// <summary>Request to create a business during self-service onboarding.</summary>
+/// <summary>Request to create a business during self-service onboarding.
+/// D-175: name ONLY — no plan/cycle/trial/price field exists, so forged
+/// plan inputs in the JSON are ignored by binding and can never influence
+/// the auto-assigned default plan.</summary>
 public sealed class CreateOnboardingBusinessRequest
 {
     public string Name { get; set; } = string.Empty;
@@ -35,6 +38,12 @@ public static class OnboardingBusinessEndpointExtensions
                     name = result.Name,
                     subscriptionStarted = result.SubscriptionStarted,
                     planName = result.PlanName,
+                    assignmentState = result.AssignmentState,
+                    subscriptionStatus = result.SubscriptionStatus,
+                    amountDue = result.AmountDue,
+                    currency = result.Currency,
+                    periodEndsAtUtc = result.PeriodEndsAtUtc,
+                    message = result.Message,
                     accessToken = result.AccessToken,
                     accessTokenExpiresAt = result.AccessTokenExpiresAt
                 };

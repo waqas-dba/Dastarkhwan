@@ -1172,6 +1172,99 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.ToTable("SUB_AuditLogs", "subscription");
                 });
 
+            modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionDefaultPlan", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("ChangedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ChangedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ConcurrencyStamp")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("PlanId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("PlanVersionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PlanId");
+
+                    b.HasIndex("PlanVersionId");
+
+                    b.ToTable("SUB_DefaultPlan", "subscription", t =>
+                        {
+                            t.HasCheckConstraint("CK_SUB_DefaultPlan_Singleton", "\"Id\" = 1");
+                        });
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionDefaultPlanChange", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ActorId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("ChangedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("NewPlanId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("NewPlanName")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<Guid>("NewPlanVersionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("NewVersionNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("OldPlanId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("OldPlanName")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<Guid?>("OldPlanVersionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int?>("OldVersionNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ChangedAtUtc");
+
+                    b.HasIndex("NewPlanId");
+
+                    b.HasIndex("NewPlanVersionId");
+
+                    b.ToTable("SUB_DefaultPlanChanges", "subscription");
+                });
+
             modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionFeature", b =>
                 {
                     b.Property<string>("Key")
@@ -1762,6 +1855,10 @@ namespace CoreKit.Subscription.Persistence.Migrations
                     b.Property<DateTime?>("PendingChangeAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("PendingChangeKind")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
                     b.Property<DateTime?>("PendingChangeRequestedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -1960,6 +2057,36 @@ namespace CoreKit.Subscription.Persistence.Migrations
                         .WithMany()
                         .HasForeignKey("TenantId", "SubscriptionId")
                         .HasPrincipalKey("TenantId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionDefaultPlan", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.SubscriptionPlan", null)
+                        .WithMany()
+                        .HasForeignKey("PlanId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("CoreKit.Subscription.Domain.SubscriptionPlanVersion", null)
+                        .WithMany()
+                        .HasForeignKey("PlanVersionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("CoreKit.Subscription.Domain.SubscriptionDefaultPlanChange", b =>
+                {
+                    b.HasOne("CoreKit.Subscription.Domain.SubscriptionPlan", null)
+                        .WithMany()
+                        .HasForeignKey("NewPlanId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("CoreKit.Subscription.Domain.SubscriptionPlanVersion", null)
+                        .WithMany()
+                        .HasForeignKey("NewPlanVersionId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });

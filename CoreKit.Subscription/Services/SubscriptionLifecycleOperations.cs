@@ -224,7 +224,12 @@ public sealed partial class SubscriptionService
                     else
                     {
                         var periodStart = row.CurrentPeriodEndsAtUtc!.Value;
-                        var changedPlan = row.PendingPlanVersionId.HasValue;
+                        // D-175: a pending UPGRADE never applies at
+                        // rollover — only verified payment applies it.
+                        // Renewal proceeds on current terms, the
+                        // upgrade bill and restriction stand.
+                        var changedPlan = row.PendingPlanVersionId.HasValue
+                            && row.PendingChangeKind != PendingChangeKinds.Upgrade;
                         var targetCycle = row.PendingBillingCycle ?? row.BillingCycle;
                         SubscriptionPlanVersion? version = changedPlan
                             ? await _db.PlanVersions.Include(x => x.Plan).FirstOrDefaultAsync(x => x.Id == row.PendingPlanVersionId!.Value, ct)
@@ -260,32 +265,17 @@ public sealed partial class SubscriptionService
                             // loss warning is computed after the decision
                             // against the version that actually applies.
                             var currentEntitlements = await EffectiveEntitlementMapAsync(row, ct);
-                            // M-4: re-check the scheduled change against
-                            // current usage at renewal. If usage grew past
-                            // the pending plan, renew on the CURRENT plan
-                            // terms and keep the change pending (audited)
-                            // instead of stranding the tenant.
-                            if (changedPlan
-                                && await PendingDowngradeBlockAsync(row, version.Id, ct) is { } block)
-                            {
-                                _logger?.LogWarning(
-                                    "Scheduled plan change for tenant {TenantId} held at renewal: {Block}",
-                                    row.TenantId, block);
-                                await AddAuditAsync(row.TenantId, "subscription.plan_change_blocked",
-                                    "subscription", row.Id, block, ct);
-                                versionMoveNote = "Scheduled plan change held: current usage exceeds the pending plan.";
-                                changedPlan = false;
-                                targetCycle = row.BillingCycle;
-                                version = await _db.PlanVersions.Include(x => x.Plan)
-                                    .FirstOrDefaultAsync(x => x.Id == row.PlanVersionId, ct) ?? version;
-                            }
+                            // D-175: a scheduled downgrade applies at
+                            // renewal even when usage is over the new
+                            // limits — never auto-delete; additions
+                            // over the limits are refused afterwards.
                             if (changedPlan)
                             {
                                 row.PlanVersionId = version.Id; row.PlanId = version.PlanId; row.PlanVersionNumber = version.VersionNumber;
                                 row.PlanNameSnapshot = version.Name; row.BillingCycle = targetCycle; row.AgreedPrice = PriceFor(version, targetCycle);
                                 row.Currency = version.Currency; row.GracePeriodDays = version.GracePeriodDays;
                                 row.PendingPlanVersionId = null; row.PendingBillingCycle = null; row.PendingChangeAtUtc = null;
-                                row.PendingChangeRequestedAtUtc = null;
+                                row.PendingChangeRequestedAtUtc = null; row.PendingChangeKind = null;
                             }
                             else if (version.Id != row.PlanVersionId
                                 && await PendingDowngradeBlockAsync(row, version.Id, ct) is { } resnapshotBlock)
@@ -324,12 +314,25 @@ public sealed partial class SubscriptionService
                             // actually applies, and an in-validity
                             // KeepAgreedPrice agreement (or a legacy
                             // negotiated price) keeps its price.
-                            var (renewalPrice, renewalCurrency, repriceNote) =
-                                await ResolveRenewalPriceAsync(row, version, ct, originalVersionId);
-                            row.AgreedPrice = renewalPrice; row.Currency = renewalCurrency;
-                            if (repriceNote is not null)
-                                versionMoveNote = (versionMoveNote is null ? "" : versionMoveNote + " ")
-                                    + repriceNote;
+                            // D-175 precedence: a scheduled plan change
+                            // that applies here is priced at its target
+                            // SNAPSHOT (set in the changedPlan branch
+                            // above) — an agreement negotiated for the
+                            // old terms never overrides it, not even a
+                            // same-plan downgrade whose agreement still
+                            // matches the plan id. RenewAsync pricing
+                            // and settlement (AgreedPrice = invoice
+                            // total) already worked this way; the sweep
+                            // now agrees with them on every path.
+                            if (!changedPlan)
+                            {
+                                var (renewalPrice, renewalCurrency, repriceNote) =
+                                    await ResolveRenewalPriceAsync(row, version, ct, originalVersionId);
+                                row.AgreedPrice = renewalPrice; row.Currency = renewalCurrency;
+                                if (repriceNote is not null)
+                                    versionMoveNote = (versionMoveNote is null ? "" : versionMoveNote + " ")
+                                        + repriceNote;
+                            }
 
                             // J-08/P2: the loss warning is audited only
                             // when the version move actually applied — a

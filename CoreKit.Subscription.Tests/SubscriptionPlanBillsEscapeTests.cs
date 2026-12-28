@@ -55,13 +55,16 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         var tenantId = Guid.NewGuid();
         var before = await ActivatePaidSubscriptionAsync(tenantId, basic, "escape-change");
         var scheduled = await _service.RequestChangeAsync(
-            new ChangePlanRequest(pro, BillingCycle.Annual, AtNextRenewal: true, Reason: "moving up"));
+            new ChangePlanRequest(pro, BillingCycle.Monthly, Reason: "moving up"));
         Assert.True(scheduled.IsSuccess);
         Assert.Equal("Pending", scheduled.Value!.PendingPlanChangeStatus);
         Assert.Equal(pro, scheduled.Value.PendingPlanVersionId);
         Assert.NotNull(scheduled.Value.PendingPlanName);
-        Assert.Equal(BillingCycle.Annual, scheduled.Value.PendingBillingCycle);
-        Assert.NotNull(scheduled.Value.PendingChangeAtUtc);
+        Assert.Equal(BillingCycle.Monthly, scheduled.Value.PendingBillingCycle);
+        // D-175 upgrade: effective on verified payment, no date.
+        Assert.Equal(PendingChangeKinds.Upgrade, scheduled.Value.PendingChangeKind);
+        Assert.NotNull(scheduled.Value.PendingChangeInvoiceId);
+        Assert.Null(scheduled.Value.PendingChangeAtUtc);
         Assert.NotNull(scheduled.Value.PendingChangeRequestedAtUtc);
 
         var cancelled = await _service.CancelPendingPlanChangeAsync();
@@ -336,10 +339,9 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         Assert.Equal(InvoiceStatus.Issued, reissued.Value.Status);
         var reissuedRow = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Id == reissued.Value.Id);
         Assert.Equal("Renewal", reissuedRow.Purpose);
-        Assert.Contains(":reissue:", reissuedRow.OperationKey);
-        Assert.Contains(await _db.AuditLogs.IgnoreQueryFilters()
-                .Where(x => x.Operation == "invoice.reissued").ToListAsync(),
-            x => x.EntityId == reissued.Value.Id.ToString("N"));
+        // D-175: the voided bill was the upgrade invoice (its own
+        // operation key), so the renewal bill is a fresh cycle bill,
+        // not a reissue of the upgrade key.
 
         // Idempotency preserved: renewing once more returns the same live
         // bill rather than minting another.
@@ -372,7 +374,7 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         // awaiting its decision (not expired by a void).
         var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(pro, row.PendingPlanVersionId);
-        Assert.NotNull(row.PendingChangeAtUtc);
+        Assert.Equal(PendingChangeKinds.Upgrade, row.PendingChangeKind);
         var invoice = await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Id == preIssued.Value.Id);
         Assert.Equal(InvoiceStatus.Issued, invoice.Status);
         var storedPayment = await _db.Payments.IgnoreQueryFilters().SingleAsync(x => x.Id == payment.Value!.Id);
@@ -557,6 +559,12 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
     [Fact]
     public async Task Cancelling_a_change_paid_but_not_applied_is_refused()
     {
+        // D-175 fix cycle 1 (P1-2) supersedes the paid-but-unapplied
+        // strand this test originally pinned: the pending target
+        // cannot be archived through the service at all, and if it
+        // is archived behind the guard the verified payment converts
+        // to held credit and clears the pending change — so there is
+        // never a paid-but-unapplied change left to refuse cancelling.
         var (basic, pro) = await CreatePlansAsync();
         var tenantId = Guid.NewGuid();
         await ActivatePaidSubscriptionAsync(tenantId, basic, "escape-paid-unapplied");
@@ -565,12 +573,15 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         var preIssued = await _service.RenewAsync();
         Assert.True(preIssued.IsSuccess);
         Assert.Equal(2000m, preIssued.Value!.Total);
-        // The target plan is archived before settlement, so the paid bill
-        // settles without applying the change (markers remain) — the
-        // paid-but-unapplied state the Phase 6 review found withdrawable.
         var proPlanId = await _db.PlanVersions.AsNoTracking()
             .Where(x => x.Id == pro).Select(x => x.PlanId).SingleAsync();
-        Assert.True((await _service.SetPlanStatusAsync(proPlanId, PlanStatus.Archived)).IsSuccess);
+        var archive = await _service.SetPlanStatusAsync(proPlanId, PlanStatus.Archived);
+        Assert.False(archive.IsSuccess);
+        Assert.Equal("subscription.plan_pending_change_target", archive.Failure!.Code);
+        // Archive lands behind the guard (legacy/direct data).
+        var proPlan = await _db.Plans.SingleAsync(x => x.Id == proPlanId);
+        proPlan.Status = PlanStatus.Archived;
+        await _db.SaveChangesAsync();
         _db.ChangeTracker.Clear();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             preIssued.Value.Id, "BankTransfer", "REF-escape-paid-unapplied-2",
@@ -580,21 +591,19 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
             new VerifyManualPaymentRequest())).IsSuccess);
         _db.ChangeTracker.Clear();
         var settled = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
-        Assert.Equal(pro, settled.PendingPlanVersionId); // paid, not applied
-        Assert.Equal(InvoiceStatus.Paid,
+        Assert.Equal(basic, settled.PlanVersionId); // upgrade never applied
+        Assert.Null(settled.PendingPlanVersionId); // converted, not stranded
+        Assert.Equal(InvoiceStatus.Void,
             (await _db.Invoices.IgnoreQueryFilters().SingleAsync(x => x.Id == preIssued.Value.Id)).Status);
+        Assert.Equal(2000m, await _db.MoneyCorrections.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId
+                && x.Kind == MoneyCorrectionKind.OverpaymentCredit)
+            .SumAsync(x => x.Amount));
 
         var result = await _service.CancelPendingPlanChangeAsync();
 
         Assert.False(result.IsSuccess);
-        Assert.Equal("subscription.plan_change_paid", result.Failure!.Code);
-        Assert.Equal(409, result.Failure.HttpStatus);
-        _db.ChangeTracker.Clear();
-        var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
-        Assert.Equal(pro, row.PendingPlanVersionId);
-        Assert.NotNull(row.PendingChangeAtUtc);
-        Assert.Empty(await _db.AuditLogs.IgnoreQueryFilters()
-            .Where(x => x.Operation == "subscription.plan_change_cancelled").ToListAsync());
+        Assert.Equal("subscription.no_pending_change", result.Failure!.Code);
     }
 
     [Fact]
@@ -705,7 +714,7 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         Assert.NotEqual(before.PlanId, proPlanId);
 
         var scheduled = await _service.RequestChangeAsync(
-            new ChangePlanRequest(pro, BillingCycle.Annual, AtNextRenewal: true, Reason: "moving up"));
+            new ChangePlanRequest(pro, BillingCycle.Monthly, Reason: "moving up"));
         Assert.True(scheduled.IsSuccess);
         // The mutation response identifies the target PLAN, not just its
         // version/name, so readers never match a scheduled change by name.
@@ -735,26 +744,24 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
     }
 
     [Fact]
-    public async Task Cycle_only_change_to_the_same_plan_carries_that_plans_id_as_pending()
+    public async Task Cycle_only_change_is_refused_cycle_is_preserved()
     {
         var (basic, _) = await CreatePlansAsync();
         var tenantId = Guid.NewGuid();
         var before = await ActivatePaidSubscriptionAsync(tenantId, basic, "summary-cycle-only");
         Assert.Equal(BillingCycle.Monthly, before.BillingCycle);
 
-        // Same plan, same version, different cycle: name matching cannot
-        // distinguish this from "no change", the plan id + cycle can.
+        // D-175 owner extension: no implicit monthly/annual switch
+        // through plan change — plain conflict, nothing recorded.
         var scheduled = await _service.RequestChangeAsync(
             new ChangePlanRequest(basic, BillingCycle.Annual));
-        Assert.True(scheduled.IsSuccess);
-        Assert.Equal(before.PlanId, scheduled.Value!.PendingPlanId);
-        Assert.Equal(basic, scheduled.Value.PendingPlanVersionId);
-        Assert.Equal(BillingCycle.Annual, scheduled.Value.PendingBillingCycle);
-        Assert.Equal("Pending", scheduled.Value.PendingPlanChangeStatus);
-
-        var withdrawn = await _service.CancelPendingPlanChangeAsync();
-        Assert.True(withdrawn.IsSuccess);
-        Assert.Null(withdrawn.Value!.PendingPlanId);
+        Assert.False(scheduled.IsSuccess);
+        Assert.Equal("subscription.cycle_change_not_allowed", scheduled.Failure!.Code);
+        Assert.Equal(409, scheduled.Failure.HttpStatus);
+        var current = await _service.GetCurrentAsync();
+        Assert.True(current.IsSuccess);
+        Assert.Null(current.Value!.PendingPlanVersionId);
+        Assert.Equal(BillingCycle.Monthly, current.Value.BillingCycle);
     }
 
     [Fact]
@@ -873,8 +880,7 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
     private async Task<SubscriptionSummaryDto> ActivatePaidSubscriptionAsync(Guid tenantId, Guid planVersionId, string key)
     {
         _tenant.Id = tenantId;
-        var requested = await _service.RequestPlanAsync(
-            new TenantPlanRequest(planVersionId, BillingCycle.Monthly, StartTrial: false));
+        var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, planVersionId, BillingCycle.Monthly, TrialDays: 0));
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(

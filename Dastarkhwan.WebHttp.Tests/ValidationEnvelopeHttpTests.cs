@@ -70,33 +70,23 @@ public sealed class ValidationEnvelopeHttpTests
         Assert.Equal(HttpStatusCode.NoContent, status);
     }
 
-    // -- Subscription: POST /subscription/plans (tenant plan request) --------
+    // -- Subscription: POST /subscription/plans (retired self-selection) --
 
     [Fact]
-    public async Task Plan_request_with_an_empty_version_is_a_canonical_400()
+    public async Task Plan_request_is_refused_plan_is_assigned_by_platform()
     {
-        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/subscription/plans", _fx.TenantAToken,
-            new { planVersionId = Guid.Empty, billingCycle = 0, startTrial = true });
-        Assert.Equal(HttpStatusCode.BadRequest, status);
-        AssertCanonicalValidationProblem(body,
-            "urn:corekit:subscription:error:subscription.validation", "subscription.validation",
-            "Plan version is required.", "planVersionId");
-    }
-
-    [Fact]
-    public async Task Plan_request_with_a_valid_shape_reaches_the_business_layer()
-    {
-        // A well-formed but unknown version id passes TenantPlanRequestValidator
-        // and is answered by the service's business rule instead
-        // (subscription.plan_unavailable, 404) — proof the valid request
-        // proceeds past validation and fails nowhere near the envelope's
-        // validation code.
-        var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/subscription/plans", _fx.TenantAToken,
-            new { planVersionId = Guid.NewGuid(), billingCycle = 0, startTrial = true });
-        Assert.Equal(HttpStatusCode.NotFound, status);
-        using var doc = JsonDocument.Parse(body);
-        Assert.Equal("subscription.plan_unavailable",
-            doc.RootElement.GetProperty("errorCode").GetString());
+        // D-175: merchant initial self-selection is retired — the
+        // route refuses always with the plain assigned-by-platform
+        // conflict, whatever shape/version is sent.
+        foreach (var versionId in new[] { Guid.Empty, Guid.NewGuid() })
+        {
+            var (status, body) = await _fx.SendAsync(HttpMethod.Post, "/subscription/plans", _fx.TenantAToken,
+                new { planVersionId = versionId, billingCycle = 0, startTrial = true });
+            Assert.Equal(HttpStatusCode.Conflict, status);
+            using var doc = JsonDocument.Parse(body);
+            Assert.Equal("subscription.plan_assigned_by_platform",
+                doc.RootElement.GetProperty("errorCode").GetString());
+        }
     }
 
     // -- Store: PUT /store/tax ------------------------------------------------

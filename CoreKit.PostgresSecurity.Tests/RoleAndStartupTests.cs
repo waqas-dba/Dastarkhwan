@@ -49,7 +49,11 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // BILL-06: statements/tenant-states/credits/applications
             // split policies (4 each) + refund-drives system-only
             // (1) take it 30 → 47.
-            Assert.Equal(47, bySchema["subscription"]);
+            // J-09: SUB_Agreements split policies (agreements_select
+            // system/platform/own-tenant + agreements_insert/update/
+            // delete system/platform-only, the commission-rates shape)
+            // take it 47 → 51.
+            Assert.Equal(51, bySchema["subscription"]);
             // D-134 (A-02): STO_StoreQrs (child-via-parent over STO_Stores)
             // takes store 9 → 10.
             // Completion program (A5a/A5b): STO_StorefrontConfigs and
@@ -129,7 +133,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // (eleventh schema, flags) = 80; Store customer policies add two = 82.
         // Notifications (twelfth schema): 5 scope tables + scan cursors = 88;
         // Google sign-in external logins + pending registrations = 90.
-        Assert.Equal(101L, (long)(await forced.ExecuteScalarAsync())!); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables,  +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables
+        Assert.Equal(102L, (long)(await forced.ExecuteScalarAsync())!); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables,  +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables, +SUB_Agreements (J-09)
     }
 
     [Fact]

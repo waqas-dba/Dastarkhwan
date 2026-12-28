@@ -74,7 +74,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         RequireAvailable();
 
         // Data-driven completeness: the table list comes from pg_policies itself, so this
-        // fact covers every policy the migrations created — all 88 — not a curated subset.
+        // fact covers every policy the migrations created — all 102 — not a curated subset.
         var tables = await AsAppAsync(async (c, t) =>
         {
             var list = new List<(string Schema, string Table)>();
@@ -103,7 +103,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
         // FLG_TenantOverrides/FLG_AuditLogs (VER-02) + two customer-policy tables = 82,
         // + Notifications 5 scope tables + scan cursors (twelfth schema) = 88,
         // + Google sign-in external logins + pending registrations = 90.
-        Assert.Equal(101, tables.Count); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables, +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables
+        Assert.Equal(102, tables.Count); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables, +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables, +SUB_Agreements (J-09)
 
         foreach (var (schema, table) in tables)
         {
@@ -121,7 +121,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
 
         // FA-DB-03: the zero-row fact above is vacuous for tables the
         // fixture does not seed (~half). This fact makes it non-vacuous
-        // for ALL 88: every PERMISSIVE policy must carry an app.* GUC leg
+        // for ALL 102: every PERMISSIVE policy must carry an app.* GUC leg
         // in qual/with_check (never 'true'), and permissive coverage must
         // span SELECT/INSERT/UPDATE/DELETE (FOR ALL or the split shape).
         // The sole exact exception is payments.PAY_PaymentsAuditLogs:
@@ -166,7 +166,7 @@ public sealed class TenantIsolationTests : PgSecurityTestBase
                 if (cmd is "ALL" or "*") { cmds.UnionWith(new[] { "SELECT", "INSERT", "UPDATE", "DELETE" }); }
                 else cmds.Add(cmd);
             }
-            Assert.Equal(101, coverage.Count); // +Printing, FeatureFlags, Store customer policies, Notifications, Google sign-in, commission rates + BILL-04/05/06 commission tables
+            Assert.Equal(102, coverage.Count); // +Printing, FeatureFlags, Store customer policies, Notifications, Google sign-in, commission rates + BILL-04/05/06 commission tables, +SUB_Agreements (J-09)
             foreach (var (table, cmds) in coverage)
             {
                 // Exact append-only/retained-audit shape: DELETE must stay

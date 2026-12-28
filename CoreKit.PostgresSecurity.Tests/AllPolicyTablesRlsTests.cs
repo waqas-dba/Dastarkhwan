@@ -102,7 +102,8 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         // sync states system-only) + SUB_CommissionAdjustments
         // (BILL-05 split policies) + 5 BILL-06 commission tables
         // (statements/tenant states/credits/applications split
-        // policies, refund drives system-only).
+        // policies, refund drives system-only) + SUB_Agreements
+        // (J-09 split policies).
         Assert.Equal(102, policied.Count);
         Assert.Equal(new[]
         {
@@ -670,6 +671,18 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         if (table.Name == "SUB_InvoiceLines" && name == "LineKind")
             return "Subscription";
         if (table.Name == "SUB_InvoiceLines" && name == "CommissionStatementId")
+            return null;
+        // J-09 SUB_Agreements: synthesize an open-ended Active
+        // agreement. The generic timestamp synthesis gives
+        // ValidFromUtc and ValidUntilUtc the same instant, which
+        // CK_SUB_Agreements_Validity (ValidUntilUtc > ValidFromUtc)
+        // refuses on every attempt — the seeding gap that left this
+        // table unseeded for both tenants. Null ValidUntilUtc is
+        // the open-ended shape; EndedAtUtc/EndReason stay null to
+        // match the Active status the check vocabulary picks first,
+        // so RLS alone decides probes.
+        if (table.Name == "SUB_Agreements"
+            && name is "ValidUntilUtc" or "EndedAtUtc" or "EndReason")
             return null;
 
         // Check-constraint vocabulary first for text columns.

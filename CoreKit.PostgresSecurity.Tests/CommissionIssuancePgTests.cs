@@ -478,7 +478,8 @@ public sealed class CommissionIssuancePgTests : PgSecurityTestBase
         + "\"CommissionCreditApplied\",\"OverpaymentCreditApplied\",\"CreditEarned\","
         + "\"AmountDueAtIssue\",\"AccrualCount\",\"AdjustmentCount\","
         + "\"OpenExceptionCountAtIssue\",\"Status\",\"IssuanceState\","
-        + "\"InvoiceId\",\"DueAtUtc\",\"IssuedAtUtc\")";
+        + "\"InvoiceId\",\"DueAtUtc\",\"IssuedAtUtc\","
+        + "\"TrialGrossCommission\",\"NonTrialGrossCommission\")";
 
     private static string PendingStatementSql(Guid id, Guid tenantId,
         Guid subscriptionId, decimal amount)
@@ -488,8 +489,11 @@ public sealed class CommissionIssuancePgTests : PgSecurityTestBase
             + $"'pg-pending-{id:N}',TIMESTAMPTZ '2026-11-20+00',"
             + "TIMESTAMPTZ '2026-12-20+00','PKR',"
             + $"{Amount(amount)},0,0,{Amount(amount)},0,0,0,{Amount(amount)},"
+            // CT-02 (D-176): raw seed bypasses DeriveStatementTrialSplit,
+            // so stamp the split explicitly — seeded gross is non-trial,
+            // matching the migration backfill; TrialSplit check foots.
             + "4,0,0,'Issued','PendingIssuance',NULL,NULL,"
-            + "TIMESTAMPTZ '2026-12-20+00');";
+            + $"TIMESTAMPTZ '2026-12-20+00',0,{Amount(amount)});";
 
     private static string NegativeStatementSql(Guid id, Guid tenantId,
         Guid subscriptionId, decimal amount)
@@ -500,7 +504,7 @@ public sealed class CommissionIssuancePgTests : PgSecurityTestBase
             + "TIMESTAMPTZ '2026-12-01+00','PKR',"
             + $"0,{Amount(amount)},0,{Amount(-amount)},0,0,{Amount(amount)},0,"
             + "0,1,0,'Issued','NotRequired',NULL,NULL,"
-            + "TIMESTAMPTZ '2026-12-22+00');";
+            + "TIMESTAMPTZ '2026-12-22+00',0,0);";
 
     private static string CommissionInvoiceSql(Guid id, Guid tenantId,
         Guid subscriptionId, Guid statementId, decimal amount)

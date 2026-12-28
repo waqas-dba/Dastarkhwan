@@ -249,8 +249,14 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         // Legacy: pinned version with no explicit kitchen value.
         // Raw delete: published-version immutability guard would
         // refuse the EF path; legacy rows predate the key.
+        // Quoted, schema-qualified on Postgres: unquoted identifiers
+        // fold to lowercase there (42P01 in CI); SQLite has no schema.
         await _db.Database.ExecuteSqlRawAsync(
-            "DELETE FROM SUB_PlanEntitlements WHERE PlanVersionId = {0} AND FeatureKey = {1}",
+            _testDb.IsPostgres
+                ? "DELETE FROM subscription.\"SUB_PlanEntitlements\" " +
+                  "WHERE \"PlanVersionId\" = {0} AND \"FeatureKey\" = {1}"
+                : "DELETE FROM \"SUB_PlanEntitlements\" " +
+                  "WHERE \"PlanVersionId\" = {0} AND \"FeatureKey\" = {1}",
             withoutKitchen, KnownEntitlementKeys.KitchenDisplay);
         _db.ChangeTracker.Clear();
         Assert.Equal("legacy_included", (await _reader.GetKitchenBoardAccessAsync(t2)).State);

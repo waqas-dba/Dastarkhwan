@@ -24,7 +24,7 @@ RUN dotnet publish Dastarkhwan.Web/Dastarkhwan.Web.csproj \
       /p:InformationalVersion="1.0.0+${SOURCE_COMMIT}"
 
 # ---- Runtime stage ----
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app
 ARG SOURCE_COMMIT=unknown
 ARG BUILD_DATE=

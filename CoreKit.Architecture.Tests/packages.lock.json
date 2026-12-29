@@ -10,12 +10,12 @@
       },
       "Microsoft.CodeAnalysis.CSharp": {
         "type": "Direct",
-        "requested": "[4.14.0, )",
-        "resolved": "4.14.0",
-        "contentHash": "568a6wcTivauIhbeWcCwfWwIn7UV7MeHEBvFB2uzGIpM2OhJ4eM/FZ8KS0yhPoNxnSpjGzz7x7CIjTxhslojQA==",
+        "requested": "[5.13.0, )",
+        "resolved": "5.13.0",
+        "contentHash": "vMvpCybWy/IpjAwV9ADLBalQ/QWxwNlqCodFgqAqChdIqj/J17Nfr4upaQgmWrKZf5MsBc+RwWw7WPG9/T3EyQ==",
         "dependencies": {
-          "Microsoft.CodeAnalysis.Analyzers": "3.11.0",
-          "Microsoft.CodeAnalysis.Common": "[4.14.0]"
+          "Microsoft.CodeAnalysis.Analyzers": "5.9.0",
+          "Microsoft.CodeAnalysis.Common": "[5.13.0]"
         }
       },
       "Microsoft.NET.Test.Sdk": {
@@ -79,15 +79,15 @@
       },
       "Microsoft.CodeAnalysis.Analyzers": {
         "type": "Transitive",
-        "resolved": "3.11.0",
-        "contentHash": "v/EW3UE8/lbEYHoC2Qq7AR/DnmvpgdtAMndfQNmpuIMx/Mto8L5JnuCfdBYtgvalQOtfNCnxFejxuRrryvUTsg=="
+        "resolved": "5.9.0",
+        "contentHash": "jMNOo+uoBGiWbZ6Wx0dqU93r5WD4P5WnIRZdoz67RP5N09OUetHgAbo4L7hihOH1NHdD2TgW5/l+SP4gQukwww=="
       },
       "Microsoft.CodeAnalysis.Common": {
         "type": "Transitive",
-        "resolved": "4.14.0",
-        "contentHash": "PC3tuwZYnC+idaPuoC/AZpEdwrtX7qFpmnrfQkgobGIWiYmGi5MCRtl5mx6QrfMGQpK78X2lfIEoZDLg/qnuHg==",
+        "resolved": "5.13.0",
+        "contentHash": "3Yh1eSLhMvki0prAEsJPJpp4dl+k3XrGpWwF9mc5aZXJmoHgnM72WoW8rRr+GpYe+L7+tw6mnI36PCR8Q8Fj+w==",
         "dependencies": {
-          "Microsoft.CodeAnalysis.Analyzers": "3.11.0"
+          "Microsoft.CodeAnalysis.Analyzers": "5.9.0"
         }
       },
       "Microsoft.CodeCoverage": {
@@ -361,6 +361,7 @@
           "CoreKit.Access.Contracts": "[1.0.0, )",
           "CoreKit.Shared": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
         }
@@ -378,6 +379,7 @@
           "CoreKit.Subscription.Contracts": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -394,6 +396,7 @@
           "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -411,6 +414,7 @@
           "CoreKit.Subscription.Contracts": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -428,6 +432,7 @@
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
           "Microsoft.AspNetCore.Authentication.JwtBearer": "[10.0.13, )",
           "Microsoft.Bcl.Cryptography": "[10.0.16, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Microsoft.IdentityModel.JsonWebTokens": "[8.23.0, )",
@@ -448,6 +453,7 @@
           "CoreKit.Subscription.Contracts": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -468,6 +474,7 @@
           "CoreKit.Store.Contracts": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -484,6 +491,7 @@
           "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -501,6 +509,7 @@
           "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -523,6 +532,7 @@
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "DnsClient": "[1.8.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -544,6 +554,7 @@
           "CoreKit.Subscription.Contracts": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"
@@ -559,6 +570,7 @@
           "CoreKit.Shared": "[1.0.0, )",
           "CoreKit.Tenant.Contracts": "[1.0.0, )",
           "FluentValidation.DependencyInjectionExtensions": "[12.0.0, )",
+          "Microsoft.CodeAnalysis.CSharp": "[5.13.0, )",
           "Microsoft.EntityFrameworkCore": "[10.0.13, )",
           "Microsoft.EntityFrameworkCore.Relational": "[10.0.13, )",
           "Npgsql.EntityFrameworkCore.PostgreSQL": "[10.0.3, )"

@@ -4,7 +4,7 @@
 # no secret is baked into this image.
 
 # ---- Build stage ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 
 # Copy the source tree (filtered by .dockerignore) and publish only the web host.

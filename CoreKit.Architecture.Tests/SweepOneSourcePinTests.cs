@@ -80,15 +80,18 @@ public sealed class SweepOneSourcePinTests
     public void Media_endpoints_gate_tenant_scope_only_R01()
     {
         var source = ReadProduction("Dastarkhwan.Web", "Media", "MediaEndpoints.cs");
-        // Upload/private-read/delete all use the tenant-only guard; the
-        // ambient checker survives only for the platform-reviewer leg.
-        Assert.Equal(1, Count(source, "HasTenantPermissionAsync(required, fresh: true"));
+        // Upload/import-url/private-read/delete all use the tenant-only
+        // guard; the ambient checker survives only for the
+        // platform-reviewer leg.
+        Assert.Equal(2, Count(source, "HasTenantPermissionAsync(required, fresh: true"));
         Assert.Equal(4, Count(source, "tenantPermissions.HasTenantPermissionAsync("));
-        // 8 = upload gate (required) + delete's store/catalog/subscription
-        // tenant-only legs + MVP-03 usage read's store.view/store.manage/
-        // catalog.manage/subscription.view legs; every one is the
-        // tenant-only guard (R-01).
-        Assert.Equal(8, Count(source, "permissions.HasTenantPermissionAsync("));
+        // 9 = upload + import-url gates (required, fresh, tenant-only;
+        // food-editor Concept A link copy is gated exactly like upload)
+        // + delete's store/catalog/subscription tenant-only legs +
+        // MVP-03 usage read's store.view/store.manage/catalog.manage/
+        // subscription.view legs; every one is the tenant-only guard
+        // (R-01).
+        Assert.Equal(9, Count(source, "permissions.HasTenantPermissionAsync("));
         Assert.DoesNotContain("HasPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
         Assert.DoesNotContain("HasFreshPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
         Assert.Contains("HasPlatformPermissionAsync(\"platform.subscriptions.manage\"", source, StringComparison.Ordinal);

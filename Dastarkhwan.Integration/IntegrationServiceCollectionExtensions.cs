@@ -258,6 +258,11 @@ public static class IntegrationServiceCollectionExtensions
                 sp.GetService<IStoreBranchFactsReader>()));
         services.TryAddScoped<INotificationsTenantStatusChecker>(sp =>
             new NotificationsTenantStatusBridge(sp.GetService<ITenantInfoProvider>()));
+        // Plan/billing Phase 4: payment-submitted raise (existing
+        // ManualPaymentSubmitted kind, born-dark delivery).
+        services.TryAddScoped<IPlatformPaymentSubmittedNotifier>(sp =>
+            new PaymentSubmittedNotificationBridge(
+                sp.GetService<INotificationEventRaiser>()));
         services.TryAddEnumerable(ServiceDescriptor.Scoped<ITenantIntegrationEventHandler<TenantMemberRemoved>, TenantMemberRemovedToNotificationsRevoke>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeleted>, IdentityUserGoneToNotificationsRevoke>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IIdentityEventHandler<IdentityUserDeactivated>, IdentityUserGoneToNotificationsRevoke>());

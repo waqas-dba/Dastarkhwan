@@ -102,6 +102,46 @@ internal sealed class SubscriptionPaymentRecorder
             // Platform/system operation: cross-tenant by design (permission-guarded).
             var invoice = await _db.Invoices.IgnoreQueryFilters().FirstOrDefaultAsync(x => x.Id == request.InvoiceId && x.TenantId == tenantId, ct);
             if (invoice is null) return Fail<ManualPaymentDto>("subscription.invoice_not_found", "Invoice was not found.", 404);
+            var note = string.IsNullOrWhiteSpace(request.Note) ? null
+                : request.Note.Trim()[..Math.Min(request.Note.Trim().Length, 1000)];
+            // Plan/billing Phase 4 caller idempotency: when the
+            // operator client supplies a key, the recording is
+            // replayable exactly — partial/over cash included,
+            // which amount alone cannot deduplicate (repeat partial
+            // cash is legitimately repeatable real money). The
+            // stored key is namespaced platform-cash-client- so it
+            // can never collide with a tenant submission key (the
+            // platform- prefix is reserved tenant-side) or the
+            // deterministic per-invoice key below. Same key +
+            // different invoice/amount/note conflicts; a voided
+            // recording under the key also conflicts (re-recording
+            // after a void is new money and needs a new key — never
+            // a false success returning the voided row).
+            var clientKey = string.IsNullOrWhiteSpace(request.IdempotencyKey)
+                ? null : $"platform-cash-client-{request.IdempotencyKey.Trim()}";
+            if (clientKey is not null)
+            {
+                var prior = await _db.Payments.IgnoreQueryFilters().AsNoTracking()
+                    .FirstOrDefaultAsync(x => x.TenantId == tenantId
+                        && x.IdempotencyKey == clientKey, ct);
+                if (prior is not null)
+                {
+                    if (prior.InvoiceId != request.InvoiceId
+                        || prior.Amount != request.Amount || prior.Remarks != note
+                        || prior.Status != ManualPaymentStatus.Approved)
+                        return Fail<ManualPaymentDto>("subscription.idempotency_conflict",
+                            "Idempotency key was already used with different cash recording details. Use a new key to record new cash.", 409);
+                    var priorPlanName = await _db.Subscriptions.IgnoreQueryFilters()
+                        .Where(x => x.Id == invoice.SubscriptionId)
+                        .Select(x => x.PlanNameSnapshot).FirstOrDefaultAsync(ct);
+                    return SubscriptionResult<ManualPaymentDto>.Success(
+                        ToPaymentDto(prior) with
+                        {
+                            TenantId = tenantId, InvoiceNumber = invoice.Number,
+                            PlanName = priorPlanName, Purpose = invoice.Purpose
+                        });
+                }
+            }
             // Idempotent replay of an exact-full cash recording: the
             // deterministic key below already prevented a duplicate;
             // a retried request now returns the recorded payment
@@ -148,8 +188,6 @@ internal sealed class SubscriptionPaymentRecorder
             // Platform/system operation: cross-tenant by design (permission-guarded).
             if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, ct))
                 return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review; verify or reject it before recording cash.", 409);
-            var note = string.IsNullOrWhiteSpace(request.Note) ? null
-                : request.Note.Trim()[..Math.Min(request.Note.Trim().Length, 1000)];
             // Platform/system operation: cross-tenant by design (permission-guarded).
             var planName = await _db.Subscriptions.IgnoreQueryFilters().Where(x => x.Id == invoice.SubscriptionId)
                 .Select(x => x.PlanNameSnapshot).FirstOrDefaultAsync(ct);
@@ -171,11 +209,11 @@ internal sealed class SubscriptionPaymentRecorder
                 // Exact full settlement keeps the deterministic key (one
                 // recording per invoice); partial/over recordings are
                 // legitimately repeatable, so they carry a unique key.
-                IdempotencyKey = exactFull && !deterministicKeyTaken
+                IdempotencyKey = clientKey ?? (exactFull && !deterministicKeyTaken
                     ? recordedKey
                     : exactFull
                         ? $"{recordedKey}-r{Guid.NewGuid():N}"
-                        : $"{recordedKey}-{Guid.NewGuid():N}",
+                        : $"{recordedKey}-{Guid.NewGuid():N}"),
                 Amount = request.Amount, Currency = invoice.Currency, Method = PaymentMethod.Cash.ToString(),
                 // The system receipt reference for cash: it embeds the unique invoice number,
                 // so the reference-uniqueness rule (SUB-04/D-027(c)) can never collide with a
@@ -207,6 +245,29 @@ internal sealed class SubscriptionPaymentRecorder
             {
                 await transaction.RollbackAsync(ct);
                 _db.ChangeTracker.Clear();
+                // Plan/billing Phase 4: the caller-key race — a
+                // concurrent identical recording won the unique
+                // index; replay/conflict exactly as the pre-check.
+                if (clientKey is not null)
+                {
+                    var raced = await _db.Payments.IgnoreQueryFilters().AsNoTracking()
+                        .FirstOrDefaultAsync(x => x.TenantId == tenantId
+                            && x.IdempotencyKey == clientKey, ct);
+                    if (raced is not null)
+                    {
+                        if (raced.InvoiceId != request.InvoiceId
+                            || raced.Amount != request.Amount || raced.Remarks != note
+                            || raced.Status != ManualPaymentStatus.Approved)
+                            return Fail<ManualPaymentDto>("subscription.idempotency_conflict",
+                                "Idempotency key was already used with different cash recording details. Use a new key to record new cash.", 409);
+                        return SubscriptionResult<ManualPaymentDto>.Success(
+                            ToPaymentDto(raced) with
+                            {
+                                TenantId = tenantId, InvoiceNumber = invoice.Number,
+                                PlanName = planName, Purpose = invoice.Purpose
+                            });
+                    }
+                }
                 return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was recorded concurrently for this invoice.", 409);
             }
             return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment) with

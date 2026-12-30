@@ -194,7 +194,18 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
     /// <summary>Applies the tenant's unspent overpayment credit to a
     /// just-created invoice (caller saves). Sets Paid/Status and stages
     /// one CreditApplied row per source portion. Returns the amount
-    /// applied. Same-currency only: credit never converts currency.</summary>
+    /// applied. Same-currency only: credit never converts currency.
+    /// CROSS-PURPOSE BY DESIGN (plan/billing Phase 4, preserved —
+    /// no policy change): the balance is the tenant's money held by
+    /// the platform, not purpose-tagged funds, so excess from a
+    /// commission bill settles the next plan bill and excess from a
+    /// plan bill settles the next commission bill, FIFO by source
+    /// payment. Purpose separation (BILL-07) governs what settlement
+    /// may MUTATE (a commission bill never activates the shop) and
+    /// how counts/aggregates are reported — never whose money the
+    /// credit is. The source payment id rides every CreditApplied
+    /// row, so the crossing stays fully traceable and refundable
+    /// excess-first. Pinned by PlanBillingPhase4Tests.</summary>
     private async Task<decimal> ApplyCreditBalanceAsync(
         SubscriptionInvoice invoice, CancellationToken ct)
     {

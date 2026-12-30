@@ -37,6 +37,33 @@ public sealed partial class SubscriptionService
         var ageing = await _db.Payments.IgnoreQueryFilters().AsNoTracking()
             .CountAsync(x => x.Status == ManualPaymentStatus.PendingReview
                 && x.SubmittedAtUtc <= ageingBefore, ct);
+        // Plan/billing Phase 4: the pending queue split by the paid
+        // invoice's purpose (BILL-07 §8.4), ageing leg included.
+        // Subscription purposes count plan-side; Commission and any
+        // unknown purpose count commission-side (fail-closed
+        // complement, same as the overdue-dues split below), so the
+        // legs always sum to the totals above. Set-based join, no
+        // fetch-all.
+        var pendingByPurpose = await _db.Payments.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.Status == ManualPaymentStatus.PendingReview)
+            .Join(_db.Invoices.IgnoreQueryFilters().AsNoTracking(),
+                x => x.InvoiceId, i => i.Id,
+                (x, i) => new { i.Purpose, x.SubmittedAtUtc })
+            .GroupBy(x => x.Purpose)
+            .Select(g => new
+            {
+                Purpose = g.Key,
+                Pending = g.Count(),
+                Ageing = g.Count(x => x.SubmittedAtUtc <= ageingBefore),
+            }).ToListAsync(ct);
+        var pendingPlan = pendingByPurpose
+            .Where(x => InvoicePurposes.IsSubscriptionPurpose(x.Purpose)).Sum(x => x.Pending);
+        var pendingCommission = pendingByPurpose
+            .Where(x => !InvoicePurposes.IsSubscriptionPurpose(x.Purpose)).Sum(x => x.Pending);
+        var ageingPlan = pendingByPurpose
+            .Where(x => InvoicePurposes.IsSubscriptionPurpose(x.Purpose)).Sum(x => x.Ageing);
+        var ageingCommission = pendingByPurpose
+            .Where(x => !InvoicePurposes.IsSubscriptionPurpose(x.Purpose)).Sum(x => x.Ageing);
         // BILL-07 (§8.4): subscription dues and commission dues are
         // separate counts, never one unexplained combined number.
         var overdue = await _db.Invoices.IgnoreQueryFilters().AsNoTracking()
@@ -78,7 +105,8 @@ public sealed partial class SubscriptionService
                 health.StaleGeneration,
                 health.OldestUnstatementedAgeHours, health.ScannedAtUtc,
                 health.Truncated, health.MissingUnknown,
-                health.MissingDeferred));
+                health.MissingDeferred,
+                pendingPlan, pendingCommission, ageingPlan, ageingCommission));
     }
 
     /// <summary>BILL-11 P1-1: the commission queue counts as an

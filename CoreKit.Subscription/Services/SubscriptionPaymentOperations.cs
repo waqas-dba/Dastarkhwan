@@ -24,6 +24,16 @@ public sealed partial class SubscriptionService
         var proofUrl = string.IsNullOrWhiteSpace(request.ProofUrl) ? null : request.ProofUrl.Trim();
         if (!CoreKit.Subscription.Validation.SubmitManualPaymentRequestValidator.IsAcceptableProofUrl(proofUrl, tenantId))
             return Fail<ManualPaymentDto>("subscription.validation", "Payment proof must be this tenant's uploaded media URL.");
+        // Plan/billing Phase 4 proof beyond shape: a well-shaped URL
+        // can still name a file that was never uploaded, or a public
+        // logo/menu picture. When the host verifier is registered
+        // (production composition always registers it), the proof
+        // must be a stored payment-proof upload in this tenant's
+        // scope. Absent verifier (hand-built instances/tests) the
+        // shape check above stands alone.
+        if (proofUrl is not null && _proofVerifier is not null
+            && !await _proofVerifier.IsStoredPaymentProofAsync(tenantId, proofUrl, ct))
+            return Fail<ManualPaymentDto>("subscription.validation", "Payment proof must be this tenant's uploaded media URL.");
         // The CASH- prefix is reserved for operator-recorded cash payments (D-029/D-035):
         // SubscriptionPaymentRecorder mints its references as CASH-<invoice number>, and the
         // global (method, reference) unique index (D-031) would let a tenant who learned
@@ -33,6 +43,13 @@ public sealed partial class SubscriptionService
         // reference-uniqueness check below applies, so a lowercase "cash-..." is rejected too.
         // RecordCashPaymentAsync does not pass through here (it uses the recorder directly),
         // so the operator path is unaffected.
+        // Plan/billing Phase 4: the platform- idempotency-key
+        // namespace is reserved for operator cash recordings
+        // (platform-cash-<invoice>, platform-cash-client-<key>); a
+        // tenant squatting one of those keys could block or replay
+        // against the operator's recording for their own invoice.
+        if (key!.StartsWith("platform-", StringComparison.OrdinalIgnoreCase))
+            return Fail<ManualPaymentDto>("subscription.validation", "Idempotency key is reserved; use a different key.");
         if (reference!.StartsWith("CASH-", StringComparison.OrdinalIgnoreCase))
             return Fail<ManualPaymentDto>("subscription.payment_reference_reserved", "Payment references starting with CASH- are reserved for operator-recorded cash payments; submit the reference from your own transfer instead.");
         // Methods are a controlled vocabulary (D-037): a tenant pays by bank transfer,
@@ -86,9 +103,10 @@ public sealed partial class SubscriptionService
         // PostgreSQL a failed save aborts the transaction, so the
         // classification re-reads could not run inside it — the wrapper
         // rolls back as the exception unwinds, then they run clean.
+        SubscriptionResult<ManualPaymentDto> submitted;
         try
         {
-            return await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
+            submitted = await ExecuteWithAdvisoryLockAsync($"subscription:tenant:{tenantId:N}", async innerCt =>
             {
                 var existing = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.TenantId == tenantId && x.IdempotencyKey == key, innerCt);
                 if (existing is not null)
@@ -118,6 +136,41 @@ public sealed partial class SubscriptionService
                 // credit, in plain words on the pending queue.
                 if (await _db.Payments.AnyAsync(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview, innerCt))
                     return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment for this invoice is already awaiting review.", 409);
+                // Plan/billing Phase 4: a submission is tied to the
+                // platform's ACTIVE payment instructions for its
+                // method — once the platform maintains instructions
+                // at all, paying a method it has not published (or
+                // has switched off, or published without an account)
+                // is refused plainly instead of queueing money sent
+                // to an unpublished destination. Bootstrap exception:
+                // with no instruction rows at all the historical
+                // behaviour stands (the tenant UI already shows
+                // "do not pay yet" then; launch readiness requires
+                // instructions before opening). A replay above is
+                // never blocked by instructions changed since.
+                if (await _db.PaymentInstructions.AnyAsync(innerCt))
+                {
+                    var instruction = await _db.PaymentInstructions.AsNoTracking()
+                        .FirstOrDefaultAsync(x => x.Method == canonicalMethod, innerCt);
+                    if (instruction is null || !instruction.Active
+                        || string.IsNullOrWhiteSpace(instruction.AccountTitle)
+                        || string.IsNullOrWhiteSpace(instruction.AccountNumber))
+                        return Fail<ManualPaymentDto>("subscription.payment_instructions_missing",
+                            "Payment details for this method are not available yet. Do not pay yet — please contact support.", 409);
+                }
+                // Plan/billing Phase 4 proof reuse: one uploaded
+                // receipt proves one payment. The same proof URL on
+                // a second standing payment (any invoice) is refused;
+                // Rejected/Expired/Withdrawn/Voided release it, so a
+                // corrected resubmission may carry the same receipt.
+                // The per-tenant advisory lock serializes this check
+                // for the only tenant whose scope the URL can name.
+                if (proofUrl is not null && await _db.Payments.AnyAsync(x => x.TenantId == tenantId
+                        && x.ProofUrl == proofUrl
+                        && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired
+                        && x.Status != ManualPaymentStatus.Withdrawn && x.Status != ManualPaymentStatus.Voided, innerCt))
+                    return Fail<ManualPaymentDto>("subscription.payment_proof_used",
+                        "This payment proof has already been submitted with another payment. Upload the receipt for this payment instead.", 409);
                 // One real-world payment (same method + reference) can pay for exactly one invoice, ever:
                 // reusing a bank/Easypaisa/JazzCash reference across invoices or tenants is rejected (SUB-04).
                 // The comparison is case-insensitive — a reference re-typed in different case is the same
@@ -129,12 +182,17 @@ public sealed partial class SubscriptionService
                 // The SUB-04 rule is global — one reference pays for exactly one invoice across ALL
                 // tenants (D-027(c)) — so this check must bypass the tenant query filter; filtered,
                 // it would silently degrade to a per-tenant check.
-                // Rejected, Expired and Withdrawn payments release their reference: none blocks a
-                // corrected resubmission. Keep this pair in step with the predicate of the
-                // UX_SUB_ManualPayments_Method_Reference index, which arbitrates the same rule.
+                // Rejected, Expired, Withdrawn and Voided payments release their reference:
+                // none blocks a corrected resubmission. Keep this in step with the predicate
+                // of the UX_SUB_ManualPayments_Method_Reference index, which arbitrates the
+                // same rule. Plan/billing Phase 4: the index has NO same-invoice exception
+                // — one reference pays once, even toward the same bill's remainder — so
+                // this check has none either; before, the app let a same-invoice reuse
+                // through to the index and the violation was misclassified below as
+                // payment_pending.
                 if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                        && x.InvoiceId != invoice.Id && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn && x.Status != ManualPaymentStatus.Voided, innerCt))
-                    return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
+                        && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn && x.Status != ManualPaymentStatus.Voided, innerCt))
+                    return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted. Use the reference from this payment's own transfer.", 409);
                 // Reject implausible payment dates (paidAt normalized above).
                 var now = UtcNow;
                 if (paidAt > now.AddDays(1) || paidAt < now.AddYears(-1))
@@ -181,8 +239,8 @@ public sealed partial class SubscriptionService
             // above had seen the winning row.
             if (await _db.Payments.IgnoreQueryFilters().AnyAsync(
                     x => x.Method.ToUpper() == methodKey && x.Reference.ToUpper() == referenceKey
-                        && x.InvoiceId != request.InvoiceId && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn && x.Status != ManualPaymentStatus.Voided, ct))
-                return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted for another invoice.", 409);
+                        && x.Status != ManualPaymentStatus.Rejected && x.Status != ManualPaymentStatus.Expired && x.Status != ManualPaymentStatus.Withdrawn && x.Status != ManualPaymentStatus.Voided, ct))
+                return Fail<ManualPaymentDto>("subscription.payment_reference_used", "This payment reference has already been submitted. Use the reference from this payment's own transfer.", 409);
             // (ii) The idempotency race: a truly concurrent retry of this very request won
             // the (TenantId, IdempotencyKey) index. Mirror the pre-insert idempotency
             // branch exactly — identical details replay the winning payment as a success,
@@ -205,7 +263,45 @@ public sealed partial class SubscriptionService
             // this invoice reached PendingReview first.
             return Fail<ManualPaymentDto>("subscription.payment_pending", "A payment was submitted concurrently for this invoice.", 409);
         }
+        // Plan/billing Phase 4: the payment is committed and waiting
+        // — raise the existing platform ManualPaymentSubmitted kind
+        // through the composition bridge so the review queue is not
+        // discovered by polling alone. Post-commit and best-effort:
+        // the notifier contract is non-throwing and dedupes per
+        // payment id (a replay raises the same key harmlessly), and
+        // delivery stays behind the born-dark push flag/custody —
+        // this records the event, never claims a phone was reached.
+        // Only a payment still awaiting review raises; a replay of a
+        // decided payment must not re-alert the operator.
+        if (submitted.IsSuccess
+            && submitted.Value!.Status == ManualPaymentStatus.PendingReview
+            && _paymentSubmittedNotifier is not null)
+        {
+            try
+            {
+                await _paymentSubmittedNotifier.NotifyPaymentSubmittedAsync(
+                    tenantId, submitted.Value.Id, ct);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning(
+                    "Payment-submitted notification raise failed for payment {PaymentId}.",
+                    submitted.Value.Id);
+            }
+        }
+        return submitted;
     }
+
+    /// <summary>IPaymentProofReferenceReader (plan/billing Phase 4):
+    /// the host media delete guard. Cross-checks only this tenant's
+    /// own payments (the proof URL is tenant-scoped by shape); a
+    /// decided payment's proof and a never-submitted upload answer
+    /// false and stay deletable.</summary>
+    public async Task<bool> IsProofAwaitingReviewAsync(Guid tenantId, string proofUrl,
+        CancellationToken ct = default)
+        => await _db.Payments.IgnoreQueryFilters().AsNoTracking()
+            .AnyAsync(x => x.TenantId == tenantId && x.ProofUrl == proofUrl
+                && x.Status == ManualPaymentStatus.PendingReview, ct);
 
     public async Task<SubscriptionResult<ManualPaymentDto>> WithdrawPaymentAsync(Guid paymentId, CancellationToken ct = default)
     {
@@ -438,7 +534,9 @@ public sealed partial class SubscriptionService
         // A smaller payment settles part of the bill (subscription does
         // NOT activate until the bill is fully settled); a larger one
         // settles the bill and the excess is recorded as tenant credit
-        // on the correction ledger — never silently swallowed.
+        // on the correction ledger — never silently swallowed. The
+        // credit is purpose-agnostic tenant money (cross-purpose by
+        // design, preserved Phase 4): see ApplyCreditBalanceAsync.
         var allocated = Math.Min(payment.Amount, outstanding);
         var excess = payment.Amount - allocated;
         // BILL-07 purpose contract (BILL-02 §8.2, P0-1): only

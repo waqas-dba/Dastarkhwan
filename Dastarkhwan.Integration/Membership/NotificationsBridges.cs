@@ -1,3 +1,4 @@
+using CoreKit.Access.Contracts;
 using CoreKit.Identity.Contracts;
 using CoreKit.Notifications.Contracts;
 using CoreKit.Orders.Contracts;
@@ -129,5 +130,37 @@ public sealed class IdentityUserGoneToNotificationsRevoke
     {
         if (_notifications is not null)
             await _notifications.RevokeUserDevicesAsync(integrationEvent.UserId, null, ct);
+    }
+}
+
+/// <summary>
+/// Plan/billing Phase 4: Subscription's payment-submitted port over
+/// the existing Notifications ledger raise. Raises ONLY the
+/// catalogued ManualPaymentSubmitted platform_ops kind — no new
+/// messaging service and no second send path. The dedupe key names
+/// the platform sentinel (the raiser's scope contract) and the
+/// payment id, so a replayed submission is one ledger event.
+/// Delivery remains behind the born-dark
+/// notifications.push_delivery flag and provider custody inside
+/// Notifications; this bridge records the event and never claims a
+/// phone was reached. Non-throwing: the payment is already
+/// committed when Subscription calls.
+/// </summary>
+public sealed class PaymentSubmittedNotificationBridge
+    : IPlatformPaymentSubmittedNotifier
+{
+    private readonly INotificationEventRaiser? _raiser;
+
+    public PaymentSubmittedNotificationBridge(
+        INotificationEventRaiser? raiser = null) => _raiser = raiser;
+
+    public async Task NotifyPaymentSubmittedAsync(Guid tenantId, Guid paymentId,
+        CancellationToken ct = default)
+    {
+        if (_raiser is null) return;
+        await _raiser.RaiseAsync(
+            NotificationScopes.Platform, null, "ManualPaymentSubmitted", null,
+            $"manual-payment-submitted:{AccessScope.PlatformId:N}:{paymentId:N}",
+            ct);
     }
 }

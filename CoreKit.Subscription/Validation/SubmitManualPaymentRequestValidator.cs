@@ -1,4 +1,5 @@
 using CoreKit.Subscription.Contracts;
+using CoreKit.Subscription.Services;
 using FluentValidation;
 
 namespace CoreKit.Subscription.Validation;
@@ -22,8 +23,18 @@ public sealed class SubmitManualPaymentRequestValidator : AbstractValidator<Subm
     private const string CompoundMessage =
         "Method, payment reference, idempotency key and a positive amount are required.";
 
-    public SubmitManualPaymentRequestValidator()
+    public SubmitManualPaymentRequestValidator(SubscriptionOptions? options = null)
     {
+        // Plan/billing Phase 4 amount bound: the D-100 money standard
+        // the plan validators already apply — at most two decimal
+        // places (the numeric(18,2) column would otherwise ROUND a
+        // third decimal silently, so the stored amount would differ
+        // from the amount the tenant submitted and fingerprinted)
+        // and at most the configured maximum price. Rejected, never
+        // rounded or clamped. Partial/over amounts stay submittable
+        // (MVP-05): this bounds the shape, not the bill comparison.
+        var maxAmount = options?.MaxSubscriptionPrice
+            ?? new SubscriptionOptions().MaxSubscriptionPrice;
         RuleFor(request => request.Method)
             .Must(method => !string.IsNullOrWhiteSpace(method) && method.Trim().Length <= 40)
             .WithMessage(CompoundMessage);
@@ -39,6 +50,11 @@ public sealed class SubmitManualPaymentRequestValidator : AbstractValidator<Subm
         RuleFor(request => request.Amount)
             .Must(amount => amount > 0m)
             .WithMessage(CompoundMessage);
+
+        RuleFor(request => request.Amount)
+            .Must(amount => amount == decimal.Round(amount, 2)
+                && amount <= maxAmount)
+            .WithMessage("Amount must have at most two decimal places and not exceed the maximum payable amount.");
 
         RuleFor(request => request.InvoiceId)
             .Must(id => id != Guid.Empty)

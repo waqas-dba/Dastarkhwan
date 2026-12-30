@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using CoreKit.Access.Contracts;
 using CoreKit.Store.Contracts;
+using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
 using CoreKit.Tenant.Endpoints;
 using Dastarkhwan.Web.ErrorHandling;
@@ -86,6 +87,10 @@ public static class MediaEndpoints
                 "(env Media__TenantQuotaBytes); there is no unlimited value.")
             .ValidateOnStart();
         services.AddSingleton<IFileStorage, LocalFileStorage>();
+        // Plan/billing Phase 4: proof-beyond-shape verifier for
+        // Subscription's submit path (stored file + payment-proof
+        // purpose sidecar, own tenant scope).
+        services.AddSingleton<IPaymentProofVerifier, MediaPaymentProofVerifier>();
         // Phase 2 Lane C: prove the media root is writable at startup.
         // A volume mounted with the wrong ownership otherwise fails only
         // on the first customer upload, long after the deploy looked green.
@@ -319,7 +324,8 @@ public static class MediaEndpoints
 
         app.MapDelete("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
             IFileStorage storage, ICurrentTenant tenant, IBranchAccessGuard permissions,
-            IStoreBrandingMediaReferences branding, CancellationToken ct) =>
+            IStoreBrandingMediaReferences branding,
+            IPaymentProofReferenceReader proofReferences, CancellationToken ct) =>
         {
             // Own-tenant scope only, strict file shape — every other answer
             // is the identical 404 (foreign scope ≡ missing file).
@@ -331,6 +337,29 @@ public static class MediaEndpoints
                 || await permissions.HasTenantPermissionAsync("catalog.manage", fresh: true, ct)
                 || await permissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: true, ct);
             if (!allowed) return Results.Forbid();
+            // Plan/billing Phase 4 deletion guard: a proof attached
+            // to a payment still awaiting review cannot be deleted
+            // out from under the operator verifying it. Decided
+            // payments' proofs and never-submitted uploads delete
+            // normally. Fail-safe: if the reference check itself
+            // fails, the file is kept and the refusal is plain.
+            var mediaUrlForProof = $"/media/files/{tenantScope}/{fileName}";
+            try
+            {
+                if (await storage.ReadPurposeAsync($"{tenantScope}/{fileName}", ct)
+                        == MediaFileValidator.PurposePaymentProof
+                    && await proofReferences.IsProofAwaitingReviewAsync(
+                        tenant.RequiredId, mediaUrlForProof, ct))
+                    return Problem("media.in_use",
+                        "This receipt is attached to a payment that is still being checked. It can be deleted after that payment is decided.",
+                        StatusCodes.Status409Conflict);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                return Problem("media.in_use",
+                    "This file could not be checked just now and was not deleted. Please try again in a moment.",
+                    StatusCodes.Status503ServiceUnavailable);
+            }
             // Phase 0 dangling-reference guard: a live logo/cover file
             // is cleared from the shop in the same act (store.manage
             // leg); without it, or if clearing fails, the file stays.
@@ -379,4 +408,42 @@ public static class MediaEndpoints
 
     private static IResult Problem(string code, string message, int status)
         => ProblemDetailsFactory.Create(code, message, status, Activity.Current?.Id);
+}
+
+/// <summary>
+/// Plan/billing Phase 4 <see cref="IPaymentProofVerifier"/> over the
+/// host media storage: the URL must name a stored file in the
+/// caller's own tenant scope whose purpose sidecar says
+/// payment-proof. Shape alone (Subscription's validator) cannot
+/// prove either fact. Legacy files with no sidecar answer false —
+/// a proof submitted today was uploaded through the purpose-gated
+/// upload and always carries one. Any storage failure answers
+/// false (fail closed), never a guess.
+/// </summary>
+public sealed class MediaPaymentProofVerifier : IPaymentProofVerifier
+{
+    private readonly IFileStorage _storage;
+
+    public MediaPaymentProofVerifier(IFileStorage storage) => _storage = storage;
+
+    public async Task<bool> IsStoredPaymentProofAsync(Guid tenantId, string proofUrl,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var parts = proofUrl.Trim().Split('/');
+            if (parts.Length != 5 || parts[0].Length != 0
+                || parts[1] != "media" || parts[2] != "files") return false;
+            if (!string.Equals(parts[3], tenantId.ToString("N"),
+                    StringComparison.Ordinal)) return false;
+            var key = $"{parts[3]}/{parts[4]}";
+            if (await _storage.ReadPurposeAsync(key, ct)
+                    != MediaFileValidator.PurposePaymentProof) return false;
+            return await _storage.ReadAsync(key, ct) is not null;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
 }

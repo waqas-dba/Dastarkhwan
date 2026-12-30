@@ -475,7 +475,20 @@ public sealed record PlatformAttentionDto(int PendingPayments, int AgeingPending
     // ReconciliationIssues.
     bool ReconciliationScanTruncated = false,
     bool MissingOrdersUnknown = true,
-    int MissingOrdersDeferred = 0);
+    int MissingOrdersDeferred = 0,
+    // Plan/billing Phase 4: the pending-review queue split by the
+    // paid invoice's purpose (BILL-07 §8.4 — plan money and
+    // commission money are never one unexplained combined number).
+    // PendingPayments/AgeingPendingPayments above remain the totals
+    // (the badge contract); these legs sum to them. Subscription
+    // purposes count plan-side; every other purpose (Commission and
+    // any unknown, fail-closed) counts commission-side, the same
+    // complement the overdue-dues split uses. Additive trailing
+    // fields; older payloads read as zero.
+    int PendingPlanPayments = 0,
+    int PendingCommissionPayments = 0,
+    int AgeingPendingPlanPayments = 0,
+    int AgeingPendingCommissionPayments = 0);
 
 /// <summary>One currency's money total. Totals are NEVER summed across
 /// currencies — each currency is its own line, always.</summary>
@@ -652,7 +665,18 @@ public sealed record VerifyManualPaymentRequest(string? Reason = null);
 /// <summary>Platform operator recording cash received in person against a tenant's open
 /// invoice (D-029). The method is fixed to Cash by the endpoint; Note is the operator's
 /// optional note, kept on the payment as its remarks.</summary>
-public sealed record RecordCashPaymentRequest(Guid InvoiceId, decimal Amount, string? Note = null);
+public sealed record RecordCashPaymentRequest(Guid InvoiceId, decimal Amount, string? Note = null,
+    // Plan/billing Phase 4: optional caller idempotency key. When the
+    // operator client supplies one, a retried recording (double-tap,
+    // network retry) replays the recorded payment instead of
+    // recording the same cash twice — including partial/over
+    // recordings, which are otherwise legitimately repeatable and so
+    // cannot be deduplicated by amount alone. Same key with
+    // different invoice/amount/note is an idempotency_conflict.
+    // Absent key keeps the historical behaviour exactly (exact-full
+    // recordings replay by their deterministic per-invoice key;
+    // partial/over recordings without a key record each time).
+    string? IdempotencyKey = null);
 /// <summary>Platform owner extending one tenant's subscription grace period (D-041) —
 /// per-store under the one-tenant-one-store model. AdditionalDays (1–90) accumulates on
 /// the subscription and, when the subscription is already in grace, shifts its grace end
@@ -1409,6 +1433,61 @@ public sealed record SubscriptionAlert(
 public interface ISubscriptionAlertSender
 {
     Task SendAsync(SubscriptionAlert alert, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Plan/billing Phase 4: tells the platform plane that a tenant
+/// payment is waiting for review, so the operator queue does not
+/// depend on someone happening to look at it. The port lives in
+/// Subscription.Contracts (the ISubscriptionAlertSender shape):
+/// Subscription knows THAT a payment was submitted; the composition
+/// (Integration bridge) raises the existing Notifications
+/// ManualPaymentSubmitted ledger kind — no new messaging service,
+/// no second send path. Delivery stays behind the born-dark
+/// notifications.push_delivery flag and provider custody: raising
+/// records the event, it never claims a phone was reached.
+/// Implementations must be non-throwing and idempotent per payment
+/// id (a replayed submission raises the same dedupe key); the
+/// payment is already committed when this is called, so a
+/// notification failure must never fail the submission.
+/// </summary>
+public interface IPlatformPaymentSubmittedNotifier
+{
+    Task NotifyPaymentSubmittedAsync(Guid tenantId, Guid paymentId,
+        CancellationToken ct = default);
+}
+
+/// <summary>
+/// Plan/billing Phase 4: proves a submitted payment-proof URL is a
+/// real stored upload of purpose payment-proof in the caller's own
+/// tenant scope — beyond the URL shape the validator checks (a
+/// well-shaped URL can name a file that does not exist, or a public
+/// logo/menu picture). Implemented by the Web host over its media
+/// storage (file storage is host infrastructure; Subscription never
+/// touches disk). When no implementation is registered (hand-built
+/// instances, tests) the shape check stands alone; production
+/// composition always registers one. A verifier that cannot answer
+/// must answer false (fail closed), never guess.
+/// </summary>
+public interface IPaymentProofVerifier
+{
+    Task<bool> IsStoredPaymentProofAsync(Guid tenantId, string proofUrl,
+        CancellationToken ct = default);
+}
+
+/// <summary>
+/// Plan/billing Phase 4: the media-delete guard's read — is this
+/// proof URL attached to a payment still awaiting review? The host
+/// media endpoint refuses to delete such a file (the operator must
+/// be able to open the proof while verifying); proofs of decided
+/// payments and never-submitted uploads stay deletable by their
+/// tenant. Implemented by SubscriptionService over its own payment
+/// rows; the answer names no payment facts.
+/// </summary>
+public interface IPaymentProofReferenceReader
+{
+    Task<bool> IsProofAwaitingReviewAsync(Guid tenantId, string proofUrl,
+        CancellationToken ct = default);
 }
 
 /// <summary>One tenant-alert inbox row as the Notifications scan

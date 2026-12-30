@@ -17,7 +17,8 @@ public interface ISubscriptionLifecycleProcessor
     Task<int> ProcessDueAsync(int batchSize, CancellationToken ct = default);
 }
 
-public sealed partial class SubscriptionService : ISubscriptionService, ISubscriptionLifecycleProcessor
+public sealed partial class SubscriptionService : ISubscriptionService, ISubscriptionLifecycleProcessor,
+    IPaymentProofReferenceReader
 {
     private const int MaxEntitlementsPerPlanVersion = 100;
     private readonly SubscriptionDbContext _db;
@@ -33,6 +34,8 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
     private readonly ISubscriptionUsagePort? _usage;
     private readonly IRlsSystemScope? _rls;
     private readonly CommissionReconciliationSnapshot? _reconciliation;
+    private readonly IPaymentProofVerifier? _proofVerifier;
+    private readonly IPlatformPaymentSubmittedNotifier? _paymentSubmittedNotifier;
     private readonly IValidator<CreatePlanRequest> _createPlanValidator;
     private readonly IValidator<UpdateDraftPlanRequest> _updateDraftPlanValidator;
     private readonly IValidator<CreateFeatureRequest> _createFeatureValidator;
@@ -67,12 +70,15 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         IValidator<ExtendGracePeriodRequest>? extendGracePeriodValidator = null,
         IValidator<UpsertPaymentInstructionRequest>? upsertPaymentInstructionValidator = null,
         ISubscriptionUsagePort? usage = null, IRlsSystemScope? rls = null,
-        CommissionReconciliationSnapshot? reconciliation = null)
+        CommissionReconciliationSnapshot? reconciliation = null,
+        IPaymentProofVerifier? proofVerifier = null,
+        IPlatformPaymentSubmittedNotifier? paymentSubmittedNotifier = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         _options = options ?? new SubscriptionOptions();
         _alerts = alerts; _logger = logger; _entitlementChanges = entitlementChanges; _usage = usage; _rls = rls;
         _reconciliation = reconciliation;
+        _proofVerifier = proofVerifier; _paymentSubmittedNotifier = paymentSubmittedNotifier;
         // Request-shape validators (FluentValidation Stage 4): optional so hand-built
         // instances (tools, tests) keep working with the module's own validators;
         // production composition supplies the registered instances (AddSubscription).
@@ -87,9 +93,9 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         _changePlanValidator = changePlanValidator ?? new ChangePlanRequestValidator();
         _cancelSubscriptionValidator = cancelSubscriptionValidator ?? new CancelSubscriptionRequestValidator();
         _changeSubscriptionValidator = changeSubscriptionValidator ?? new ChangeSubscriptionRequestValidator();
-        _submitManualPaymentValidator = submitManualPaymentValidator ?? new SubmitManualPaymentRequestValidator();
+        _submitManualPaymentValidator = submitManualPaymentValidator ?? new SubmitManualPaymentRequestValidator(_options);
         _verifyManualPaymentValidator = verifyManualPaymentValidator ?? new VerifyManualPaymentRequestValidator();
-        _recordCashPaymentValidator = recordCashPaymentValidator ?? new RecordCashPaymentRequestValidator();
+        _recordCashPaymentValidator = recordCashPaymentValidator ?? new RecordCashPaymentRequestValidator(_options);
         _extendGracePeriodValidator = extendGracePeriodValidator ?? new ExtendGracePeriodRequestValidator();
         _upsertPaymentInstructionValidator = upsertPaymentInstructionValidator ?? new UpsertPaymentInstructionRequestValidator();
     }

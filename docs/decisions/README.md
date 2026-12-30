@@ -82,3 +82,4 @@ suspicious-order queue (D-169), and the Dec 13–17 retrospective ruling index
 - [D-173-printing-module-extraction](D-173-printing-module-extraction.md)
 - [D-175-default-plan-auto-assignment-and-kitchen-board](D-175-default-plan-auto-assignment-and-kitchen-board.md)
 - [D-176-commission-trial-billing-ct01-ct10](D-176-commission-trial-billing-ct01-ct10.md)
+- [D-177-plan-billing-phase4-payment-safety](D-177-plan-billing-phase4-payment-safety.md)

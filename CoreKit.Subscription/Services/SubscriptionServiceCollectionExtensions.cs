@@ -51,6 +51,9 @@ public static class SubscriptionServiceCollectionExtensions
         services.AddScoped<ISubscriptionLifecycleProcessor>(sp => sp.GetRequiredService<SubscriptionService>());
         // MVP-05 money corrections, same scoped service.
         services.AddScoped<ISubscriptionMoneyCorrectionService>(sp => sp.GetRequiredService<SubscriptionService>());
+        // Plan/billing Phase 4: media-delete guard read (proof of a
+        // payment awaiting review is not deletable), same instance.
+        services.AddScoped<IPaymentProofReferenceReader>(sp => sp.GetRequiredService<SubscriptionService>());
         services.AddScoped<ISubscriptionEntitlementReader, SubscriptionEntitlementReader>();
         // BILL-03 commission rate configuration + resolution. The
         // ICommissionScopeDirectory port is implemented by the

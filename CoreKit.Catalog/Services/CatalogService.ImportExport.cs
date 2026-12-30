@@ -144,7 +144,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         var name = CleanText(request.SourceLabel) ?? "client-import";
         if (CleanPartKey(request.PartKey) is { } keyError)
             return Fail<CatalogImportSessionDetailDto>("catalog.validation", keyError);
-        var rows = MaterializeImportRows(request.Rows, rowNumberOffset: 0);
+        var rows = MaterializeImportRows(request.Rows, rowNumberOffset: 0, scope!.TenantId);
         return await StageParsedRowsAsync(scope!, rows, name, ct,
             stageKey: CleanText(request.PartKey));
     }
@@ -162,7 +162,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     /// row stages identically whichever part it arrived in). Row numbers are
     /// offset by the rows already in the session.</summary>
     private static List<ParsedImportRow> MaterializeImportRows(
-        IReadOnlyList<StageCatalogImportRowDto> input, int rowNumberOffset)
+        IReadOnlyList<StageCatalogImportRowDto> input, int rowNumberOffset, Guid tenantId)
     {
         var rows = new List<ParsedImportRow>(input.Count);
         for (var i = 0; i < input.Count; i++)
@@ -198,12 +198,12 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             var entity = CleanEntityPayload(row.Entity);
             var error = (row.EntityKind == CatalogImportEntityKind.Product
                     ? ValidateImportRow(sectionName, productName, description,
-                        row.Price, candidates, imageUrl, prepNotes, row.ModifierGroups)
+                        row.Price, candidates, imageUrl, prepNotes, row.ModifierGroups, tenantId)
                       ?? (entity?.DiscountEnabled is { } discountEnabled
                           ? ValidateDiscount(discountEnabled, entity.DiscountType, entity.DiscountValue)
                           : null)
                     : ValidateEntityRow(row.EntityKind, sectionName, productName, description,
-                        row.Price, imageUrl, prepNotes, row.ModifierGroups, entity))
+                        row.Price, imageUrl, prepNotes, row.ModifierGroups, entity, tenantId))
                 ?? ValidateSheetName(sheetName);
             rows.Add(new ParsedImportRow(
                 sheetName, rowNumberOffset + i + 1, sectionName, productName, description,
@@ -290,7 +290,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         }
         var maxRowNumber = existingCount == 0 ? 0
             : await _db.ImportRows.Where(x => x.SessionId == session.Id).MaxAsync(x => x.RowNumber, ct);
-        var rows = MaterializeImportRows(request.Rows, maxRowNumber);
+        var rows = MaterializeImportRows(request.Rows, maxRowNumber, scope!.TenantId);
         var byName = await ImportMatchMapAsync(scope!.Store.StoreId, ct);
         foreach (var row in rows)
             _db.ImportRows.Add(BuildImportRow(session.Id, row, byName, partKey));
@@ -550,9 +550,9 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             ? ReadEntityPayload(row) : CleanEntityPayload(request.Entity);
         row.Error = row.EntityKind == CatalogImportEntityKind.Product
             ? ValidateImportRow(sectionName, productName, description, request.Price, ReadCandidates(row),
-                imageUrl, prepNotes, request.ModifierGroups)
+                imageUrl, prepNotes, request.ModifierGroups, scope!.TenantId)
             : ValidateEntityRow(row.EntityKind, sectionName, productName, description, request.Price,
-                imageUrl, prepNotes, request.ModifierGroups, entity);
+                imageUrl, prepNotes, request.ModifierGroups, entity, scope!.TenantId);
         row.EntityPayloadJson = entity is null ? null : JsonSerializer.Serialize(entity);
         // What is WRITTEN is the storable shape of the edited values — the
         // same storage-faithfulness rule the staging tail applies
@@ -2239,14 +2239,15 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
     private static string? ValidateImportRow(string? sectionName, string productName, string? description, decimal? price,
         IReadOnlyList<CatalogImportVariantCandidateDto>? candidates = null,
         string? imageUrl = null, string? prepNotes = null,
-        IReadOnlyList<CatalogImportModifierGroupSpecDto>? modifierGroups = null)
+        IReadOnlyList<CatalogImportModifierGroupSpecDto>? modifierGroups = null,
+        Guid? tenantId = null)
     {
         // B-22: the richer fields validate with the row — the image URL under
         // the product rule (media URL or absolute http/https), the prep notes under the
         // product cap, and every modifier-group spec under the product CRUD
         // selection rules, so review shows the problem instead of confirm
         // silently dropping the spec.
-        if (!IsAcceptableImageUrl(imageUrl)) return "The product image must be this tenant's uploaded media URL or an absolute https URL.";
+        if (!IsAcceptableImageUrl(imageUrl, tenantId)) return "The product image must be this tenant's uploaded media URL or an absolute https URL.";
         if (prepNotes is not null && prepNotes.Trim().Length > 1000)
             return "The prep notes are longer than 1000 characters.";
         // CTO-03 per-row caps, as row errors: counts beyond these stage
@@ -2369,7 +2370,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
         CatalogImportEntityKind kind, string? sectionName, string productName,
         string? description, decimal? price, string? imageUrl, string? prepNotes,
         IReadOnlyList<CatalogImportModifierGroupSpecDto>? modifierGroups,
-        CatalogImportEntityPayloadDto? payload)
+        CatalogImportEntityPayloadDto? payload, Guid? tenantId = null)
     {
         if (!Enum.IsDefined(kind))
             return "This row's kind is not recognised. Please send the list again from the import page.";
@@ -2380,7 +2381,7 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             return "The description is longer than 100 characters.";
         if (prepNotes is not null && prepNotes.Trim().Length > 1000)
             return "The prep notes are longer than 1000 characters.";
-        if (!IsAcceptableImageUrl(imageUrl))
+        if (!IsAcceptableImageUrl(imageUrl, tenantId))
             return "The product image must be this tenant's uploaded media URL or an absolute https URL.";
 
         string? MoneyError(string label)

@@ -87,6 +87,7 @@ public static class MediaEndpoints
                 "(env Media__TenantQuotaBytes); there is no unlimited value.")
             .ValidateOnStart();
         services.AddSingleton<IFileStorage, LocalFileStorage>();
+        services.AddSingleton<RemoteImageFetcher>();
         // Plan/billing Phase 4: proof-beyond-shape verifier for
         // Subscription's submit path (stored file + payment-proof
         // purpose sidecar, own tenant scope).
@@ -147,95 +148,60 @@ public static class MediaEndpoints
             }
             var content = buffer.ToArray();
 
-            var validation = MediaFileValidator.Validate(purpose, file.ContentType, content, maxBytes);
-            if (!validation.IsValid)
-                return Problem(validation.ErrorCode!, validation.ErrorMessage!, validation.StatusCode);
+            return await StoreValidatedAsync(storage, tenant, options, loggerFactory,
+                purpose, file.ContentType, content, ct);
+        }).RequireAuthorization().RequireTenant().RequireRateLimiting("tenant.write").DisableAntiforgery();
 
-            var kind = validation.Kind!.Value;
-            // MVP-02: public originals are cleaned of EXIF/GPS and other
-            // camera metadata before anything is stored. Private payment
-            // proofs are NEVER touched — their bytes stay as submitted.
-            // An image that cannot be cleaned with certainty is refused
-            // plainly instead of being published with its metadata.
-            if (MediaFileValidator.IsPublicPurpose(purpose))
-            {
-                var cleaned = MediaMetadataStripper.Strip(content, kind);
-                if (cleaned is null)
-                    return Problem("media.image_unreadable",
-                        "This picture could not be read safely. Please try a different JPG, PNG or WebP picture.",
-                        StatusCodes.Status400BadRequest);
-                content = cleaned;
-            }
-            var fileName = $"{Guid.NewGuid():N}{MediaFileValidator.ExtensionOf(kind)}";
-            // Tenant scope: the caller's own resolved tenant (RequireTenant
-            // below guarantees resolution). The scope is an opaque folder
-            // name, never user input, so uploads cannot cross tenants.
-            var tenantScope = tenant.RequiredId.ToString("N");
-            var key = $"{tenantScope}/{fileName}";
-            // Q-15a (L10-05): responsive WebP variants for PUBLIC images
-            // only (never payment proofs), generated from the CLEANED
-            // original and stored beside it under "{stem}-{width}.webp"
-            // with the same purpose sidecar. Best-effort: generation
-            // failure leaves the original serving and the variant route
-            // falls back to it.
-            var generated = MediaFileValidator.IsPublicPurpose(purpose)
-                ? MediaImageVariants.Generate(content)
-                : Array.Empty<(int Width, byte[] Content)>();
-            var newBytes = (long)content.Length + generated.Sum(v => (long)v.Content.Length);
-
-            // MVP-03 per-tenant quota: check + save under the tenant's
-            // upload lock. Unknown usage refuses (fail-safe) — an upload
-            // is never admitted on a guess. Over-quota refuses plainly
-            // with the numbers; existing files keep serving untouched.
+        // Food-editor Concept A (2026-12-30): paste an image LINK and the
+        // server copies the picture into the shop's own media storage —
+        // never a hotlink the customer page depends on. The fetch is the
+        // SSRF boundary (RemoteImageFetcher: https/443 only, every DNS
+        // answer public, connection pinned to a validated address,
+        // redirects re-validated, type/size/timeout capped); the bytes
+        // then go through the exact upload tail (magic bytes, metadata
+        // strip, variants, quota). Public purposes only: a payment
+        // proof must be the tenant's own upload, never a fetched URL.
+        app.MapPost("/media/import-url", async (HttpContext http, IFileStorage storage,
+            ICurrentTenant tenant, IBranchAccessGuard permissions,
+            IOptions<MediaOptions> options, ILoggerFactory loggerFactory,
+            RemoteImageFetcher fetcher, CancellationToken ct) =>
+        {
+            ImportUrlRequest? body;
+            try { body = await http.Request.ReadFromJsonAsync<ImportUrlRequest>(ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { body = null; }
+            if (body is null)
+                return Problem("media.invalid_request", "Send the picture link and what it is for.", StatusCodes.Status400BadRequest);
+            var purpose = body.Purpose ?? "";
+            if (!MediaFileValidator.IsPublicPurpose(purpose))
+                return Problem("media.invalid_purpose",
+                    "A picture link can only be used for a shop logo, cover or menu picture.",
+                    StatusCodes.Status400BadRequest);
+            if (MediaFileValidator.RequiredPermissionForPurpose(purpose) is { } required
+                && !await permissions.HasTenantPermissionAsync(required, fresh: true, ct))
+                return Problem("media.forbidden",
+                    "You do not have permission to add this kind of picture.",
+                    StatusCodes.Status403Forbidden);
+            // Quota precheck BEFORE the outbound fetch: a full photo
+            // space must not spend a remote request (or be usable as a
+            // fetch oracle) for a picture that cannot be stored. The
+            // exact check still runs under the upload lock in
+            // StoreValidatedAsync — this only refuses the hopeless case.
             var quota = options.Value.TenantQuotaBytes;
-            var gate = UploadLocks.GetOrAdd(tenantScope, static _ => new SemaphoreSlim(1, 1));
-            await gate.WaitAsync(ct);
-            try
-            {
-                var usage = await storage.GetTenantUsageBytesAsync(tenantScope, ct);
-                if (usage is null)
-                    return Problem("media.usage_unknown",
-                        "Photo space could not be checked just now. Please try again in a moment.",
-                        StatusCodes.Status503ServiceUnavailable);
-                if (usage.Value + newBytes > quota)
-                    return Problem("media.quota_exceeded",
-                        $"Photo space is full: {usage.Value / (1024 * 1024)} MB of {quota / (1024 * 1024)} MB used. " +
-                        "Delete pictures you no longer use, then try again.",
-                        StatusCodes.Status413PayloadTooLarge);
-                await storage.SaveAsync(key, content, purpose, ct);
-                var variants = new List<object>();
-                foreach (var (width, bytes) in generated)
-                {
-                    var variantName = MediaImageVariants.VariantFileName(fileName, width);
-                    await storage.SaveAsync($"{tenantScope}/{variantName}", bytes, purpose, ct);
-                    variants.Add(new { width, url = $"/media/files/{tenantScope}/{variantName}" });
-                }
-                var usedAfter = usage.Value + newBytes;
-                // MVP-03 alerting hook: crossing 90% of quota logs a
-                // structured warning (ids/numbers only) for the
-                // monitoring forwarder / log alerting; the platform ops
-                // health surface carries the same totals for polling.
-                if (usedAfter * 10 >= quota * 9)
-                    loggerFactory.CreateLogger("Dastarkhwan.MediaQuota").LogWarning(
-                        "Media quota alert: tenant {TenantId} at {UsedBytes} of {QuotaBytes} bytes (>=90%).",
-                        tenant.RequiredId, usedAfter, quota);
-                return Results.Ok(new
-                {
-                    url = $"/media/files/{key}",
-                    fileName,
-                    contentType = MediaFileValidator.ContentTypeOf(kind),
-                    sizeBytes = (long)content.Length,
-                    variants,
-                    // MVP-03: usage visible to the uploader after every
-                    // upload, so "photo space" is never a surprise.
-                    usageBytes = usedAfter,
-                    quotaBytes = quota,
-                });
-            }
-            finally
-            {
-                gate.Release();
-            }
+            var usage = await storage.GetTenantUsageBytesAsync(tenant.RequiredId.ToString("N"), ct);
+            if (usage is null)
+                return Problem("media.usage_unknown",
+                    "Photo space could not be checked just now. Please try again in a moment.",
+                    StatusCodes.Status503ServiceUnavailable);
+            if (usage.Value >= quota)
+                return Problem("media.quota_exceeded",
+                    $"Photo space is full: {usage.Value / (1024 * 1024)} MB of {quota / (1024 * 1024)} MB used. " +
+                    "Delete pictures you no longer use, then try again.",
+                    StatusCodes.Status413PayloadTooLarge);
+            var fetched = await fetcher.FetchAsync(body.Url, options.Value.MaxBytes, ct);
+            if (!fetched.IsValid)
+                return Problem(fetched.ErrorCode!, fetched.ErrorMessage!, fetched.StatusCode);
+            return await StoreValidatedAsync(storage, tenant, options, loggerFactory,
+                purpose, fetched.ContentType, fetched.Content!, ct);
         }).RequireAuthorization().RequireTenant().RequireRateLimiting("tenant.write").DisableAntiforgery();
 
         // MVP-03: the tenant's own photo-space usage, visible before an
@@ -390,6 +356,109 @@ public static class MediaEndpoints
         }).RequireAuthorization().RequireTenant();
 
         return app;
+    }
+
+    private sealed record ImportUrlRequest(string? Url, string? Purpose);
+
+    /// <summary>The shared store tail for uploads and link imports:
+    /// magic-byte validation, metadata strip, variants, quota-locked
+    /// save. One path, so a fetched picture can never be stored under
+    /// weaker rules than an uploaded one.</summary>
+    private static async Task<IResult> StoreValidatedAsync(
+        IFileStorage storage, ICurrentTenant tenant, IOptions<MediaOptions> options,
+        ILoggerFactory loggerFactory, string purpose, string? claimedContentType,
+        byte[] content, CancellationToken ct)
+    {
+        var maxBytes = options.Value.MaxBytes;
+        var validation = MediaFileValidator.Validate(purpose, claimedContentType, content, maxBytes);
+        if (!validation.IsValid)
+            return Problem(validation.ErrorCode!, validation.ErrorMessage!, validation.StatusCode);
+
+        var kind = validation.Kind!.Value;
+        // MVP-02: public originals are cleaned of EXIF/GPS and other
+        // camera metadata before anything is stored. Private payment
+        // proofs are NEVER touched — their bytes stay as submitted.
+        // An image that cannot be cleaned with certainty is refused
+        // plainly instead of being published with its metadata.
+        if (MediaFileValidator.IsPublicPurpose(purpose))
+        {
+            var cleaned = MediaMetadataStripper.Strip(content, kind);
+            if (cleaned is null)
+                return Problem("media.image_unreadable",
+                    "This picture could not be read safely. Please try a different JPG, PNG or WebP picture.",
+                    StatusCodes.Status400BadRequest);
+            content = cleaned;
+        }
+        var fileName = $"{Guid.NewGuid():N}{MediaFileValidator.ExtensionOf(kind)}";
+        // Tenant scope: the caller's own resolved tenant (RequireTenant
+        // below guarantees resolution). The scope is an opaque folder
+        // name, never user input, so uploads cannot cross tenants.
+        var tenantScope = tenant.RequiredId.ToString("N");
+        var key = $"{tenantScope}/{fileName}";
+        // Q-15a (L10-05): responsive WebP variants for PUBLIC images
+        // only (never payment proofs), generated from the CLEANED
+        // original and stored beside it under "{stem}-{width}.webp"
+        // with the same purpose sidecar. Best-effort: generation
+        // failure leaves the original serving and the variant route
+        // falls back to it.
+        var generated = MediaFileValidator.IsPublicPurpose(purpose)
+            ? MediaImageVariants.Generate(content)
+            : Array.Empty<(int Width, byte[] Content)>();
+        var newBytes = (long)content.Length + generated.Sum(v => (long)v.Content.Length);
+
+        // MVP-03 per-tenant quota: check + save under the tenant's
+        // upload lock. Unknown usage refuses (fail-safe) — an upload
+        // is never admitted on a guess. Over-quota refuses plainly
+        // with the numbers; existing files keep serving untouched.
+        var quota = options.Value.TenantQuotaBytes;
+        var gate = UploadLocks.GetOrAdd(tenantScope, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var usage = await storage.GetTenantUsageBytesAsync(tenantScope, ct);
+            if (usage is null)
+                return Problem("media.usage_unknown",
+                    "Photo space could not be checked just now. Please try again in a moment.",
+                    StatusCodes.Status503ServiceUnavailable);
+            if (usage.Value + newBytes > quota)
+                return Problem("media.quota_exceeded",
+                    $"Photo space is full: {usage.Value / (1024 * 1024)} MB of {quota / (1024 * 1024)} MB used. " +
+                    "Delete pictures you no longer use, then try again.",
+                    StatusCodes.Status413PayloadTooLarge);
+            await storage.SaveAsync(key, content, purpose, ct);
+            var variants = new List<object>();
+            foreach (var (width, bytes) in generated)
+            {
+                var variantName = MediaImageVariants.VariantFileName(fileName, width);
+                await storage.SaveAsync($"{tenantScope}/{variantName}", bytes, purpose, ct);
+                variants.Add(new { width, url = $"/media/files/{tenantScope}/{variantName}" });
+            }
+            var usedAfter = usage.Value + newBytes;
+            // MVP-03 alerting hook: crossing 90% of quota logs a
+            // structured warning (ids/numbers only) for the
+            // monitoring forwarder / log alerting; the platform ops
+            // health surface carries the same totals for polling.
+            if (usedAfter * 10 >= quota * 9)
+                loggerFactory.CreateLogger("Dastarkhwan.MediaQuota").LogWarning(
+                    "Media quota alert: tenant {TenantId} at {UsedBytes} of {QuotaBytes} bytes (>=90%).",
+                    tenant.RequiredId, usedAfter, quota);
+            return Results.Ok(new
+            {
+                url = $"/media/files/{key}",
+                fileName,
+                contentType = MediaFileValidator.ContentTypeOf(kind),
+                sizeBytes = (long)content.Length,
+                variants,
+                // MVP-03: usage visible to the uploader after every
+                // upload, so "photo space" is never a surprise.
+                usageBytes = usedAfter,
+                quotaBytes = quota,
+            });
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private static bool IsHexScope(string value)

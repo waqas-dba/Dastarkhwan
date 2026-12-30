@@ -161,6 +161,27 @@ public sealed class CatalogBfixRound6Tests : IDisposable
     }
 
     [Fact]
+    public async Task Import_row_with_another_tenants_media_reference_is_a_staging_row_error()
+    {
+        SetupTenant();
+        var service = Service();
+        var foreign = $"/media/files/{Guid.NewGuid():N}/{Guid.NewGuid():N}.png";
+        var own = $"/media/files/{_tenant.Id!.Value:N}/{Guid.NewGuid():N}.png";
+        var staged = await service.StageImportRowsAsync(new StageCatalogImportRowsRequest(null,
+            new[]
+            {
+                new StageCatalogImportRowDto(null, "Mains", "Foreign Photo", null, 100m, false, null, ImageUrl: foreign),
+                new StageCatalogImportRowDto(null, "Mains", "Own Photo", null, 100m, false, null, ImageUrl: own)
+            }));
+        Assert.True(staged.IsSuccess, staged.Failure?.Message);
+        var foreignRow = staged.Value!.Rows.Single(x => x.ProductName == "Foreign Photo");
+        Assert.NotNull(foreignRow.Error);
+        Assert.Contains("this tenant's uploaded media", foreignRow.Error);
+        var ownRow = staged.Value.Rows.Single(x => x.ProductName == "Own Photo");
+        Assert.Null(ownRow.Error);
+    }
+
+    [Fact]
     public async Task B22_an_invalid_modifier_spec_is_a_staging_row_error_not_a_confirm_loss()
     {
         SetupTenant();

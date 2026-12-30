@@ -12,6 +12,17 @@
 > decision records before citing it, and refresh this file's snapshot table
 > in the next docs pass rather than trusting the dates below.
 
+## Pay Bill workflow — 2026-12-30 (D-178, local stack, not pushed at recording)
+
+Manual-payment submissions now require sender name + Pakistani sender mobile
+(stored normalized; migration `20261230041203_AddManualPaymentSender` authored,
+owner applies — never auto-applied), carry a stable derived `PAY-…` submission
+reference, and expose verified-by/when to platform surfaces only. Pending =
+under review is one backend state, labelled honestly. Evidence at recording:
+full solution build 0 errors; scoped subscription tests executed via a local
+harness (vstest discovery hangs in the sandbox — CI is the test leg). Not
+production-ready; deploy FE+BE together after the migration.
+
 ## Purpose and evidence rules
 
 This file records implementation facts, not aspirations. Architecture and decisions documents describe the target unless code evidence confirms implementation.

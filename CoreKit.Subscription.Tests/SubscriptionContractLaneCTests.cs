@@ -65,7 +65,7 @@ public sealed class SubscriptionContractLaneCTests : IDisposable
         Assert.Null(requested.Value!.PendingPlanChangeStatus);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoice.Id, "BankTransfer", "REF-LANEC", _time.Now.UtcDateTime, 1000m, null, "key-lanec"));
+            invoice.Id, "BankTransfer", "REF-LANEC", _time.Now.UtcDateTime, 1000m, null, "key-lanec", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
 
         // Override one value: its projection is stamped Override, the rest Plan.

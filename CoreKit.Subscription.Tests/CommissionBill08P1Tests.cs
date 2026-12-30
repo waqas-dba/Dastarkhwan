@@ -284,7 +284,7 @@ public sealed class CommissionBill08P1Tests : IDisposable
 
         var submitTask = Task.Run(() => submit.SubmitPaymentAsync(
             new SubmitManualPaymentRequest(renewal, "BankTransfer",
-                "REF-RACE-1", T0, 5000m, null, "race-submit-1")));
+                "REF-RACE-1", T0, 5000m, null, "race-submit-1", SenderName: "Test Sender", SenderMobile: "03001234567")));
         var cancelTask = Task.Run(() => cancel.RequestCancellationAsync(
             new CancelSubscriptionRequest(AtPeriodEnd: true,
                 Reason: "closing")));

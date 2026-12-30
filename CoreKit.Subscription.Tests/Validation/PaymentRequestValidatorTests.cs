@@ -16,7 +16,8 @@ public sealed class PaymentRequestValidatorTests
     private readonly UpsertPaymentInstructionRequestValidator _instruction = new();
 
     private static SubmitManualPaymentRequest ValidSubmit() => new(
-        Guid.NewGuid(), "BankTransfer", "REF-123", DateTime.UtcNow, 1500m, null, "key-123");
+        Guid.NewGuid(), "BankTransfer", "REF-123", DateTime.UtcNow, 1500m, null, "key-123",
+        SenderName: "Test Sender", SenderMobile: "03001234567");
 
     private static UpsertPaymentInstructionRequest ValidInstruction() => new(
         "BankTransfer", "Waqas Ahmed", "PK36TEST0000000000000000", null);

@@ -499,7 +499,7 @@ public sealed class RoadmapJBackendTests : IDisposable
         {
             var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
                 initial.Id, "BankTransfer", $"PAY-{tenantId:N}", _time.Now.UtcDateTime,
-                initial.Total, null, $"pay-{tenantId:N}"));
+                initial.Total, null, $"pay-{tenantId:N}", SenderName: "Test Sender", SenderMobile: "03001234567"));
             Assert.True(submitted.IsSuccess, submitted.Failure?.Code);
             var verified = await _service.VerifyPaymentAsync(
                 submitted.Value!.Id, true, new VerifyManualPaymentRequest());
@@ -532,7 +532,7 @@ public sealed class RoadmapJBackendTests : IDisposable
         {
             var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
                 initial.Id, "BankTransfer", $"PAY-{tenantId:N}", _time.Now.UtcDateTime,
-                initial.Total, null, $"pay-{tenantId:N}"));
+                initial.Total, null, $"pay-{tenantId:N}", SenderName: "Test Sender", SenderMobile: "03001234567"));
             Assert.True(submitted.IsSuccess, submitted.Failure?.Code);
             var verified = await _service.VerifyPaymentAsync(
                 submitted.Value!.Id, true, new VerifyManualPaymentRequest());

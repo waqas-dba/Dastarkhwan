@@ -69,7 +69,7 @@ public sealed class SubscriptionMoneyCorrectionTests : IDisposable
     {
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             invoice.Id, "BankTransfer", reference, _time.Now.UtcDateTime, amount, null,
-            $"key-{reference}"));
+            $"key-{reference}", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess, submitted.Failure?.Code);
         return submitted.Value!;
     }

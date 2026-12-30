@@ -101,7 +101,7 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
         Assert.True(preIssued.IsSuccess);
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             preIssued.Value!.Id, "BankTransfer", "REF-audit-b02-pending-2",
-            _time.Now.UtcDateTime, preIssued.Value.Total, null, "audit-b02-pending-2"));
+            _time.Now.UtcDateTime, preIssued.Value.Total, null, "audit-b02-pending-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
 
         var result = await _service.RequestChangeAsync(new ChangePlanRequest(max, BillingCycle.Monthly));
@@ -192,7 +192,7 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
 
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             invoice.Id, "BankTransfer", "REF-audit-b12", _time.Now.UtcDateTime,
-            invoice.Total, null, "audit-b12"));
+            invoice.Total, null, "audit-b12", SenderName: "Test Sender", SenderMobile: "03001234567"));
 
         Assert.False(payment.IsSuccess);
         Assert.Equal("subscription.invoice_settled", payment.Failure!.Code);
@@ -254,7 +254,7 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
         Assert.True(requested.IsSuccess, requested.Failure?.Code);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoice.Id, "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, invoice.Total, null, key));
+            invoice.Id, "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, invoice.Total, null, key, SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Code);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);

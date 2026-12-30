@@ -533,6 +533,8 @@ public sealed class SubscriptionSurfaceHttpTests : IAsyncLifetime
             remarks = (string?)null,
             idempotencyKey = Guid.NewGuid().ToString("N"),
             proofUrl = (string?)null,
+            senderName = "Test Sender",
+            senderMobile = "03001234567",
         });
 
     // Platform writes are rate-limited to 20/min per actor by design; this

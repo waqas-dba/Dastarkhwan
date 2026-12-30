@@ -1,3 +1,4 @@
+using CoreKit.Shared;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Services;
 using FluentValidation;
@@ -64,6 +65,18 @@ public sealed class SubmitManualPaymentRequestValidator : AbstractValidator<Subm
         // proof URL is supplied it must be this API's strict media shape;
         // the service additionally binds the scope segment to the caller
         // tenant (B-09). External URLs are refused.
+        // Pay Bill (owner 2026-12-30): sender name + mobile are
+        // REQUIRED so the operator can match the money in the
+        // account. Mobile uses the one shared Pakistani rule
+        // (03…/923…/+923…); the service stores it normalized.
+        RuleFor(request => request.SenderName)
+            .Must(name => !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160)
+            .WithMessage("Sender name is required (the name on the bank account or wallet the money was sent from).");
+
+        RuleFor(request => request.SenderMobile)
+            .Must(mobile => PhoneNumbers.Normalize(mobile) is not null)
+            .WithMessage("Sender mobile number is required — use a Pakistani mobile number, like 0300 1234567.");
+
         RuleFor(request => request.ProofUrl)
             .Must(url => IsAcceptableProofUrl(url))
             .WithMessage("Payment proof must be this tenant's uploaded media URL.");

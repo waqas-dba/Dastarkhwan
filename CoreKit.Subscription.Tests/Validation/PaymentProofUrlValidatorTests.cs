@@ -14,7 +14,8 @@ public sealed class PaymentProofUrlValidatorTests
     private readonly SubmitManualPaymentRequestValidator _validator = new();
 
     private static SubmitManualPaymentRequest WithProof(string? proofUrl) => new(
-        Guid.NewGuid(), "BankTransfer", "REF-123", DateTime.UtcNow, 1500m, null, "key-123", proofUrl);
+        Guid.NewGuid(), "BankTransfer", "REF-123", DateTime.UtcNow, 1500m, null, "key-123", proofUrl,
+        SenderName: "Test Sender", SenderMobile: "03001234567");
 
     [Fact]
     public void No_proof_is_valid()

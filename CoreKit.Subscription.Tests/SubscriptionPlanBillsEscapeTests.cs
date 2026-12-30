@@ -362,7 +362,7 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         Assert.True(preIssued.IsSuccess);
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             preIssued.Value!.Id, "BankTransfer", "REF-escape-pending-pay-2",
-            _time.Now.UtcDateTime, preIssued.Value.Total, null, "escape-pending-pay-2"));
+            _time.Now.UtcDateTime, preIssued.Value.Total, null, "escape-pending-pay-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
 
         var result = await _service.CancelPendingPlanChangeAsync();
@@ -585,7 +585,7 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         _db.ChangeTracker.Clear();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             preIssued.Value.Id, "BankTransfer", "REF-escape-paid-unapplied-2",
-            _time.Now.UtcDateTime, preIssued.Value.Total, null, "escape-paid-unapplied-2"));
+            _time.Now.UtcDateTime, preIssued.Value.Total, null, "escape-paid-unapplied-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);
@@ -628,7 +628,7 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
 
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             preIssued.Value!.Id, "BankTransfer", "REF-escape-void-submit-2",
-            _time.Now.UtcDateTime, preIssued.Value.Total, null, "escape-void-submit-2"));
+            _time.Now.UtcDateTime, preIssued.Value.Total, null, "escape-void-submit-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
 
         Assert.False(payment.IsSuccess);
         Assert.Equal("subscription.invoice_settled", payment.Failure!.Code);
@@ -884,7 +884,7 @@ public sealed class SubscriptionPlanBillsEscapeTests : IDisposable
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoice.Id, "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, invoice.Total, null, key));
+            invoice.Id, "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, invoice.Total, null, key, SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);

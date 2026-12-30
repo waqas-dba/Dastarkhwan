@@ -127,7 +127,7 @@ public sealed class SubscriptionRenewRaceTests : IDisposable
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "REF-RENEWRACE", _time.Now.UtcDateTime, 1000m, null, "key-renewrace"));
+            "BankTransfer", "REF-RENEWRACE", _time.Now.UtcDateTime, 1000m, null, "key-renewrace", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var current = await _service.GetCurrentAsync();

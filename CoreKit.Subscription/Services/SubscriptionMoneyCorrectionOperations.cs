@@ -899,7 +899,8 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                            select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference,
                                p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, p.TenantId, i.Number,
                                null, p.RejectionReason, p.ProofUrl, null, null, i.Total, i.Total - i.Paid, null,
-                               i.Purpose))
+                               i.Purpose, p.SenderName, p.SenderMobile,
+                               p.VerifiedAtUtc, p.VerifiedBy, null, p.VerificationReason))
             .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);

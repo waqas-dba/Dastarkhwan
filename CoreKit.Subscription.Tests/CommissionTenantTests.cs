@@ -1082,7 +1082,7 @@ public sealed class CommissionTenantTests : IDisposable
             }));
         var request = new SubmitManualPaymentRequest(invoiceId,
             "BankTransfer", "REF-BILL08-1", T0, 595m, null,
-            "bill08-submit-1");
+            "bill08-submit-1", SenderName: "Test Sender", SenderMobile: "03001234567");
         var submitted = await service.SubmitPaymentAsync(request);
         Assert.True(submitted.IsSuccess, submitted.Failure?.Message);
         Assert.Equal(InvoicePurposes.Commission, submitted.Value!.Purpose);

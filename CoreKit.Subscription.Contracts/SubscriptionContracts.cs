@@ -660,7 +660,15 @@ public sealed record SubmitManualPaymentRequest(Guid InvoiceId, string Method, s
     // payment row and exposed on the platform review queue so the operator
     // can open the proof while verifying. URL-shaped and length-capped by
     // SubmitManualPaymentRequestValidator.
-    string? ProofUrl = null);
+    string? ProofUrl = null,
+    // Pay Bill (owner 2026-12-30): who sent the money — REQUIRED on
+    // every tenant submission (validator-enforced; optional in the
+    // record shape only so older constructions bind and then fail
+    // validation plainly instead of not compiling/binding).
+    // SenderMobile is stored normalized to E.164 (+92…) via the
+    // shared PhoneNumbers rule; SenderName is the account/wallet
+    // holder name as the tenant typed it (trimmed, max 160).
+    string? SenderName = null, string? SenderMobile = null);
 public sealed record VerifyManualPaymentRequest(string? Reason = null);
 /// <summary>Platform operator recording cash received in person against a tenant's open
 /// invoice (D-029). The method is fixed to Cash by the endpoint; Note is the operator's
@@ -775,7 +783,26 @@ public sealed record ManualPaymentDto(Guid Id, Guid InvoiceId, decimal Amount, s
     // BILL-07 additive (§9.5): the invoice's purpose
     // (InvoicePurposes), populated wherever the invoice is known so
     // operators/clients can label a commission bill as such.
-    string? Purpose = null);
+    string? Purpose = null,
+    // Pay Bill (owner 2026-12-30), appended: who sent the money
+    // (null on legacy rows and operator-recorded cash, which has no
+    // sender), and the review audit facts. VerifiedById travels so
+    // the Integration layer can compose VerifiedByName from Identity
+    // facts Subscription never reads; tenant-facing lists leave both
+    // null (the tenant sees VerifiedAtUtc only).
+    string? SenderName = null, string? SenderMobile = null,
+    DateTime? VerifiedAtUtc = null, Guid? VerifiedById = null,
+    string? VerifiedByName = null, string? VerificationReason = null)
+{
+    /// <summary>Stable merchant-facing submission reference
+    /// (PAY-XXXXXXXXXXXX), derived deterministically from the
+    /// payment id — the same value on the submitted confirmation,
+    /// the tenant history and the admin queue, with no second
+    /// numbering system to keep in step. It names the SUBMISSION;
+    /// Reference above remains the tenant's own transaction id.</summary>
+    public string SubmissionReference =>
+        "PAY-" + Id.ToString("N")[..12].ToUpperInvariant();
+}
 /// <summary>Platform-maintained instructions telling tenants how to pay by a given method
 /// (account title/number for a transfer, wallet number for JazzCash/Easypaisa). One row
 /// per method; Method carries the canonical PaymentMethod name (D-037).</summary>

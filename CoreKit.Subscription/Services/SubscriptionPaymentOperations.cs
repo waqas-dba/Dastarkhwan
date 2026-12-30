@@ -75,6 +75,10 @@ public sealed partial class SubscriptionService
                 : DateTime.SpecifyKind(request.PaidAtUtc, DateTimeKind.Utc);
         var remarks = request.Remarks is null ? null
             : request.Remarks.Trim()[..Math.Min(request.Remarks.Trim().Length, 1000)];
+        // Pay Bill (owner 2026-12-30): sender facts, normalized once
+        // (validator already required both; mobile stored E.164).
+        var senderName = request.SenderName?.Trim();
+        var senderMobile = PhoneNumbers.Normalize(request.SenderMobile);
         // P1 payload binding: tenant, invoice, amount, canonical method,
         // reference, proof, paid-at and remarks. Previously PaidAtUtc and
         // Remarks were outside the replay comparison, so a same-key
@@ -83,13 +87,15 @@ public sealed partial class SubscriptionService
             "subscription-payment", tenantId.ToString("N"),
             request.InvoiceId.ToString("N"),
             IdempotencyFingerprint.Amount(request.Amount), canonicalMethod,
-            reference, proofUrl, IdempotencyFingerprint.Utc(paidAt), remarks);
+            reference, proofUrl, IdempotencyFingerprint.Utc(paidAt), remarks,
+            senderName, senderMobile);
         bool SamePayload(ManualPayment stored) => stored.IdempotencyFingerprint is not null
             ? stored.IdempotencyFingerprint == fingerprint
             : stored.InvoiceId == request.InvoiceId && stored.Amount == request.Amount
                 && stored.Reference == reference && stored.Method == canonicalMethod
                 && stored.ProofUrl == proofUrl && stored.PaidAtUtc == paidAt
-                && stored.Remarks == remarks;
+                && stored.Remarks == remarks
+                && stored.SenderName == senderName && stored.SenderMobile == senderMobile;
         // Phase 6 review (2026-12-11): the read-check-insert sequence runs
         // under the per-tenant advisory lock CancelPendingPlanChangeAsync
         // also takes. Without it, a submission could pass the invoice-open
@@ -205,6 +211,7 @@ public sealed partial class SubscriptionService
                     PaidAtUtc = paidAt,
                     Remarks = remarks,
                     ProofUrl = proofUrl,
+                    SenderName = senderName, SenderMobile = senderMobile,
                     Status = ManualPaymentStatus.PendingReview, Source = PaymentSource.TenantSubmitted,
                     SubmittedAtUtc = UtcNow, SubmittedBy = ActorId
                 };
@@ -394,7 +401,7 @@ public sealed partial class SubscriptionService
                     .Where(x => x.Id == payment.InvoiceId)
                     .Select(x => x.Purpose).FirstOrDefaultAsync(ct);
                 return SubscriptionResult<ManualPaymentDto>.Success(
-                    ToPaymentDto(payment, purpose));
+                    ToPaymentDto(payment, purpose, includeVerifier: true));
             }
             if (payment.Status != ManualPaymentStatus.PendingReview)
                 return Fail<ManualPaymentDto>("subscription.payment_reviewed", "Payment has already been reviewed.", 409);
@@ -472,7 +479,8 @@ public sealed partial class SubscriptionService
             // changes no entitlement, so it never signals.
             if (approve && InvoicePurposes.IsSubscriptionPurpose(invoice.Purpose))
                 NotifyEntitlementChanged(payment.TenantId);
-            return SubscriptionResult<ManualPaymentDto>.Success(ToPaymentDto(payment, invoice.Purpose));
+            return SubscriptionResult<ManualPaymentDto>.Success(
+                ToPaymentDto(payment, invoice.Purpose, includeVerifier: true));
         });
     }
 
@@ -843,7 +851,8 @@ public sealed partial class SubscriptionService
                                            : p.Amount > i.Total - i.Paid
                                                ? "More than the bill: verifying settles the bill and records the extra as tenant credit for the next bill (or refundable)."
                                                : null,
-                               i.Purpose))
+                               i.Purpose, p.SenderName, p.SenderMobile,
+                               p.VerifiedAtUtc, p.VerifiedBy, null, p.VerificationReason))
             .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
@@ -885,14 +894,21 @@ public sealed partial class SubscriptionService
         var items = await (from p in query
                            join i in _db.Invoices.AsNoTracking() on p.InvoiceId equals i.Id
                            orderby p.SubmittedAtUtc descending
-                           select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference, p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, null, null, null, p.RejectionReason, p.ProofUrl, null, null, null, null, null, i.Purpose))
+                           select new ManualPaymentDto(p.Id, p.InvoiceId, p.Amount, p.Currency, p.Method, p.Reference, p.PaidAtUtc, p.Status, p.SubmittedAtUtc, p.Remarks, p.Source, null, null, null, p.RejectionReason, p.ProofUrl, null, null, null, null, null, i.Purpose, p.SenderName, p.SenderMobile, p.VerifiedAtUtc, null, null, null))
             .Skip((page - 1) * pageSize).Take(pageSize)
             .ToListAsync(ct);
         return Page(items, page, pageSize, total);
     }
 
-    private static ManualPaymentDto ToPaymentDto(ManualPayment row, string? purpose = null)
+    // includeVerifier: platform review responses carry who decided
+    // and their note; tenant-facing responses never do.
+    private static ManualPaymentDto ToPaymentDto(ManualPayment row, string? purpose = null,
+        bool includeVerifier = false)
         => new(row.Id, row.InvoiceId, row.Amount, row.Currency, row.Method, row.Reference, row.PaidAtUtc,
             row.Status, row.SubmittedAtUtc, row.Remarks, row.Source, RejectionReason: row.RejectionReason,
-            ProofUrl: row.ProofUrl, Purpose: purpose);
+            ProofUrl: row.ProofUrl, Purpose: purpose,
+            SenderName: row.SenderName, SenderMobile: row.SenderMobile,
+            VerifiedAtUtc: row.VerifiedAtUtc,
+            VerifiedById: includeVerifier ? row.VerifiedBy : null,
+            VerificationReason: includeVerifier ? row.VerificationReason : null);
 }

@@ -251,7 +251,7 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
         Assert.Empty((await _service.ListDuePaymentsAsync(1, 10)).Items);
 
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoice.Id, "BankTransfer", "REF-VOID", _time.Now.UtcDateTime, invoice.Total, null, "void-key"));
+            invoice.Id, "BankTransfer", "REF-VOID", _time.Now.UtcDateTime, invoice.Total, null, "void-key", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.False(payment.IsSuccess);
         Assert.Equal("subscription.invoice_settled", payment.Failure!.Code);
     }
@@ -405,7 +405,7 @@ public sealed class SubscriptionB2B3B5Tests : IDisposable
     private async Task PayInvoiceAsync(Guid invoiceId, decimal amount, string key)
     {
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoiceId, "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, amount, null, key));
+            invoiceId, "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, amount, null, key, SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);

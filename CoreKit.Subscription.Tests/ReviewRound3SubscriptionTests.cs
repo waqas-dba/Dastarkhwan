@@ -68,7 +68,7 @@ public sealed class ReviewRound3SubscriptionTests : IDisposable
         Assert.True(requested.IsSuccess, requested.Failure?.Code);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoice.Id, "BankTransfer", "REF-r3", _time.Now.UtcDateTime, invoice.Total, null, "r3-key"));
+            invoice.Id, "BankTransfer", "REF-r3", _time.Now.UtcDateTime, invoice.Total, null, "r3-key", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Code);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);

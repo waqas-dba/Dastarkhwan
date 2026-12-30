@@ -174,7 +174,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var requested = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = await _service.ListTenantInvoicesAsync(1, 10);
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Items.Single().Id,
-            "BankTransfer", "TXN-001", _time.Now.UtcDateTime, 1000m, "Paid", "request-1"));
+            "BankTransfer", "TXN-001", _time.Now.UtcDateTime, 1000m, "Paid", "request-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
 
         Assert.True(requested.IsSuccess);
         Assert.True(submitted.IsSuccess);
@@ -201,7 +201,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var request = new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "TXN-IDEM-1", _time.Now.UtcDateTime, 1000m, "Paid", "idem-1");
+            "BankTransfer", "TXN-IDEM-1", _time.Now.UtcDateTime, 1000m, "Paid", "idem-1", SenderName: "Test Sender", SenderMobile: "03001234567");
         var submitted = await _service.SubmitPaymentAsync(request);
         Assert.True(submitted.IsSuccess, submitted.Failure?.Code);
         var replay = await _service.SubmitPaymentAsync(request);
@@ -230,12 +230,12 @@ public sealed class SubscriptionServiceTests : IDisposable
         var invoice = await _service.ListTenantInvoicesAsync(1, 10);
 
         var reserved = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Items.Single().Id,
-            "Cash", "CASH-DK-20261203-0001", _time.Now.UtcDateTime, 1000m, "Paid", "cash-ns-1"));
+            "Cash", "CASH-DK-20261203-0001", _time.Now.UtcDateTime, 1000m, "Paid", "cash-ns-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.False(reserved.IsSuccess);
         Assert.Equal("subscription.payment_reference_reserved", reserved.Failure!.Code);
 
         var reservedLower = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Items.Single().Id,
-            "Cash", "cash-DK-20261203-0001", _time.Now.UtcDateTime, 1000m, "Paid", "cash-ns-2"));
+            "Cash", "cash-DK-20261203-0001", _time.Now.UtcDateTime, 1000m, "Paid", "cash-ns-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.False(reservedLower.IsSuccess);
         Assert.Equal("subscription.payment_reference_reserved", reservedLower.Failure!.Code);
 
@@ -257,17 +257,17 @@ public sealed class SubscriptionServiceTests : IDisposable
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
 
         var unknown = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "Cheque", "REF-M1", _time.Now.UtcDateTime, 1000m, null, "method-key-1"));
+            "Cheque", "REF-M1", _time.Now.UtcDateTime, 1000m, null, "method-key-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.False(unknown.IsSuccess);
         Assert.Equal("subscription.payment_method_not_allowed", unknown.Failure!.Code);
 
         var cash = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "Cash", "REF-M2", _time.Now.UtcDateTime, 1000m, null, "method-key-2"));
+            "Cash", "REF-M2", _time.Now.UtcDateTime, 1000m, null, "method-key-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.False(cash.IsSuccess);
         Assert.Equal("subscription.payment_method_not_allowed", cash.Failure!.Code);
 
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "jazzcash", "REF-M3", _time.Now.UtcDateTime, 1000m, null, "method-key-3"));
+            "jazzcash", "REF-M3", _time.Now.UtcDateTime, 1000m, null, "method-key-3", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
         Assert.Equal("JazzCash", submitted.Value!.Method);
         Assert.Equal("JazzCash", await _db.Payments.Select(x => x.Method).SingleAsync());
@@ -284,7 +284,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "REF-REJ", _time.Now.UtcDateTime, 1000m, null, "reject-key"));
+            "BankTransfer", "REF-REJ", _time.Now.UtcDateTime, 1000m, null, "reject-key", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
         Assert.Null(submitted.Value!.RejectionReason);
 
@@ -312,7 +312,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "REF-NOREASON", _time.Now.UtcDateTime, 1000m, null, "reject-noreason-key"));
+            "BankTransfer", "REF-NOREASON", _time.Now.UtcDateTime, 1000m, null, "reject-noreason-key", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
 
         foreach (var reason in new string?[] { null, "", "   " })
@@ -349,7 +349,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceA = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
-            "Easypaisa", "EXP-1", _time.Now.UtcDateTime, 1000m, null, "expiry-key-a"));
+            "Easypaisa", "EXP-1", _time.Now.UtcDateTime, 1000m, null, "expiry-key-a", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
 
         // Age the submission past the window by moving its stored timestamp; the
@@ -366,7 +366,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         // The invoice accepts a fresh submission now that the expired one no longer
         // occupies its pending slot.
         var fresh = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
-            "BankTransfer", "EXP-2", _time.Now.UtcDateTime, 1000m, null, "expiry-key-a2"));
+            "BankTransfer", "EXP-2", _time.Now.UtcDateTime, 1000m, null, "expiry-key-a2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(fresh.IsSuccess);
 
         // And the expired payment's reference is free for another tenant's invoice —
@@ -375,7 +375,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
-            "Easypaisa", "EXP-1", _time.Now.UtcDateTime, 1000m, null, "expiry-key-b"));
+            "Easypaisa", "EXP-1", _time.Now.UtcDateTime, 1000m, null, "expiry-key-b", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(reused.IsSuccess);
     }
 
@@ -394,7 +394,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "SLA-1", _time.Now.UtcDateTime, 1000m, null, "sla-key-1"));
+            "BankTransfer", "SLA-1", _time.Now.UtcDateTime, 1000m, null, "sla-key-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
 
         // Age the submission into the warning window (6 of 7 days elapsed);
@@ -616,7 +616,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         _tenant.Id = Guid.NewGuid();
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
-        var request = new SubmitManualPaymentRequest(invoice.Id, "BankTransfer", "REF-A", _time.Now.UtcDateTime, 1000m, null, "same-key");
+        var request = new SubmitManualPaymentRequest(invoice.Id, "BankTransfer", "REF-A", _time.Now.UtcDateTime, 1000m, null, "same-key", SenderName: "Test Sender", SenderMobile: "03001234567");
         Assert.True((await _service.SubmitPaymentAsync(request)).IsSuccess);
         var conflict = await _service.SubmitPaymentAsync(request with { Reference = "REF-B" });
         Assert.False(conflict.IsSuccess);
@@ -634,7 +634,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         _tenant.Id = Guid.NewGuid();
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
-        var request = new SubmitManualPaymentRequest(invoice.Id, "BankTransfer", "REF-M", _time.Now.UtcDateTime, 1000m, null, "method-key");
+        var request = new SubmitManualPaymentRequest(invoice.Id, "BankTransfer", "REF-M", _time.Now.UtcDateTime, 1000m, null, "method-key", SenderName: "Test Sender", SenderMobile: "03001234567");
         var first = await _service.SubmitPaymentAsync(request);
         Assert.True(first.IsSuccess);
 
@@ -848,7 +848,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         _tenant.Id = Guid.NewGuid();
         var read = await _service.GetTenantInvoiceAsync(invoice.Id);
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "TXN-FOREIGN", _time.Now.UtcDateTime, 1000m, null, "foreign-key"));
+            "BankTransfer", "TXN-FOREIGN", _time.Now.UtcDateTime, 1000m, null, "foreign-key", SenderName: "Test Sender", SenderMobile: "03001234567"));
 
         Assert.False(read.IsSuccess);
         Assert.Equal("subscription.invoice_not_found", read.Failure!.Code);
@@ -1073,7 +1073,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var invoice = await _service.RenewAsync();
         Assert.True(invoice.IsSuccess);
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Value!.Id,
-            "BankTransfer", "REF-CONVERT", _time.Now.UtcDateTime, 1000m, null, "key-convert"));
+            "BankTransfer", "REF-CONVERT", _time.Now.UtcDateTime, 1000m, null, "key-convert", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var converted = await _service.GetCurrentAsync();
@@ -1091,7 +1091,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         _tenant.Id = Guid.NewGuid();
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
-        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-BASIC", _time.Now.UtcDateTime, 1000m, null, "key-basic"));
+        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-BASIC", _time.Now.UtcDateTime, 1000m, null, "key-basic", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
 
         var change = await _service.RequestChangeAsync(new ChangePlanRequest(pro.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, AtNextRenewal: true));
@@ -1105,7 +1105,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var afterRenewalInvoice = await _service.GetCurrentAsync();
         Assert.Equal(basic.Value.PublishedVersionId, afterRenewalInvoice.Value!.PlanVersionId);
 
-        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id, "BankTransfer", "REF-PRO", _time.Now.UtcDateTime, 2000m, null, "key-pro"));
+        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id, "BankTransfer", "REF-PRO", _time.Now.UtcDateTime, 2000m, null, "key-pro", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(pay2.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(pay2.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var current = await _service.GetCurrentAsync();
@@ -1122,7 +1122,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         _tenant.Id = Guid.NewGuid();
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, basic.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
-        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-EARLY-1", _time.Now.UtcDateTime, 1000m, null, "key-early-1"));
+        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-EARLY-1", _time.Now.UtcDateTime, 1000m, null, "key-early-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
 
         // The renewal invoice for the next period is issued — priced from the old plan —
@@ -1137,7 +1137,7 @@ public sealed class SubscriptionServiceTests : IDisposable
 
         // Paying that pre-change invoice settles it and advances the period, but must not
         // apply the new plan at the old plan's price (F-03).
-        var payEarly = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(earlyRenewal.Value.Id, "BankTransfer", "REF-EARLY-2", _time.Now.UtcDateTime, 1000m, null, "key-early-2"));
+        var payEarly = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(earlyRenewal.Value.Id, "BankTransfer", "REF-EARLY-2", _time.Now.UtcDateTime, 1000m, null, "key-early-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payEarly.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payEarly.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var afterEarly = await _service.GetCurrentAsync();
@@ -1148,7 +1148,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var renewal = await _service.RenewAsync();
         Assert.True(renewal.IsSuccess);
         Assert.Equal(2000m, renewal.Value!.Total);
-        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id, "BankTransfer", "REF-EARLY-3", _time.Now.UtcDateTime, 2000m, null, "key-early-3"));
+        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id, "BankTransfer", "REF-EARLY-3", _time.Now.UtcDateTime, 2000m, null, "key-early-3", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(pay2.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(pay2.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var current = await _service.GetCurrentAsync();
@@ -1322,7 +1322,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.Equal(v1, (await _service.GetCurrentAsync()).Value!.PlanVersionId);
 
         var pay = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id,
-            "BankTransfer", "REF-MAN-2", _time.Now.UtcDateTime, 1500m, null, "key-man-2"));
+            "BankTransfer", "REF-MAN-2", _time.Now.UtcDateTime, 1500m, null, "key-man-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(pay.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(pay.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
 
@@ -1359,7 +1359,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await PublishNewVersionAsync(planId, price: 1500m, graceDays: 7);
 
         var pay = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id,
-            "BankTransfer", "REF-STALEPRICE-2", _time.Now.UtcDateTime, 1000m, null, "key-staleprice-2"));
+            "BankTransfer", "REF-STALEPRICE-2", _time.Now.UtcDateTime, 1000m, null, "key-staleprice-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(pay.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(pay.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
 
@@ -1395,7 +1395,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         Assert.Equal(800m, invoice1.Total);
         var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id,
-            "BankTransfer", "REF-CUSTOM-1", _time.Now.UtcDateTime, 800m, null, "key-custom-1"));
+            "BankTransfer", "REF-CUSTOM-1", _time.Now.UtcDateTime, 800m, null, "key-custom-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(pay1.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
 
@@ -1421,10 +1421,10 @@ public sealed class SubscriptionServiceTests : IDisposable
         var assigned = await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id.Value,
             plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly));
         var invoice1 = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
-        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-1", _time.Now.UtcDateTime, 1000m, null, "key-1"));
+        var pay1 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice1.Id, "BankTransfer", "REF-1", _time.Now.UtcDateTime, 1000m, null, "key-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True((await _service.VerifyPaymentAsync(pay1.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var renewal = await _service.RenewAsync();
-        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value!.Id, "BankTransfer", "REF-2", _time.Now.UtcDateTime, 1000m, null, "key-2"));
+        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value!.Id, "BankTransfer", "REF-2", _time.Now.UtcDateTime, 1000m, null, "key-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True((await _service.VerifyPaymentAsync(pay2.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var periodBefore = (await _service.GetCurrentAsync()).Value!.CurrentPeriodEndsAtUtc;
 
@@ -1444,7 +1444,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         _db.Invoices.Add(stale);
         await _db.SaveChangesAsync();
 
-        var payStale = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(stale.Id, "BankTransfer", "REF-STALE", _time.Now.UtcDateTime, 1000m, null, "key-stale"));
+        var payStale = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(stale.Id, "BankTransfer", "REF-STALE", _time.Now.UtcDateTime, 1000m, null, "key-stale", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payStale.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payStale.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
 
@@ -1463,13 +1463,13 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceA = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         Assert.True((await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
-            "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-a"))).IsSuccess);
+            "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-a", SenderName: "Test Sender", SenderMobile: "03001234567"))).IsSuccess);
 
         _tenant.Id = Guid.NewGuid();
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
-            "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-b"));
+            "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-b", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.False(reused.IsSuccess);
         Assert.Equal("subscription.payment_reference_used", reused.Failure!.Code);
     }
@@ -1483,14 +1483,14 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceA = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         Assert.True((await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceA.Id,
-            "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-case-a"))).IsSuccess);
+            "Easypaisa", "EFT-123", _time.Now.UtcDateTime, 1000m, null, "key-case-a", SenderName: "Test Sender", SenderMobile: "03001234567"))).IsSuccess);
 
         _tenant.Id = Guid.NewGuid();
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoiceB = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         // Same real-world payment, re-typed in different case (F-02).
         var reused = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceB.Id,
-            "easypaisa", "eft-123", _time.Now.UtcDateTime, 1000m, null, "key-case-b"));
+            "easypaisa", "eft-123", _time.Now.UtcDateTime, 1000m, null, "key-case-b", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.False(reused.IsSuccess);
         Assert.Equal("subscription.payment_reference_used", reused.Failure!.Code);
     }
@@ -1592,7 +1592,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "TXN-PENDING", _time.Now.UtcDateTime, 1000m, null, "key-cash-pending"));
+            "BankTransfer", "TXN-PENDING", _time.Now.UtcDateTime, 1000m, null, "key-cash-pending", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
 
         var recorded = await _service.RecordCashPaymentAsync(tenantId, new RecordCashPaymentRequest(invoice.Id, 1000m));
@@ -1613,7 +1613,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         await _service.AssignAsync(new AssignSubscriptionRequest(_tenant.Id!.Value, plan.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, TrialDays: 0));
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "Easypaisa", "EFT-QUEUE", _time.Now.UtcDateTime, 1000m, null, "key-queue"));
+            "Easypaisa", "EFT-QUEUE", _time.Now.UtcDateTime, 1000m, null, "key-queue", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
         Assert.Equal(PaymentSource.TenantSubmitted, submitted.Value!.Source);
 
@@ -1653,7 +1653,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, 1000m, null, $"key-{key}"));
+            "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, 1000m, null, $"key-{key}", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var current = await _service.GetCurrentAsync();
@@ -1915,7 +1915,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         // Distinct reference + idempotency key from the activation payment (D-047):
         // reusing them on a different invoice is a correct idempotency conflict.
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "REF-GRACEPAY-RENEWAL", _time.Now.UtcDateTime, invoice.Total, null, "key-gracepay-renewal"));
+            "BankTransfer", "REF-GRACEPAY-RENEWAL", _time.Now.UtcDateTime, invoice.Total, null, "key-gracepay-renewal", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
 
@@ -1971,7 +1971,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var renewal = await _service.RenewAsync();
         Assert.True(renewal.IsSuccess);
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value!.Id,
-            "BankTransfer", "REF-GRACEBANK-RENEWAL", _time.Now.UtcDateTime, renewal.Value.Total, null, "key-gracebank-renewal"));
+            "BankTransfer", "REF-GRACEBANK-RENEWAL", _time.Now.UtcDateTime, renewal.Value.Total, null, "key-gracebank-renewal", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var current = await _service.GetCurrentAsync();
@@ -2010,7 +2010,7 @@ public sealed class SubscriptionServiceTests : IDisposable
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single(x => x.Status == InvoiceStatus.Issued);
         // Distinct reference + idempotency key from the activation payment (D-047).
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "REF-GRACEFRESH-RENEWAL", _time.Now.UtcDateTime, invoice.Total, null, "key-gracefresh-renewal"));
+            "BankTransfer", "REF-GRACEFRESH-RENEWAL", _time.Now.UtcDateTime, invoice.Total, null, "key-gracefresh-renewal", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var settled = await _service.GetCurrentAsync();

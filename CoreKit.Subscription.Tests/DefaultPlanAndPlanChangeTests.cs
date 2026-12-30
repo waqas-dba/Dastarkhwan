@@ -93,7 +93,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         {
             var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
                 invoice.Id, "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime,
-                invoice.Total, null, key));
+                invoice.Total, null, key, SenderName: "Test Sender", SenderMobile: "03001234567"));
             Assert.True(payment.IsSuccess, payment.Failure?.Message);
             Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
                 new VerifyManualPaymentRequest())).IsSuccess);
@@ -341,7 +341,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         // Pay + verify: applies, restriction lifts, renewal preserved.
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             invoice.Id, "BankTransfer", "REF-up1-upgrade", _time.Now.UtcDateTime,
-            invoice.Total, null, "up1-pay"));
+            invoice.Total, null, "up1-pay", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Message);
         // Awaiting verification still restricted.
         Assert.False(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
@@ -375,7 +375,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         var invoiceId = change.Value!.PendingChangeInvoiceId!.Value;
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             invoiceId, "BankTransfer", "REF-up2-upgrade", _time.Now.UtcDateTime,
-            2000m, null, "up2-pay"));
+            2000m, null, "up2-pay", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Message);
         // Cancel refused while payment under review.
         var cancelEarly = await _service.CancelPendingPlanChangeAsync();
@@ -564,7 +564,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
 
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             invoiceId, "BankTransfer", "REF-p12c-upgrade", _time.Now.UtcDateTime,
-            2000m, null, "p12c-pay"));
+            2000m, null, "p12c-pay", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Message);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);
@@ -690,7 +690,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             invoice.Id, "BankTransfer", "REF-agree1", _time.Now.UtcDateTime,
-            invoice.Total, null, "agree1"));
+            invoice.Total, null, "agree1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Message);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);
@@ -766,7 +766,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         // Verified payment after rollover still applies the target.
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             upgradeInvoiceId, "BankTransfer", "REF-roll1-upgrade",
-            _time.Now.UtcDateTime, 2000m, null, "roll1-pay"));
+            _time.Now.UtcDateTime, 2000m, null, "roll1-pay", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Message);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);
@@ -814,7 +814,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             invoice.Id, "BankTransfer", "REF-idem1", _time.Now.UtcDateTime,
-            invoice.Total, null, "idem1"));
+            invoice.Total, null, "idem1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Message);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);

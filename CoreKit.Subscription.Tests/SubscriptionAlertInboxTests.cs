@@ -312,7 +312,7 @@ public sealed class SubscriptionAlertInboxTests : IDisposable
     private async Task PayInvoiceAsync(Guid invoiceId, decimal total, string key)
     {
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoiceId,
-            "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, total, null, $"key-{key}"));
+            "BankTransfer", $"REF-{key}", _time.Now.UtcDateTime, total, null, $"key-{key}", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
     }

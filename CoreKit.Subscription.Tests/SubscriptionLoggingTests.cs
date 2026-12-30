@@ -48,7 +48,7 @@ public sealed class SubscriptionLoggingTests : IDisposable
         var tenantId = await StartPaidSubscriptionAsync("LOGSETTLE");
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "TXN-LOG-1", _time.Now.UtcDateTime, 1000m, "Paid", "key-log-1"));
+            "BankTransfer", "TXN-LOG-1", _time.Now.UtcDateTime, 1000m, "Paid", "key-log-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
 
         var verified = await _service.VerifyPaymentAsync(submitted.Value!.Id, approve: true, new VerifyManualPaymentRequest("checked"));
@@ -66,7 +66,7 @@ public sealed class SubscriptionLoggingTests : IDisposable
         await StartPaidSubscriptionAsync("LOGREJECT");
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "TXN-LOG-2", _time.Now.UtcDateTime, 1000m, "Paid", "key-log-2"));
+            "BankTransfer", "TXN-LOG-2", _time.Now.UtcDateTime, 1000m, "Paid", "key-log-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
 
         var rejected = await _service.VerifyPaymentAsync(submitted.Value!.Id, approve: false, new VerifyManualPaymentRequest("blurry proof"));
@@ -101,7 +101,7 @@ public sealed class SubscriptionLoggingTests : IDisposable
         var tenantId = await StartPaidSubscriptionAsync("LOGSWEEP");
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "TXN-LOG-3", _time.Now.UtcDateTime, 1000m, "Paid", "key-log-3"));
+            "BankTransfer", "TXN-LOG-3", _time.Now.UtcDateTime, 1000m, "Paid", "key-log-3", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(submitted.Value!.Id, approve: true, new VerifyManualPaymentRequest())).IsSuccess);
         var subscriptionId = (await _service.GetCurrentAsync()).Value!.Id;

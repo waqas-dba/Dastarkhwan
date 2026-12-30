@@ -122,7 +122,8 @@ public sealed class PlanBillingPhase4Tests : IDisposable
     private SubmitManualPaymentRequest Submit(Guid invoiceId, string reference,
         decimal amount, string key, string method = "BankTransfer",
         string? proofUrl = null)
-        => new(invoiceId, method, reference, T0, amount, null, key, proofUrl);
+        => new(invoiceId, method, reference, T0, amount, null, key, proofUrl,
+            SenderName: "Test Sender", SenderMobile: "03001234567");
 
     private string ProofUrl() =>
         $"/media/files/{_tenantId:N}/{Guid.NewGuid():N}.jpg";

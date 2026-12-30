@@ -266,7 +266,7 @@ public sealed class CommissionSettlementPurposeTests : IDisposable
 
         var submitted = await service.SubmitPaymentAsync(
             new SubmitManualPaymentRequest(invoiceId, "BankTransfer",
-                "COMM-ANNUAL-1", T0, 595m, null, "key-comm-annual"));
+                "COMM-ANNUAL-1", T0, 595m, null, "key-comm-annual", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess, submitted.Failure?.Message);
         Assert.Equal(InvoicePurposes.Commission, submitted.Value!.Purpose);
 
@@ -586,7 +586,7 @@ public sealed class CommissionSettlementPurposeTests : IDisposable
         var service = BothKeys();
         var submitted = await service.SubmitPaymentAsync(
             new SubmitManualPaymentRequest(invoiceId, "BankTransfer",
-                "INIT-1", T0, 5000m, null, "key-init-1"));
+                "INIT-1", T0, 5000m, null, "key-init-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess, submitted.Failure?.Message);
         var verified = await service.VerifyPaymentAsync(
             submitted.Value!.Id, true, new VerifyManualPaymentRequest());

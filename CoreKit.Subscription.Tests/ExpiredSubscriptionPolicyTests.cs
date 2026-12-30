@@ -76,7 +76,7 @@ public sealed class ExpiredSubscriptionPolicyTests : IDisposable
         var invoices = await _service.ListTenantInvoicesAsync(1, 10);
         var invoice = Assert.Single(invoices.Items);
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoice.Id, "BankTransfer", "EXPIRED-SETTLE-1", _time.Now.UtcDateTime, invoice.Total, null, "expired-settle-1"));
+            invoice.Id, "BankTransfer", "EXPIRED-SETTLE-1", _time.Now.UtcDateTime, invoice.Total, null, "expired-settle-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess, submitted.Failure?.Code);
         Assert.Equal(ManualPaymentStatus.PendingReview, submitted.Value!.Status);
 
@@ -121,7 +121,7 @@ public sealed class ExpiredSubscriptionPolicyTests : IDisposable
         _tenant.Id = tenantId;
         var invoice = Assert.Single((await _service.ListTenantInvoicesAsync(1, 10)).Items);
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoice.Id, "BankTransfer", $"ACT-{code}", _time.Now.UtcDateTime, invoice.Total, null, $"act-{code}"));
+            invoice.Id, "BankTransfer", $"ACT-{code}", _time.Now.UtcDateTime, invoice.Total, null, $"act-{code}", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess, submitted.Failure?.Code);
         var verified = await _service.VerifyPaymentAsync(submitted.Value!.Id, true, new VerifyManualPaymentRequest());
         Assert.True(verified.IsSuccess, verified.Failure?.Code);

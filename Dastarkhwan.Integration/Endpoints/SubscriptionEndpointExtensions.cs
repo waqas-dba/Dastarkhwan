@@ -327,11 +327,15 @@ public static class SubscriptionEndpointExtensions
                     await service.ListDuePaymentsAsync(page ?? 1, pageSize ?? 50, ct), membership, contacts, ct),
                 tenants, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
-        group.MapPost("/payments/{paymentId:guid}/verify", async (Guid paymentId, VerifyManualPaymentRequest? request, ISubscriptionService service, CancellationToken ct) =>
-            ToHttp(await service.VerifyPaymentAsync(paymentId, true, request ?? new VerifyManualPaymentRequest(), ct)))
+        group.MapPost("/payments/{paymentId:guid}/verify", async (Guid paymentId, VerifyManualPaymentRequest? request, ISubscriptionService service, IUserContactReader contacts, CancellationToken ct) =>
+            ToHttp(await EnrichVerifierAsync(
+                await service.VerifyPaymentAsync(paymentId, true, request ?? new VerifyManualPaymentRequest(), ct),
+                contacts, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
-        group.MapPost("/payments/{paymentId:guid}/reject", async (Guid paymentId, VerifyManualPaymentRequest? request, ISubscriptionService service, CancellationToken ct) =>
-            ToHttp(await service.VerifyPaymentAsync(paymentId, false, request ?? new VerifyManualPaymentRequest(), ct)))
+        group.MapPost("/payments/{paymentId:guid}/reject", async (Guid paymentId, VerifyManualPaymentRequest? request, ISubscriptionService service, IUserContactReader contacts, CancellationToken ct) =>
+            ToHttp(await EnrichVerifierAsync(
+                await service.VerifyPaymentAsync(paymentId, false, request ?? new VerifyManualPaymentRequest(), ct),
+                contacts, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapPost("/{tenantId:guid}/payments/record-cash", async (Guid tenantId, RecordCashPaymentRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RecordCashPaymentAsync(tenantId, request, ct)))
@@ -358,8 +362,10 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/{tenantId:guid}/corrections", async (Guid tenantId, int? page, int? pageSize, ISubscriptionMoneyCorrectionService service, CancellationToken ct) =>
             Results.Ok(await service.ListMoneyCorrectionsAsync(tenantId, page ?? 1, pageSize ?? 50, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
-        group.MapGet("/{tenantId:guid}/payments", async (Guid tenantId, int? page, int? pageSize, ISubscriptionMoneyCorrectionService service, CancellationToken ct) =>
-            Results.Ok(await service.ListTenantPaymentsForPlatformAsync(tenantId, page ?? 1, pageSize ?? 50, ct)))
+        group.MapGet("/{tenantId:guid}/payments", async (Guid tenantId, int? page, int? pageSize, ISubscriptionMoneyCorrectionService service, IUserContactReader contacts, CancellationToken ct) =>
+            Results.Ok(await EnrichVerifiersAsync(
+                await service.ListTenantPaymentsForPlatformAsync(tenantId, page ?? 1, pageSize ?? 50, ct),
+                contacts, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
         group.MapGet("/payment-instructions", async (ISubscriptionService service, CancellationToken ct) =>
             Results.Ok(await service.ListPaymentInstructionsAsync(ct)))
@@ -738,6 +744,42 @@ public static class SubscriptionEndpointExtensions
                     ? name
                     : null
             }).ToList()
+        };
+    }
+
+    /// <summary>Pay Bill (owner 2026-12-30): stamps who decided a
+    /// payment (display name, else email) from Identity facts —
+    /// Subscription carries only the verifier id. Unresolvable
+    /// stays null; the client shows the decision time alone.</summary>
+    private static async Task<SubscriptionResult<ManualPaymentDto>> EnrichVerifierAsync(
+        SubscriptionResult<ManualPaymentDto> result, IUserContactReader contacts,
+        CancellationToken ct)
+    {
+        if (!result.IsSuccess || result.Value?.VerifiedById is not { } verifierId)
+            return result;
+        var found = await contacts.GetContactsAsync(new[] { verifierId }, ct);
+        return found.TryGetValue(verifierId, out var contact)
+            ? SubscriptionResult<ManualPaymentDto>.Success(result.Value with
+            {
+                VerifiedByName = contact.DisplayName ?? contact.Email,
+            })
+            : result;
+    }
+
+    private static async Task<SubscriptionPage<ManualPaymentDto>> EnrichVerifiersAsync(
+        SubscriptionPage<ManualPaymentDto> page, IUserContactReader contacts,
+        CancellationToken ct)
+    {
+        var ids = page.Items.Where(x => x.VerifiedById is not null)
+            .Select(x => x.VerifiedById!.Value).Distinct().ToList();
+        if (ids.Count == 0) return page;
+        var found = await contacts.GetContactsAsync(ids, ct);
+        return page with
+        {
+            Items = page.Items.Select(row => row.VerifiedById is { } id
+                    && found.TryGetValue(id, out var contact)
+                ? row with { VerifiedByName = contact.DisplayName ?? contact.Email }
+                : row).ToList()
         };
     }
 

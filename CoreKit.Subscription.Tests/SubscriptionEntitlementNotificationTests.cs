@@ -189,7 +189,7 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "TXN-VERIFY-001", _time.Now.UtcDateTime, invoice.Total, "Paid", "verify-key"));
+            "BankTransfer", "TXN-VERIFY-001", _time.Now.UtcDateTime, invoice.Total, "Paid", "verify-key", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
         Assert.Equal(ManualPaymentStatus.PendingReview, submitted.Value!.Status);
         _notifier.Clear();
@@ -217,7 +217,7 @@ public sealed class SubscriptionEntitlementNotificationTests : IDisposable
         Assert.True(requested.IsSuccess);
         var invoice = (await _service.ListTenantInvoicesAsync(1, 10)).Items.Single();
         var submitted = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(invoice.Id,
-            "BankTransfer", "TXN-REJECT-001", _time.Now.UtcDateTime, invoice.Total, "Paid", "reject-verify-key"));
+            "BankTransfer", "TXN-REJECT-001", _time.Now.UtcDateTime, invoice.Total, "Paid", "reject-verify-key", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
         _notifier.Clear();
 

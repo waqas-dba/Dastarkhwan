@@ -230,6 +230,13 @@ public sealed class ManualPayment
     // tenant attached to this submission, shown to the platform operator in
     // the review queue. Null for operator-recorded cash and older rows.
     public string? ProofUrl { get; set; }
+    // Pay Bill (owner 2026-12-30): who sent the money, required on
+    // every tenant submission from now on. Nullable in storage:
+    // legacy rows and operator-recorded cash have no sender, and
+    // no value is ever invented for them. SenderMobile is stored
+    // normalized to E.164 (+92…) by the shared PhoneNumbers rule.
+    public string? SenderName { get; set; }
+    public string? SenderMobile { get; set; }
 }
 
 /// <summary>

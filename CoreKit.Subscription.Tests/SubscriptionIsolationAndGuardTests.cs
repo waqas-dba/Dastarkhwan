@@ -139,7 +139,7 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
         // The tenant submits the payment while its tenant context is resolved.
         _tenant.Id = tenantId;
         var submitted = await service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            invoice.Id, "BankTransfer", "REF-VERIFY-1", _time.Now.UtcDateTime, 1000m, null, "verify-key-1"));
+            invoice.Id, "BankTransfer", "REF-VERIFY-1", _time.Now.UtcDateTime, 1000m, null, "verify-key-1", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(submitted.IsSuccess);
         Assert.Equal(ManualPaymentStatus.PendingReview, submitted.Value!.Status);
 
@@ -182,7 +182,7 @@ public sealed class SubscriptionIsolationAndGuardTests : IDisposable
         Assert.Equal("subscription.forbidden", requestDenied.Failure!.Code);
 
         var submitDenied = await denying.SubmitPaymentAsync(new SubmitManualPaymentRequest(
-            Guid.NewGuid(), "BankTransfer", "REF-DENIED", _time.Now.UtcDateTime, 1000m, null, "denied-key"));
+            Guid.NewGuid(), "BankTransfer", "REF-DENIED", _time.Now.UtcDateTime, 1000m, null, "denied-key", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.False(submitDenied.IsSuccess);
         Assert.Equal("subscription.forbidden", submitDenied.Failure!.Code);
 

@@ -421,7 +421,12 @@ public sealed record OrderListQuery(OrderStatus? Status = null, OrderChannel? Ch
     PaymentStatus? PaymentStatus = null,
     // MVP-04: true = only the Needs-check queue (flagged, unreviewed,
     // non-terminal). Null/false = no suspicious filtering.
-    bool? NeedsCheck = null);
+    bool? NeedsCheck = null,
+    // ORD queue (2026-12-30): true = oldest first (CreatedAtUtc, Id
+    // ascending) so a work queue's first page holds the longest-waiting
+    // orders even past one page. Default false keeps the historical
+    // newest-first list for every other consumer.
+    bool OldestFirst = false);
 
 /// <summary>
 /// One kitchen-queue entry (design §10.4): item snapshots and the customer NAME
@@ -857,7 +862,12 @@ public sealed record OrderNotificationDto(Guid Id, OrderNotificationKind Kind, G
     // Table snapshot (2026-12-16), appended: dine-in table name.
     string? TableName = null,
     // MVP-15: branch label on inbox rows (composed at read time).
-    string? BranchName = null);
+    string? BranchName = null,
+    // ORD-UX-01 review: the order's CURRENT status, composed at read
+    // time (the notification facts above stay frozen snapshots). Lets
+    // the inbox say "still waiting" only while that is true. Null when
+    // the order row is gone (erasure) — never invented.
+    OrderStatus? OrderStatus = null);
 
 // ---------------------------------------------------------------------------
 // Dine-in table sessions (D-121, F5 — PRD §2.4/§6; amends D-004)

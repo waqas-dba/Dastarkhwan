@@ -1944,8 +1944,18 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct) is { } authorized)
             q = q.Where(x => authorized.Contains(x.BranchId));
         var totalCount = await q.CountAsync(ct);
-        var rows = await q
-            .OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
+        // OldestFirst is the work-queue read: the page itself must hold
+        // the longest-waiting orders (sorting a newest-first page in
+        // the client hides them past one page). (CreatedAtUtc, Id) is
+        // a stable total order both ways; the existing
+        // (TenantId, OrderStatus, CreatedAtUtc) / (TenantId, BranchId,
+        // CreatedAtUtc) indexes serve either direction, so no new
+        // index/migration. Permission, tenant filter and authorized-
+        // branch intersection above are unchanged by the sort.
+        var ordered = query.OldestFirst
+            ? q.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            : q.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id);
+        var rows = await ordered
             .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(x => new OrderSummaryDto(x.Id, x.OrderNumber, x.BranchId, x.Channel, x.OrderType,
                 x.OrderStatus, x.PaymentStatus, x.FulfillmentStatus, x.CustomerName,

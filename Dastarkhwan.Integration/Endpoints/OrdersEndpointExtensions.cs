@@ -30,12 +30,13 @@ public static class OrdersEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("orders.create").RequireRateLimiting("tenant.write");
         group.MapGet("/", async (int? page, int? pageSize, OrderStatus? status, OrderChannel? channel,
                 OrderType? orderType, Guid? branchId, DateTime? fromUtc, DateTime? toUtc, string? search,
-                PaymentStatus? paymentStatus, bool? needsCheck,
+                PaymentStatus? paymentStatus, bool? needsCheck, bool? oldestFirst,
                 IOrderService service, CancellationToken ct) =>
             Results.Ok(await service.ListOrdersAsync(
                 new OrderListQuery(Status: status, Channel: channel, OrderType: orderType, BranchId: branchId,
                     FromUtc: fromUtc, ToUtc: toUtc, Search: search, Page: page ?? 1, PageSize: pageSize ?? 20,
-                    PaymentStatus: paymentStatus, NeedsCheck: needsCheck), ct)))
+                    PaymentStatus: paymentStatus, NeedsCheck: needsCheck,
+                    OldestFirst: oldestFirst == true), ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view");
         group.MapGet("/summary", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
                 IOrderService service, CancellationToken ct) =>

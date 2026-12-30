@@ -53,6 +53,16 @@ public sealed partial class OrderService
         // Caller-relative read state (D-124, B-06): one extra query for
         // THIS caller's read rows over exactly the page's notifications.
         var reads = await CallerReadsAsync(rows.Select(x => x.Id).ToArray(), ct);
+        // Current order status per row (one bounded query over the
+        // page's orders, tenant-filtered like every read here) so an
+        // old unread "new order" alert never claims the order is still
+        // waiting after a colleague answered it.
+        var orderIds = rows.Select(x => x.OrderId).Distinct().ToArray();
+        var currentStatuses = orderIds.Length == 0
+            ? new Dictionary<Guid, OrderStatus>()
+            : await _db.Orders.AsNoTracking()
+                .Where(x => orderIds.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, x => x.OrderStatus, ct);
         var tableNames = await NotificationTableNamesAsync(rows, ct);
         // MVP-15: branch label per row — distinct branches on the page only.
         var branchNames = new Dictionary<Guid, string?>();
@@ -62,7 +72,8 @@ public sealed partial class OrderService
             rows.Select(row => ToNotificationDto(row, reads,
                 row.TableNameSnapshot
                 ?? (tableNames.TryGetValue(row.Id, out var name) ? name : null),
-                branchNames.GetValueOrDefault(row.BranchId))).ToArray(),
+                branchNames.GetValueOrDefault(row.BranchId),
+                currentStatuses.TryGetValue(row.OrderId, out var current) ? current : null)).ToArray(),
             page, pageSize, total);
     }
 
@@ -109,12 +120,16 @@ public sealed partial class OrderService
         // inbox precedent, now per user). An actorless system call has no
         // user to key a read to: it answers the notification as read
         // without persisting personal state.
+        var currentStatus = await _db.Orders.AsNoTracking()
+            .Where(x => x.Id == row.OrderId)
+            .Select(x => (OrderStatus?)x.OrderStatus)
+            .FirstOrDefaultAsync(ct);
         if (ActorId is not { } userId)
             return OrdersResult<OrderNotificationDto>.Success(
                 ToNotificationDto(row, new OrderNotificationRead
                 {
                     NotificationId = row.Id, UserId = Guid.Empty, ReadAtUtc = UtcNow,
-                }, await NotificationTableNameAsync(row, ct)));
+                }, await NotificationTableNameAsync(row, ct), orderStatus: currentStatus));
         var existing = await _db.OrderNotificationReads
             .FirstOrDefaultAsync(x => x.NotificationId == notificationId && x.UserId == userId, ct);
         if (existing is null)
@@ -141,7 +156,8 @@ public sealed partial class OrderService
             }
         }
         return OrdersResult<OrderNotificationDto>.Success(
-            ToNotificationDto(row, existing, await NotificationTableNameAsync(row, ct)));
+            ToNotificationDto(row, existing, await NotificationTableNameAsync(row, ct),
+                orderStatus: currentStatus));
     }
 
     public async Task<OrdersResult<int>> MarkAllOrderNotificationsReadAsync(
@@ -258,17 +274,18 @@ public sealed partial class OrderService
 
     private static OrderNotificationDto ToNotificationDto(
         OrderNotification row, IReadOnlyDictionary<Guid, OrderNotificationRead> callerReads,
-        string? tableName = null, string? branchName = null)
+        string? tableName = null, string? branchName = null, OrderStatus? orderStatus = null)
         => ToNotificationDto(row,
-            callerReads.TryGetValue(row.Id, out var read) ? read : null, tableName, branchName);
+            callerReads.TryGetValue(row.Id, out var read) ? read : null, tableName, branchName,
+            orderStatus);
 
     private static OrderNotificationDto ToNotificationDto(
         OrderNotification row, OrderNotificationRead? callerRead, string? tableName = null,
-        string? branchName = null)
+        string? branchName = null, OrderStatus? orderStatus = null)
         => new(row.Id, row.Kind, row.OrderId, row.OrderNumber, row.BranchId, row.Channel,
             row.OrderType, row.Total, row.Currency, row.CreatedAtUtc,
             callerRead is not null, callerRead?.ReadAtUtc, row.IsPossibleDuplicate,
-            tableName, branchName);
+            tableName, branchName, orderStatus);
 }
 
 /// <summary>Shared staging shape for order notifications. OrderService

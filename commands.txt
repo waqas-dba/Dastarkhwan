@@ -149,3 +149,75 @@ Do not include unrelated/pre-existing changes. Do not create/switch branches, pu
 - Treat any previously committed secrets as compromised and rotate per security follow-up guidance.
 
 Keep commands aligned with actual repository configuration; re-verify project paths, contexts, startup project, and database targets before execution.
+
+## 9. Database management script — scripts/db.ps1
+
+`scripts/db.ps1` is a PowerShell wrapper that applies pending EF Core migrations and runs the administrator bootstrap seeder across all twelve DbContexts in the load-bearing order (mirroring `scripts/migrate.sh` and `StartupComposition.ValidateDatabaseAsync` in Development).
+
+### Commands
+
+| Command | Description |
+|---|---|
+| `setup` | Apply pending migrations for all 12 contexts, then seed (opt-in), then report status. |
+| `migrate` | Apply pending migrations for all 12 contexts only (no seeding). |
+| `seed` | Execute idempotent administrator bootstrap via Dastarkhwan.Web startup (`ValidateDatabaseAsync` → `SeedInitialAdminAsync` → `BootstrapInitialPlatformAdminAsync`). Opt-in. |
+| `status` | Read-only migration status across all 12 contexts (no database changes). |
+
+### Required environment variables (PowerShell, placeholders only)
+
+```powershell
+$env:ConnectionStrings__Default = "Host=<DEV_HOST>;Port=5432;Database=<DEV_DB>;Username=<DEV_USER>;Password=$env:DB_PASSWORD"
+$env:ASPNETCORE_ENVIRONMENT = "Development"
+```
+
+For `seed`/`setup` (opt-in administrator bootstrap):
+
+```powershell
+$env:Identity__Seed__Enabled = 'true'
+$env:Identity__Seed__AdminEmail = '<ADMIN_EMAIL>'
+$env:Identity__Seed__AdminPassword = '<ADMIN_PASSWORD>'
+$env:Identity__Seed__AdminMobile = '<ADMIN_MOBILE>'
+# Optional:
+$env:Identity__Seed__MustChangePassword = 'false'
+$env:Identity__Seed__AdminDisplayName = '<DISPLAY_NAME>'
+# When Identity:PlatformTotp:RequireMfa is on:
+$env:Identity__Seed__MfaEnrollmentToken = '<MFA_TOKEN>'
+```
+
+Verify presence only (never print values):
+
+```powershell
+"Default: " + [bool]$env:ConnectionStrings__Default
+"Seed enabled: " + ($env:Identity__Seed__Enabled -eq 'true')
+```
+
+### Examples
+
+```powershell
+# Read-only status check
+./scripts/db.ps1 status
+
+# Apply pending migrations only
+./scripts/db.ps1 migrate
+
+# Seed (opt-in) only — migrations must already be applied
+$env:Identity__Seed__Enabled = 'true'
+./scripts/db.ps1 seed
+
+# Full setup: migrate + seed + verify status
+$env:Identity__Seed__Enabled = 'true'
+./scripts/db.ps1 setup
+
+# Setup without seeding
+./scripts/db.ps1 setup -NoSeed
+```
+
+### Safety
+
+- Requires `ConnectionStrings__Default` (positively identified dev database).
+- Requires `ASPNETCORE_ENVIRONMENT=Development` — production migrations are blocked.
+- Checks PostgreSQL connectivity before any operation.
+- Never drops, resets, or recreates the database; never prints connection strings or passwords.
+- Stops on the first error, naming the failing module, and exits non-zero.
+- Administrator bootstrap is opt-in via `Identity__Seed__Enabled=true`; MFA/password requirements are respected.
+- Idempotent: existing platform-administrator rows are left unchanged; a pre-existing account with the seed email aborts loudly (no hijack).

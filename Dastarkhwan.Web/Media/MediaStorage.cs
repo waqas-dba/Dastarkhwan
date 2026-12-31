@@ -277,20 +277,44 @@ public sealed class LocalFileStorage : IFileStorage
                 var name = Path.GetFileName(file);
                 if (name.EndsWith(".purpose", StringComparison.Ordinal)
                     || name.StartsWith(".tmp-", StringComparison.Ordinal)) continue;
-                var info = new FileInfo(file);
-                if (MediaImageVariants.TryParseVariant(name, out var stem, out _))
+                long length;
+                DateTime modified;
+                try
                 {
-                    variants[name] = (stem, info.Length, info.LastWriteTimeUtc);
+                    var info = new FileInfo(file);
+                    length = info.Length;
+                    modified = info.LastWriteTimeUtc;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // Vanished/unreadable mid-scan (a concurrent
+                    // delete): skip that file, never fail the whole
+                    // library over one racing removal.
                     continue;
                 }
-                originals[name] = (info.Length, info.LastWriteTimeUtc);
+                if (MediaImageVariants.TryParseVariant(name, out var stem, out _))
+                {
+                    variants[name] = (stem, length, modified);
+                    continue;
+                }
+                originals[name] = (length, modified);
+            }
+            // A dotless or leading-dot stray file in the scope (media
+            // review: list answered 500) has no extension to strip —
+            // its stem is its whole name. It lists as an unknown-type
+            // original (the client drops non-media shapes) instead of
+            // crashing the library for every real picture.
+            static string StemOf(string name)
+            {
+                var dot = name.LastIndexOf('.');
+                return dot > 0 ? name[..dot] : name;
             }
             var originalStems = originals.Keys
-                .Select(n => n[..n.LastIndexOf('.')]).ToHashSet(StringComparer.Ordinal);
+                .Select(StemOf).ToHashSet(StringComparer.Ordinal);
             var result = new List<MediaStoredFile>();
             foreach (var (name, (size, modified)) in originals)
             {
-                var stem = name[..name.LastIndexOf('.')];
+                var stem = StemOf(name);
                 var purpose = await ReadPurposeAsync($"{tenantScope}/{name}", ct);
                 result.Add(new MediaStoredFile(name,
                     size + variants.Values.Where(v => v.Stem == stem).Sum(v => v.Size), purpose,

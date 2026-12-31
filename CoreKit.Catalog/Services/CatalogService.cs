@@ -579,6 +579,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         Scope scope, CreateCatalogProductRequest request, CancellationToken ct)
     {
         if (request is null) return Fail<CatalogProductDto>("catalog.validation", "Product details are required.");
+        await using var mediaLock = await AcquireMediaLockAsync(request.ImageUrl, scope.TenantId, ct);
         // Shape validation (FluentValidation Stage 4) at the position the former
         // ValidateProduct call ran: CreateCatalogProductRequestValidator
         // delegates to that same lifted helper, so checks and messages are unchanged.
@@ -743,6 +744,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         Scope scope, Guid productId, UpdateCatalogProductRequest request, CancellationToken ct)
     {
         if (request is null) return Fail<CatalogProductDto>("catalog.validation", "Product details are required.");
+        await using var mediaLock = await AcquireMediaLockAsync(request.ImageUrl, scope.TenantId, ct);
         var row = await ProductRowAsync(scope, productId, ct);
         if (row is null) return Fail<CatalogProductDto>("catalog.not_found", "Product was not found.", 404);
         // Shape validation (FluentValidation Stage 4) at the position the former
@@ -1375,6 +1377,39 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     /// file can never become a food photo. External https stays
     /// allowed (import/legacy); blank is fine. No verifier registered
     /// (hand-built tests) = shape check stands alone.</summary>
+    /// <summary>Assign/delete race lock (media review): a catalog
+    /// write that references a stored picture holds the per-tenant
+    /// media lock from the existence/purpose check through its save;
+    /// the host delete path holds the same lock from reference scan
+    /// through removal. No verifier (hand-built tests) or no
+    /// own-media picture = no-op. Callers must not nest it (import
+    /// confirm relies on the create/update core re-checking under
+    /// the lock per product instead of holding it across the whole
+    /// confirm).</summary>
+    internal async Task<IAsyncDisposable> AcquireMediaLockAsync(
+        string? imageUrl, Guid tenantId, CancellationToken ct)
+    {
+        var clean = CleanText(imageUrl);
+        if (_mediaVerifier is null || clean is null
+            || !clean.StartsWith("/media/files/", StringComparison.Ordinal))
+            return NoOpAsyncDisposable.Instance;
+        return await _mediaVerifier.AcquireMediaAssignmentLockAsync(tenantId, ct);
+    }
+
+    /// <summary>Unconditional form for writes that freeze whatever
+    /// pictures the draft currently references (menu publish).</summary>
+    internal async Task<IAsyncDisposable> AcquireMediaLockAsync(
+        Guid tenantId, CancellationToken ct)
+        => _mediaVerifier is null
+            ? NoOpAsyncDisposable.Instance
+            : await _mediaVerifier.AcquireMediaAssignmentLockAsync(tenantId, ct);
+
+    private sealed class NoOpAsyncDisposable : IAsyncDisposable
+    {
+        public static readonly NoOpAsyncDisposable Instance = new();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     internal async Task<bool> IsStoredPublicPictureAsync(
         string? imageUrl, Guid tenantId, CancellationToken ct)
     {
@@ -1387,17 +1422,74 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     }
 
     /// <summary>ICatalogMediaReferences: every product/deal picture
-    /// reference of this tenant, plain-labelled for the library.</summary>
+    /// reference of this tenant, plain-labelled for the library —
+    /// INCLUDING pictures referenced only inside the LIVE published
+    /// menu snapshot (media review): the draft product may already
+    /// point at a new picture (or be deleted) while customers still
+    /// see the frozen snapshot, so deleting that file would break
+    /// the live menu. Only the snapshot each menu currently points
+    /// at counts; superseded snapshots serve nobody. Staged import
+    /// rows count too — deleting their picture would strand the
+    /// review the merchant is mid-way through (confirm re-checks
+    /// under the media lock, so this is protection, not the only
+    /// guard). An unreadable live snapshot fails the scan (the
+    /// caller answers 503 and keeps the file) rather than guessing
+    /// it references nothing.</summary>
     public async Task<IReadOnlyList<CatalogMediaReference>> ListCatalogMediaReferencesAsync(
         Guid tenantId, CancellationToken ct = default)
     {
         using var _ = _rls?.EnterSystem();
+        var references = new List<CatalogMediaReference>();
         var rows = await _db.Products.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.ImageUrl != null && x.ImageUrl != "")
             .Select(x => new { x.Name, x.ImageUrl, x.IsDeal })
             .ToListAsync(ct);
-        return rows.Select(x => new CatalogMediaReference(x.ImageUrl!,
-            x.IsDeal ? $"Deal: {x.Name}" : $"Food: {x.Name}")).ToArray();
+        references.AddRange(rows.Select(x => new CatalogMediaReference(x.ImageUrl!,
+            x.IsDeal ? $"Deal: {x.Name}" : $"Food: {x.Name}")));
+
+        var liveSnapshotIds = await _db.Menus.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.PublishedSnapshotId != null)
+            .Select(x => x.PublishedSnapshotId!.Value)
+            .Distinct()
+            .ToListAsync(ct);
+        if (liveSnapshotIds.Count > 0)
+        {
+            var snapshots = await _db.PublishedMenus.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.TenantId == tenantId && liveSnapshotIds.Contains(x.Id))
+                .Select(x => x.Content)
+                .ToListAsync(ct);
+            // A menu pointing at a missing/foreign snapshot row is
+            // unknown reference state, not "no references".
+            if (snapshots.Count != liveSnapshotIds.Count)
+                throw new InvalidOperationException(
+                    "A live menu snapshot could not be read for the media reference scan.");
+            foreach (var json in snapshots)
+            {
+                var content = CatalogPublishedContentSerializer.Deserialize(json)
+                    ?? throw new InvalidOperationException(
+                        "A live menu snapshot could not be read for the media reference scan.");
+                var items = content.Sections.SelectMany(s => s.Items)
+                    .Concat(content.UnsectionedItems);
+                foreach (var item in items)
+                {
+                    if (!string.IsNullOrWhiteSpace(item.ImageUrl))
+                        references.Add(new CatalogMediaReference(item.ImageUrl,
+                            item.IsDeal
+                                ? $"Live menu deal: {item.Name}"
+                                : $"Live menu food: {item.Name}"));
+                }
+            }
+        }
+
+        var staged = await _db.ImportRows.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.ImageUrl != null && x.ImageUrl != ""
+                && x.Session.TenantId == tenantId
+                && x.Session.Status == CatalogImportStatus.Staged)
+            .Select(x => new { x.ProductName, x.ImageUrl })
+            .ToListAsync(ct);
+        references.AddRange(staged.Select(x => new CatalogMediaReference(x.ImageUrl!,
+            $"Import being reviewed: {x.ProductName}")));
+        return references;
     }
 
     // A product image is either an absolute http/https URL or one of this

@@ -37,6 +37,10 @@ public sealed partial class CatalogService
         var (failure, scope) = await ResolveScopeAsync<CatalogProductDetailDto>(
             CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
+        // Assign/delete race lock: the copy inherits the source
+        // picture URL, so source read + copy save hold the media
+        // lock the delete scan runs under.
+        await using var mediaLock = await AcquireMediaLockAsync(scope!.TenantId, ct);
         var source = await ProductRowAsync(scope!, productId, ct);
         if (source is null)
             return Fail<CatalogProductDetailDto>("catalog.not_found", "Product was not found.", 404);

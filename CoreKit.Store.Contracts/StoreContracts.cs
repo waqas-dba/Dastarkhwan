@@ -1533,6 +1533,26 @@ public interface IMediaReferenceVerifier
 {
     Task<bool> IsStoredMediaAsync(Guid tenantId, string mediaUrl,
         IReadOnlyCollection<string> allowedPurposes, CancellationToken ct = default);
+
+    /// <summary>Assign/delete race lock (media review fix): a write
+    /// that REFERENCES a stored file (product/branding picture,
+    /// publish snapshot) holds this per-tenant lock from its
+    /// existence/purpose check through its save, and the host delete
+    /// path holds the same lock from its reference scan through the
+    /// file removal — so a delete can never slip between check and
+    /// save (dangling reference) nor an assignment between scan and
+    /// removal. In-process only, matching the single-VPS deployment
+    /// and the upload quota lock. Default: no-op (test doubles with
+    /// no file storage to race).</summary>
+    Task<IAsyncDisposable> AcquireMediaAssignmentLockAsync(Guid tenantId,
+        CancellationToken ct = default)
+        => Task.FromResult<IAsyncDisposable>(NoOpMediaLock.Instance);
+
+    private sealed class NoOpMediaLock : IAsyncDisposable
+    {
+        public static readonly NoOpMediaLock Instance = new();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
 }
 
 /// <summary>The lifecycle of one custom domain (A5b): Pending (registered,

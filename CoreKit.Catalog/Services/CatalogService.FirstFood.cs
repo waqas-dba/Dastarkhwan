@@ -32,6 +32,7 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<CatalogFirstFoodDto>("catalog.validation", "Food details are required.");
+        await using var mediaLock = await AcquireMediaLockAsync(request.ImageUrl, scope!.TenantId, ct);
 
         var key = CleanText(request.IdempotencyKey);
         // OB-09: collect every field problem in one answer; detail

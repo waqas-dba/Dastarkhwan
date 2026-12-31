@@ -100,6 +100,10 @@ public sealed class SweepOneSourcePinTests
         Assert.DoesNotContain("HasPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
         Assert.DoesNotContain("HasFreshPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
         Assert.Contains("HasPlatformPermissionAsync(\"platform.subscriptions.manage\"", source, StringComparison.Ordinal);
+        // Media review: upload + import-url + library list (expensive
+        // reference scan) + delete all carry the tenant.write rate
+        // limit; none of the four may silently lose it.
+        Assert.Equal(4, Count(source, "RequireRateLimiting(\"tenant.write\")"));
     }
 
     [Fact]

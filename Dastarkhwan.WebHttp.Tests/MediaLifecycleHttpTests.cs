@@ -2,6 +2,9 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using CoreKit.Catalog.Contracts;
+using CoreKit.Catalog.Domain;
+using CoreKit.Catalog.Persistence;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Domain;
 using CoreKit.Store.Persistence;
@@ -9,6 +12,8 @@ using CoreKit.Subscription.Contracts;
 using CoreKit.Subscription.Domain;
 using CoreKit.Subscription.Persistence;
 using Dastarkhwan.Web.Email;
+using Dastarkhwan.Web.Media;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using SkiaSharp;
 using Xunit;
@@ -139,17 +144,76 @@ public sealed class MediaLifecycleHttpTests
         (status, _) = await SendAsync(host, HttpMethod.Get, proofUrl, ownerToken);
         Assert.Equal(HttpStatusCode.NotFound, status);
 
-        // Unused menu picture deletes and leaves the library.
+        // Snapshot-only reference (media review): a picture no draft
+        // product references but the LIVE published snapshot freezes
+        // is still used — list names it and delete refuses 409.
         (status, body) = await UploadAsync(host, ownerToken, Png(64, 48), "extra.png", "menu-item");
         Assert.Equal(HttpStatusCode.OK, status);
         string extraUrl;
         using (var doc = JsonDocument.Parse(body))
             extraUrl = doc.RootElement.GetProperty("url").GetString()!;
-        (status, _) = await SendAsync(host, HttpMethod.Delete, extraUrl, ownerToken);
+        var snapshotMenuId = await SeedLiveSnapshotAsync(host, tenantId, storeId, extraUrl);
+        item = await ListItemAsync(host, ownerToken, extraUrl);
+        Assert.Contains(item.GetProperty("usedWhere").EnumerateArray(),
+            w => w.GetString() == "Live menu food: Snapshot Burger");
+        (status, body) = await SendAsync(host, HttpMethod.Delete, extraUrl, ownerToken);
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Contains("Live menu food: Snapshot Burger", body, StringComparison.Ordinal);
+        using (var anon = await host.Client.GetAsync(extraUrl))
+            Assert.Equal(HttpStatusCode.OK, anon.StatusCode);
+
+        // Pagination: bounded page, honest total, take clamped.
+        var page = await GetJsonAsync(host, "/media/list?skip=0&take=1", ownerToken);
+        Assert.Equal(1, page.RootElement.GetProperty("items").GetArrayLength());
+        Assert.True(page.RootElement.GetProperty("totalCount").GetInt32() >= 2);
+        page = await GetJsonAsync(host, "/media/list?take=9999", ownerToken);
+        Assert.Equal(200, page.RootElement.GetProperty("take").GetInt32());
+
+        // Unpublish (pointer cleared): the snapshot no longer serves
+        // anyone, so the now-unused picture deletes and leaves the
+        // library.
+        await ClearLiveSnapshotAsync(host, snapshotMenuId);
+        // Assign/delete race lock: while a referencing write holds
+        // the per-tenant media lock, delete waits instead of
+        // scanning past a half-saved assignment.
+        var verifier = host.Services.GetRequiredService<IMediaReferenceVerifier>();
+        var heldLock = await verifier.AcquireMediaAssignmentLockAsync(tenantId);
+        var deleteTask = SendAsync(host, HttpMethod.Delete, extraUrl, ownerToken);
+        await Task.Delay(500);
+        Assert.False(deleteTask.IsCompleted,
+            "delete completed while the media assignment lock was held");
+        await heldLock.DisposeAsync();
+        (status, _) = await deleteTask;
         Assert.Equal(HttpStatusCode.NoContent, status);
         var list = await GetJsonAsync(host, "/media/list", ownerToken);
         Assert.DoesNotContain(list.RootElement.GetProperty("items").EnumerateArray(),
             i => i.GetProperty("url").GetString() == extraUrl);
+
+        // Legacy coherence + dotless stray (media review): files
+        // seeded with NO purpose sidecar. A legacy PDF lists as the
+        // payment proof it can only be; a legacy image lists with
+        // unknown purpose and cannot be assigned as a new food
+        // photo; a dotless stray file must not 500 the library.
+        var storage = host.Services.GetRequiredService<IFileStorage>();
+        var scope = tenantId.ToString("N");
+        var legacyPdfName = $"{Guid.NewGuid():N}.pdf";
+        await storage.SaveAsync($"{scope}/{legacyPdfName}",
+            "%PDF-1.4 legacy receipt"u8.ToArray());
+        var legacyPdfUrl = $"/media/files/{scope}/{legacyPdfName}";
+        item = await ListItemAsync(host, ownerToken, legacyPdfUrl);
+        Assert.Equal("payment-proof", item.GetProperty("purpose").GetString());
+        var legacyPngName = $"{Guid.NewGuid():N}.png";
+        await storage.SaveAsync($"{scope}/{legacyPngName}", Png(32, 24));
+        var legacyPngUrl = $"/media/files/{scope}/{legacyPngName}";
+        item = await ListItemAsync(host, ownerToken, legacyPngUrl);
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("purpose").ValueKind);
+        (status, body) = await SendAsync(host, HttpMethod.Post, "/catalog/products", ownerToken,
+            new { name = "Legacy Burger", basePrice = 100m, imageUrl = legacyPngUrl });
+        Assert.True(status is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity,
+            $"product with legacy image returned {(int)status}: {body}");
+        await storage.SaveAsync($"{scope}/dotless-stray", new byte[] { 1, 2, 3 });
+        (status, _) = await SendAsync(host, HttpMethod.Get, "/media/list", ownerToken);
+        Assert.Equal(HttpStatusCode.OK, status);
 
         // Foreign scope delete is the identical 404; a cashier with no
         // media permission cannot delete the used dish picture either.
@@ -169,6 +233,59 @@ public sealed class MediaLifecycleHttpTests
             .Concat(new byte[64]).ToArray();
         (status, body) = await UploadAsync(host, ownerToken, truncated, "broken.png", "menu-item");
         Assert.Equal(HttpStatusCode.BadRequest, status);
+    }
+
+    private static async Task<Guid> SeedLiveSnapshotAsync(
+        WebHttpHost host, Guid tenantId, Guid storeId, string imageUrl)
+    {
+        using var scope = host.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
+        var now = DateTime.UtcNow;
+        var menuId = Guid.NewGuid();
+        var content = new CatalogPublishedContent(
+            SourceDraftVersion: 1,
+            Sections: Array.Empty<CatalogPublishedSection>(),
+            UnsectionedItems: new[]
+            {
+                new CatalogPublishedItem(
+                    MenuItemId: Guid.NewGuid(), ProductId: Guid.NewGuid(),
+                    Name: "Snapshot Burger", Description: null, ImageUrl: imageUrl,
+                    ItemPrice: 500m, ProductBasePrice: null, Currency: "PKR",
+                    IsAvailable: true, DineIn: true, Takeaway: true,
+                    WhatsAppOrdering: true, Delivery: true,
+                    Variants: Array.Empty<CatalogPublishedVariant>(),
+                    ModifierGroups: Array.Empty<CatalogPublishedModifierGroup>(),
+                    BranchOverrides: Array.Empty<CatalogPublishedBranchOverride>())
+            },
+            BranchIds: Array.Empty<Guid>());
+        var snapshot = new CatalogPublishedMenu
+        {
+            Id = Guid.NewGuid(), TenantId = tenantId, StoreId = storeId,
+            MenuId = menuId, PublishedVersion = 1, SourceDraftVersion = 1,
+            Content = CatalogPublishedContentSerializer.Serialize(content),
+            PublishedAtUtc = now
+        };
+        db.Menus.Add(new CatalogMenu
+        {
+            Id = menuId, TenantId = tenantId, StoreId = storeId,
+            Name = "Snapshot Menu", IsDefault = false,
+            Status = CatalogMenuStatus.Draft, Version = 1,
+            PublishedSnapshotId = snapshot.Id, PublishedVersion = 1,
+            PublishedAtUtc = now, CreatedAtUtc = now
+        });
+        db.PublishedMenus.Add(snapshot);
+        await db.SaveChangesAsync();
+        return menuId;
+    }
+
+    private static async Task ClearLiveSnapshotAsync(WebHttpHost host, Guid menuId)
+    {
+        using var scope = host.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<CatalogDbContext>();
+        var menu = await db.Menus.IgnoreQueryFilters()
+            .FirstAsync(x => x.Id == menuId);
+        menu.PublishedSnapshotId = null;
+        await db.SaveChangesAsync();
     }
 
     private static byte[] Png(int width, int height)

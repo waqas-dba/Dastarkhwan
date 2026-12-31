@@ -1505,6 +1505,34 @@ public interface IStoreBrandingMediaReferences
     /// <summary>Clears logo/cover references to this exact media URL
     /// (audited); true when something was cleared. Idempotent.</summary>
     Task<bool> ClearBrandingMediaReferenceAsync(Guid tenantId, string mediaUrl, CancellationToken ct = default);
+
+    /// <summary>Media lifecycle: every branding reference (logo/cover)
+    /// with its plain where-used label, for the photo library and the
+    /// delete guard. Default empty for test doubles.</summary>
+    Task<IReadOnlyList<MediaReference>> ListBrandingMediaReferencesAsync(
+        Guid tenantId, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<MediaReference>>(Array.Empty<MediaReference>());
+}
+
+/// <summary>One stored-media reference: the exact media URL and a
+/// plain where-used label ("Shop logo", "Food: Zinger Burger").</summary>
+public sealed record MediaReference(string MediaUrl, string UsedWhere);
+
+/// <summary>
+/// Media lifecycle reference-write verifier: proves a media URL being
+/// SAVED as a product/branding picture is a real stored upload in the
+/// tenant's own scope whose purpose is one of the allowed public
+/// purposes — shape alone cannot prove existence, and a payment-proof
+/// file must never become a public picture. Implemented by the Web
+/// host over its media storage (file storage is host infrastructure).
+/// When no implementation is registered (hand-built instances, tests)
+/// the shape check stands alone; production composition always
+/// registers one. Cannot answer = false (fail closed).
+/// </summary>
+public interface IMediaReferenceVerifier
+{
+    Task<bool> IsStoredMediaAsync(Guid tenantId, string mediaUrl,
+        IReadOnlyCollection<string> allowedPurposes, CancellationToken ct = default);
 }
 
 /// <summary>The lifecycle of one custom domain (A5b): Pending (registered,

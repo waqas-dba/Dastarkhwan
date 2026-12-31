@@ -230,7 +230,7 @@ public sealed class RemoteImageFetcher
                         "That link is not a JPG, PNG or WebP picture. Paste a link to the picture itself, not a web page.");
                 if (response.Content.Headers.ContentLength is { } declared && declared > maxBytes)
                     return RemoteImageResult.Fail("media.file_too_large",
-                        "That picture is too big. Please use one smaller than 5 MB.",
+                        $"That picture is too big. Please use one smaller than {Math.Max(1, maxBytes / (1024 * 1024))} MB.",
                         StatusCodes.Status413PayloadTooLarge);
 
                 await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
@@ -242,7 +242,7 @@ public sealed class RemoteImageFetcher
                     buffer.Write(chunk, 0, read);
                     if (buffer.Length > maxBytes)
                         return RemoteImageResult.Fail("media.file_too_large",
-                            "That picture is too big. Please use one smaller than 5 MB.",
+                            $"That picture is too big. Please use one smaller than {Math.Max(1, maxBytes / (1024 * 1024))} MB.",
                             StatusCodes.Status413PayloadTooLarge);
                 }
                 if (buffer.Length == 0)

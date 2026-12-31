@@ -439,6 +439,19 @@ public sealed class CatalogResult<T>
         => new(default, new CatalogFailure(code, message, httpStatus, Problems: problems));
 }
 
+/// <summary>Media lifecycle: catalog's stored-media references
+/// (product/deal pictures) with plain where-used labels, for the
+/// host photo library and delete guard. Trusted server callers only;
+/// tenant id from the resolved tenant context.</summary>
+public interface ICatalogMediaReferences
+{
+    Task<IReadOnlyList<CatalogMediaReference>> ListCatalogMediaReferencesAsync(
+        Guid tenantId, CancellationToken ct = default);
+}
+
+/// <summary>One catalog media reference: exact URL + where-used label.</summary>
+public sealed record CatalogMediaReference(string MediaUrl, string UsedWhere);
+
 /// <summary>
 /// Tenant-facing Catalog operations (spec §12). Tenant identity is derived from
 /// trusted context, never from the request: every method acts on the catalog of

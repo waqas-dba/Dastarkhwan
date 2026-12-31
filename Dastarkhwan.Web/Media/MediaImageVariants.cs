@@ -52,6 +52,30 @@ public static class MediaImageVariants
         return Guid.TryParseExact(stem, "N", out _);
     }
 
+    /// <summary>Media lifecycle: the ORIGINAL must actually decode
+    /// within dimension/pixel caps — magic bytes alone let a truncated
+    /// or decompression-bomb image be stored and served forever.
+    /// Header caps are checked before the full decode.</summary>
+    public static bool IsDecodableWithinCaps(byte[] content)
+    {
+        try
+        {
+            using var codec = SKCodec.Create(new MemoryStream(content));
+            if (codec is null) return false;
+            var info = codec.Info;
+            if (info.Width <= 0 || info.Height <= 0
+                || info.Width > MaxDimension || info.Height > MaxDimension
+                || (long)info.Width * info.Height > MaxPixels)
+                return false;
+            using var bitmap = SKBitmap.Decode(codec);
+            return bitmap is not null && bitmap.Width == info.Width && bitmap.Height == info.Height;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Generates the WebP variants for one uploaded image.
     /// Returns (width, bytes) pairs for every width below the original
     /// width; empty when the image is small, undecodable, or over the

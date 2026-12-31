@@ -72,6 +72,7 @@ public static class CatalogServiceCollectionExtensions
         services.AddScoped<ICatalogMenuSummaryReader>(sp => sp.GetRequiredService<CatalogService>());
         // OB-08: idempotent first-food composite, same scoped service.
         services.AddScoped<ICatalogFirstFoodService>(sp => sp.GetRequiredService<CatalogService>());
+        services.AddScoped<ICatalogMediaReferences>(sp => sp.GetRequiredService<CatalogService>());
         // Phase 4 resolver surface: the anonymous published menu and the Order
         // module's validation contract — one scoped resolver behind both
         // interfaces, registered under its own interfaces like Store's

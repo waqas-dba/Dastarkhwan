@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using CoreKit.Access.Contracts;
+using CoreKit.Catalog.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
@@ -37,24 +38,27 @@ namespace Dastarkhwan.Web.Media;
 /// (GUID + known extension) before any path is built, so traversal is
 /// impossible by construction.
 ///
-/// DELETE /media/files/{tenantScope}/{fileName} (D-146B) — removes an
-/// uploaded file so abandoned/replaced uploads stop orphaning forever.
-/// Tenant-scoped by construction: the scope in the path must be the
-/// caller's OWN resolved tenant (anything else is the same plain 404 as a
-/// missing file — no cross-tenant existence oracle), and permission-gated
-/// on a fresh store.manage OR catalog.manage check (the two surfaces whose
-/// writes reference uploaded images; payment proofs are deleted by the
-/// same gate — a proof is tenant data its managers own). Idempotent:
-/// deleting an already-gone file answers 204 like a successful delete.
-/// There is deliberately NO automatic cleanup of replaced branding/product
-/// images: the platform keeps no reference count, and one uploaded file
-/// may legitimately be referenced from several places (logo and cover,
-/// several products) — deleting on replace could break a live reference.
-/// Explicit delete is the safe cleanup path. Phase 0 (2026-12-21):
-/// deleting the file that is the shop's live logo/cover clears that
-/// reference in the same act (store.manage required for that leg), so
-/// the storefront never dangles a deleted picture; if the reference
-/// cannot be cleared the file is kept and the refusal is plain.
+/// GET /media/list (media lifecycle) — the caller's OWN tenant files
+/// with purpose, size (variants folded in) and where each is used
+/// (branding / catalog product+deal / payment-proof reference scan),
+/// purpose-scoped by the caller's manage permissions, so unused
+/// uploads are discoverable instead of orphaning against quota.
+/// Unknown storage/reference state answers 503, never a guessed list.
+///
+/// DELETE /media/files/{tenantScope}/{fileName} (D-146B, media
+/// lifecycle) — removes an UNUSED uploaded file. Tenant-scoped by
+/// construction: the scope in the path must be the caller's OWN
+/// resolved tenant (anything else is the same plain 404 as a missing
+/// file — no cross-tenant existence oracle). Permission is
+/// purpose-scoped and fresh: store.manage deletes logo/cover,
+/// catalog.manage menu pictures, subscription.payments.submit
+/// proofs; legacy unknown-purpose files delete under store/catalog.
+/// A file still referenced as logo/cover, a food/deal photo, or a
+/// payment receipt is refused 409 naming where it is used — remove
+/// it there first; a failed reference scan keeps the file (503).
+/// There is deliberately NO automatic cleanup on replace: one file
+/// may legitimately be referenced from several places, and explicit
+/// delete of an unused file is the safe cleanup path.
 /// </summary>
 public static class MediaEndpoints
 {
@@ -92,6 +96,7 @@ public static class MediaEndpoints
         // Subscription's submit path (stored file + payment-proof
         // purpose sidecar, own tenant scope).
         services.AddSingleton<IPaymentProofVerifier, MediaPaymentProofVerifier>();
+        services.AddSingleton<IMediaReferenceVerifier, MediaReferenceVerifier>();
         // Phase 2 Lane C: prove the media root is writable at startup.
         // A volume mounted with the wrong ownership otherwise fails only
         // on the first customer upload, long after the deploy looked green.
@@ -223,6 +228,72 @@ public static class MediaEndpoints
             return Results.Ok(new { usageBytes = usage.Value, quotaBytes = options.Value.TenantQuotaBytes });
         }).RequireAuthorization().RequireTenant();
 
+        // Media lifecycle: the shop's photo library — every stored
+        // file of the caller's OWN tenant with purpose, size and
+        // where it is used (reference scan: branding, catalog
+        // products/deals, payment proofs), so orphans are
+        // discoverable and deletable instead of eating quota
+        // invisibly. Purpose-scoped visibility: a caller sees only
+        // the kinds they may manage (proofs never list for
+        // catalog/store-only staff; legacy unknown-purpose files list
+        // for store/catalog managers for cleanup).
+        app.MapGet("/media/list", async (IFileStorage storage, ICurrentTenant tenant,
+            IBranchAccessGuard permissions, IOptions<MediaOptions> options,
+            IStoreBrandingMediaReferences branding, ICatalogMediaReferences catalog,
+            IPaymentProofReferenceReader proofReferences, CancellationToken ct) =>
+        {
+            var canStore = await permissions.HasTenantPermissionAsync("store.manage", fresh: false, ct);
+            var canCatalog = await permissions.HasTenantPermissionAsync("catalog.manage", fresh: false, ct);
+            var canProof = await permissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: false, ct)
+                || await permissions.HasTenantPermissionAsync("subscription.view", fresh: false, ct);
+            if (!canStore && !canCatalog && !canProof) return Results.Forbid();
+            var scope = tenant.RequiredId.ToString("N");
+            var files = await storage.ListTenantFilesAsync(scope, ct);
+            var usage = await storage.GetTenantUsageBytesAsync(scope, ct);
+            if (files is null || usage is null)
+                return Problem("media.usage_unknown",
+                    "Your saved photos could not be loaded just now. Please try again in a moment.",
+                    StatusCodes.Status503ServiceUnavailable);
+            Dictionary<string, List<string>> usedWhere;
+            try
+            {
+                usedWhere = await ScanReferencesAsync(tenant.RequiredId, branding, catalog, proofReferences, ct);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                return Problem("media.usage_unknown",
+                    "Your saved photos could not be checked just now. Please try again in a moment.",
+                    StatusCodes.Status503ServiceUnavailable);
+            }
+            bool Visible(string? purpose) => purpose switch
+            {
+                MediaFileValidator.PurposeStoreLogo or MediaFileValidator.PurposeStoreCover => canStore,
+                MediaFileValidator.PurposeMenuItem => canCatalog,
+                MediaFileValidator.PurposePaymentProof => canProof,
+                _ => canStore || canCatalog,
+            };
+            var items = files.Where(f => Visible(f.Purpose)).Select(f =>
+            {
+                var url = $"/media/files/{scope}/{f.FileName}";
+                return new
+                {
+                    url,
+                    fileName = f.FileName,
+                    purpose = f.Purpose,
+                    sizeBytes = f.SizeBytes,
+                    contentType = f.ContentType,
+                    uploadedAtUtc = f.ModifiedAtUtc,
+                    usedWhere = usedWhere.GetValueOrDefault(url) ?? new List<string>(),
+                };
+            }).ToArray();
+            return Results.Ok(new
+            {
+                items,
+                usageBytes = usage.Value,
+                quotaBytes = options.Value.TenantQuotaBytes,
+            });
+        }).RequireAuthorization().RequireTenant();
+
         app.MapGet("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
             HttpContext http, IFileStorage storage, ICurrentTenant tenant,
             IPermissionChecker permissions, IBranchAccessGuard tenantPermissions,
@@ -266,11 +337,16 @@ public static class MediaEndpoints
                     || fileName.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
                 var ownTenant = tenant.IsResolved
                     && string.Equals(tenantScope, tenant.Id?.ToString("N"), StringComparison.Ordinal);
+                // Purpose-scoped read: a payment proof is billing
+                // data — catalog/store picture managers do NOT read
+                // it. Legacy unknown-purpose files keep the wider
+                // own-tenant read (they may be old branding), minus
+                // catalog.manage.
                 var allowed = ownTenant
                     ? await tenantPermissions.HasTenantPermissionAsync("subscription.view", fresh: false, ct)
                         || await tenantPermissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: false, ct)
-                        || await tenantPermissions.HasTenantPermissionAsync("store.manage", fresh: false, ct)
-                        || await tenantPermissions.HasTenantPermissionAsync("catalog.manage", fresh: false, ct)
+                        || (!isProof && purpose is null
+                            && await tenantPermissions.HasTenantPermissionAsync("store.manage", fresh: false, ct))
                     : await permissions.HasPlatformPermissionAsync("platform.subscriptions.manage", ct);
                 if (!allowed) return Results.NotFound();
                 var proof = await storage.ReadAsync(key, ct);
@@ -285,66 +361,64 @@ public static class MediaEndpoints
             if (found is null) return Results.NotFound();
             http.Response.Headers["X-Content-Type-Options"] = "nosniff";
             http.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
+            // Content-addressed by GUID name, but revalidation still
+            // saves the body on repeat views: strong ETag over the
+            // exact bytes served (variant fallback included).
+            var etag = "\"" + Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(found.Value.Content)) + "\"";
+            http.Response.Headers.ETag = etag;
+            if (http.Request.Headers.IfNoneMatch.ToString() == etag)
+                return Results.StatusCode(StatusCodes.Status304NotModified);
             return Results.File(found.Value.Content, found.Value.ContentType);
         }).AllowAnonymous();
 
         app.MapDelete("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
             IFileStorage storage, ICurrentTenant tenant, IBranchAccessGuard permissions,
-            IStoreBrandingMediaReferences branding,
+            IStoreBrandingMediaReferences branding, ICatalogMediaReferences catalog,
             IPaymentProofReferenceReader proofReferences, CancellationToken ct) =>
         {
             // Own-tenant scope only, strict file shape — every other answer
-            // is the identical 404 (foreign scope ≡ missing file).
+            // is the identical 404 (foreign scope \u2261 missing file).
             if (!IsHexScope(tenantScope) || !IsGuidFileName(fileName)
                 || !string.Equals(tenantScope, tenant.RequiredId.ToString("N"), StringComparison.Ordinal))
                 return Results.NotFound();
-            var canManageStore = await permissions.HasTenantPermissionAsync("store.manage", fresh: true, ct);
-            var allowed = canManageStore
-                || await permissions.HasTenantPermissionAsync("catalog.manage", fresh: true, ct)
-                || await permissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: true, ct);
-            if (!allowed) return Results.Forbid();
-            // Plan/billing Phase 4 deletion guard: a proof attached
-            // to a payment still awaiting review cannot be deleted
-            // out from under the operator verifying it. Decided
-            // payments' proofs and never-submitted uploads delete
-            // normally. Fail-safe: if the reference check itself
-            // fails, the file is kept and the refusal is plain.
-            var mediaUrlForProof = $"/media/files/{tenantScope}/{fileName}";
+            var canStore = await permissions.HasTenantPermissionAsync("store.manage", fresh: true, ct);
+            var canCatalog = await permissions.HasTenantPermissionAsync("catalog.manage", fresh: true, ct);
+            var canProof = await permissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: true, ct);
+            if (!canStore && !canCatalog && !canProof) return Results.Forbid();
+            // Purpose-scoped delete: the permission that could upload
+            // this kind is the one that may delete it — catalog.manage
+            // never deletes a payment proof, store.manage never
+            // deletes a menu photo. Legacy unknown-purpose files
+            // delete under store/catalog (cleanup), never proof-only.
+            var purpose = await storage.ReadPurposeAsync($"{tenantScope}/{fileName}", ct);
+            var purposeAllowed = purpose switch
+            {
+                MediaFileValidator.PurposeStoreLogo or MediaFileValidator.PurposeStoreCover => canStore,
+                MediaFileValidator.PurposeMenuItem => canCatalog,
+                MediaFileValidator.PurposePaymentProof => canProof,
+                _ => canStore || canCatalog,
+            };
+            if (!purposeAllowed) return Results.Forbid();
+            // Reference guard (media lifecycle): a file still used as
+            // logo/cover, a food/deal photo, or a payment receipt is
+            // NEVER deleted out from under its reference — the refusal
+            // names where it is used so the owner removes it there
+            // first. Scan failure keeps the file (503), never guesses.
+            var mediaUrl = $"/media/files/{tenantScope}/{fileName}";
             try
             {
-                if (await storage.ReadPurposeAsync($"{tenantScope}/{fileName}", ct)
-                        == MediaFileValidator.PurposePaymentProof
-                    && await proofReferences.IsProofAwaitingReviewAsync(
-                        tenant.RequiredId, mediaUrlForProof, ct))
+                var usedWhere = await ScanReferencesAsync(
+                    tenant.RequiredId, branding, catalog, proofReferences, ct);
+                if (usedWhere.TryGetValue(mediaUrl, out var where) && where.Count > 0)
                     return Problem("media.in_use",
-                        "This receipt is attached to a payment that is still being checked. It can be deleted after that payment is decided.",
+                        $"This picture is still used: {string.Join(", ", where)}. Remove it there first, then delete it.",
                         StatusCodes.Status409Conflict);
             }
             catch (Exception) when (!ct.IsCancellationRequested)
             {
                 return Problem("media.in_use",
                     "This file could not be checked just now and was not deleted. Please try again in a moment.",
-                    StatusCodes.Status503ServiceUnavailable);
-            }
-            // Phase 0 dangling-reference guard: a live logo/cover file
-            // is cleared from the shop in the same act (store.manage
-            // leg); without it, or if clearing fails, the file stays.
-            var mediaUrl = $"/media/files/{tenantScope}/{fileName}";
-            try
-            {
-                if (await branding.IsBrandingMediaReferencedAsync(tenant.RequiredId, mediaUrl, ct))
-                {
-                    if (!canManageStore)
-                        return Problem("media.in_use",
-                            "This picture is your shop logo or cover. Ask someone who can manage the shop to remove it there first.",
-                            StatusCodes.Status409Conflict);
-                    await branding.ClearBrandingMediaReferenceAsync(tenant.RequiredId, mediaUrl, ct);
-                }
-            }
-            catch (Exception) when (!ct.IsCancellationRequested)
-            {
-                return Problem("media.in_use",
-                    "This picture is used by your shop and could not be removed just now. Please try again in a moment.",
                     StatusCodes.Status503ServiceUnavailable);
             }
             await storage.DeleteAsync($"{tenantScope}/{fileName}", ct);
@@ -359,6 +433,30 @@ public static class MediaEndpoints
     }
 
     private sealed record ImportUrlRequest(string? Url, string? Purpose);
+
+    /// <summary>Reference scan over the three referencing modules:
+    /// media URL -> plain where-used labels. One definition for the
+    /// library list and the delete guard, so they can never disagree
+    /// about whether a file is used.</summary>
+    private static async Task<Dictionary<string, List<string>>> ScanReferencesAsync(
+        Guid tenantId, IStoreBrandingMediaReferences branding,
+        ICatalogMediaReferences catalog, IPaymentProofReferenceReader proofReferences,
+        CancellationToken ct)
+    {
+        var map = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        void Add(string url, string where)
+        {
+            if (!map.TryGetValue(url, out var list)) map[url] = list = new List<string>();
+            if (!list.Contains(where)) list.Add(where);
+        }
+        foreach (var r in await branding.ListBrandingMediaReferencesAsync(tenantId, ct))
+            Add(r.MediaUrl, r.UsedWhere);
+        foreach (var r in await catalog.ListCatalogMediaReferencesAsync(tenantId, ct))
+            Add(r.MediaUrl, r.UsedWhere);
+        foreach (var r in await proofReferences.ListProofMediaReferencesAsync(tenantId, ct))
+            Add(r.MediaUrl, r.UsedWhere);
+        return map;
+    }
 
     /// <summary>The shared store tail for uploads and link imports:
     /// magic-byte validation, metadata strip, variants, quota-locked
@@ -389,6 +487,13 @@ public static class MediaEndpoints
                     StatusCodes.Status400BadRequest);
             content = cleaned;
         }
+        // Decode/dimension cap on the ORIGINAL (all image purposes,
+        // proofs included): magic bytes alone store truncated or
+        // decompression-bomb images that then serve forever.
+        if (kind != MediaKind.Pdf && !MediaImageVariants.IsDecodableWithinCaps(content))
+            return Problem("media.image_unreadable",
+                "This picture could not be read safely. It may be damaged or too large in size (width/height). Please try a different JPG, PNG or WebP picture.",
+                StatusCodes.Status400BadRequest);
         var fileName = $"{Guid.NewGuid():N}{MediaFileValidator.ExtensionOf(kind)}";
         // Tenant scope: the caller's own resolved tenant (RequireTenant
         // below guarantees resolution). The scope is an opaque folder
@@ -425,13 +530,36 @@ public static class MediaEndpoints
                     $"Photo space is full: {usage.Value / (1024 * 1024)} MB of {quota / (1024 * 1024)} MB used. " +
                     "Delete pictures you no longer use, then try again.",
                     StatusCodes.Status413PayloadTooLarge);
-            await storage.SaveAsync(key, content, purpose, ct);
             var variants = new List<object>();
-            foreach (var (width, bytes) in generated)
+            var savedKeys = new List<string>();
+            try
             {
-                var variantName = MediaImageVariants.VariantFileName(fileName, width);
-                await storage.SaveAsync($"{tenantScope}/{variantName}", bytes, purpose, ct);
-                variants.Add(new { width, url = $"/media/files/{tenantScope}/{variantName}" });
+                await storage.SaveAsync(key, content, purpose, ct);
+                savedKeys.Add(key);
+                foreach (var (width, bytes) in generated)
+                {
+                    var variantName = MediaImageVariants.VariantFileName(fileName, width);
+                    await storage.SaveAsync($"{tenantScope}/{variantName}", bytes, purpose, ct);
+                    savedKeys.Add($"{tenantScope}/{variantName}");
+                    variants.Add(new { width, url = $"/media/files/{tenantScope}/{variantName}" });
+                }
+            }
+            catch (Exception)
+            {
+                // Partial-save rollback: original/variants that landed
+                // before the failure are removed, so a failed upload
+                // leaves no orphan eating quota. Rollback ignores the
+                // request token — a cancelled upload must not strand
+                // its partial files either.
+                foreach (var saved in savedKeys)
+                {
+                    try { await storage.DeleteAsync(saved, CancellationToken.None); }
+                    catch { /* best effort; library makes any remainder discoverable */ }
+                }
+                if (ct.IsCancellationRequested) throw;
+                return Problem("media.save_failed",
+                    "The picture could not be saved just now. Nothing was changed — please try again in a moment.",
+                    StatusCodes.Status503ServiceUnavailable);
             }
             var usedAfter = usage.Value + newBytes;
             // MVP-03 alerting hook: crossing 90% of quota logs a
@@ -508,6 +636,40 @@ public sealed class MediaPaymentProofVerifier : IPaymentProofVerifier
             var key = $"{parts[3]}/{parts[4]}";
             if (await _storage.ReadPurposeAsync(key, ct)
                     != MediaFileValidator.PurposePaymentProof) return false;
+            return await _storage.ReadAsync(key, ct) is not null;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+}
+
+/// <summary>
+/// Media lifecycle <see cref="IMediaReferenceVerifier"/> over the host
+/// media storage: the URL must name a stored file in the tenant's own
+/// scope whose purpose sidecar is one of the allowed purposes. Any
+/// storage failure answers false (fail closed), never a guess.
+/// </summary>
+public sealed class MediaReferenceVerifier : IMediaReferenceVerifier
+{
+    private readonly IFileStorage _storage;
+
+    public MediaReferenceVerifier(IFileStorage storage) => _storage = storage;
+
+    public async Task<bool> IsStoredMediaAsync(Guid tenantId, string mediaUrl,
+        IReadOnlyCollection<string> allowedPurposes, CancellationToken ct = default)
+    {
+        try
+        {
+            var parts = mediaUrl.Trim().Split('/');
+            if (parts.Length != 5 || parts[0].Length != 0
+                || parts[1] != "media" || parts[2] != "files") return false;
+            if (!string.Equals(parts[3], tenantId.ToString("N"),
+                    StringComparison.Ordinal)) return false;
+            var key = $"{parts[3]}/{parts[4]}";
+            var purpose = await _storage.ReadPurposeAsync(key, ct);
+            if (purpose is null || !allowedPurposes.Contains(purpose)) return false;
             return await _storage.ReadAsync(key, ct) is not null;
         }
         catch (Exception) when (!ct.IsCancellationRequested)

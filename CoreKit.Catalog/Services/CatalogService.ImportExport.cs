@@ -553,6 +553,23 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 imageUrl, prepNotes, request.ModifierGroups, scope!.TenantId)
             : ValidateEntityRow(row.EntityKind, sectionName, productName, description, request.Price,
                 imageUrl, prepNotes, request.ModifierGroups, entity, scope!.TenantId);
+        // Media lifecycle: an own-media picture in a row must be a real
+        // stored public picture (existence + purpose) — shape alone
+        // would let a payment proof or a deleted file become a food
+        // photo at confirm. Unchanged picture of the matched food is
+        // grandfathered (legacy file predating purpose sidecars).
+        if (row.Error is null && imageUrl is not null
+            && imageUrl.StartsWith("/media/files/", StringComparison.Ordinal)
+            && !await IsStoredPublicPictureAsync(imageUrl, scope!.TenantId, ct))
+        {
+            var matchedImage = row.MatchedProductId is { } matchedId
+                ? await _db.Products.AsNoTracking()
+                    .Where(x => x.Id == matchedId && x.TenantId == scope.TenantId)
+                    .Select(x => x.ImageUrl).FirstOrDefaultAsync(ct)
+                : null;
+            if (matchedImage != imageUrl)
+                row.Error = "That picture is not in your saved photos. Please upload it or choose it from your saved photos.";
+        }
         row.EntityPayloadJson = entity is null ? null : JsonSerializer.Serialize(entity);
         // What is WRITTEN is the storable shape of the edited values — the
         // same storage-faithfulness rule the staging tail applies
@@ -692,6 +709,40 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             return Fail<CatalogImportConfirmResultDto>("catalog.import_rows_invalid",
                 $"{blocked} staged row{(blocked == 1 ? " has" : "s have")} errors; fix or skip "
                 + "them before confirming — nothing was imported and the session is still staged.", 422);
+
+        // Media lifecycle: confirm is a product write, so every
+        // own-media picture it would apply must still be a stored
+        // public picture at confirm time (it may have been deleted
+        // after staging, or never have existed / be a payment proof).
+        // A row keeping its matched food's current picture is
+        // grandfathered. Refuse whole, before anything is written.
+        var mediaRows = rows.Where(row =>
+            EffectiveResolution(row) != CatalogImportRowResolution.Skip
+            && row.ImageUrl is not null
+            && row.ImageUrl.StartsWith("/media/files/", StringComparison.Ordinal)).ToArray();
+        if (mediaRows.Length > 0)
+        {
+            var matchedIds = mediaRows.Where(r => r.MatchedProductId is not null)
+                .Select(r => r.MatchedProductId!.Value).Distinct().ToArray();
+            var matchedImages = matchedIds.Length == 0
+                ? new Dictionary<Guid, string?>()
+                : await _db.Products.AsNoTracking()
+                    .Where(x => matchedIds.Contains(x.Id) && x.TenantId == scope!.TenantId)
+                    .Select(x => new { x.Id, x.ImageUrl })
+                    .ToDictionaryAsync(x => x.Id, x => x.ImageUrl, ct);
+            var badMedia = new List<string>();
+            foreach (var row in mediaRows)
+            {
+                if (row.MatchedProductId is { } matchedId
+                    && matchedImages.GetValueOrDefault(matchedId) == row.ImageUrl) continue;
+                if (!await IsStoredPublicPictureAsync(row.ImageUrl, scope!.TenantId, ct))
+                    badMedia.Add($"Row {row.RowNumber} '{row.ProductName}'");
+            }
+            if (badMedia.Count > 0)
+                return Fail<CatalogImportConfirmResultDto>("catalog.import_rows_invalid",
+                    $"The picture is not in your saved photos for: {string.Join(", ", badMedia)}. "
+                    + "Fix or skip those rows before confirming — nothing was imported and the session is still staged.", 422);
+        }
 
         // CTO-03 concurrent-session guard, pre-transaction leg: a food row
         // the merchant explicitly set to "add as new" when NO food with

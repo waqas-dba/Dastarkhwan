@@ -74,7 +74,20 @@ public interface IFileStorage
     /// largest tenant). Null = unknown. Default: unknown.</summary>
     Task<MediaRootUsage?> GetRootUsageAsync(CancellationToken ct = default)
         => Task.FromResult<MediaRootUsage?>(null);
+
+    /// <summary>Media lifecycle: every stored original of one tenant
+    /// scope (variant bytes folded into their original), for the
+    /// photo library. Null = listing unknown (caller answers 503,
+    /// never an empty library guess). Default: unknown.</summary>
+    Task<IReadOnlyList<MediaStoredFile>?> ListTenantFilesAsync(
+        string tenantScope, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<MediaStoredFile>?>(null);
 }
+
+/// <summary>One stored original in a tenant scope.</summary>
+public sealed record MediaStoredFile(
+    string FileName, long SizeBytes, string? Purpose,
+    string ContentType, DateTime? ModifiedAtUtc);
 
 /// <summary>MVP-03: media-root usage snapshot for ops health/alerting.</summary>
 public sealed record MediaRootUsage(long TotalBytes, int TenantCount, long LargestTenantBytes);
@@ -122,11 +135,23 @@ public sealed class LocalFileStorage : IFileStorage
     {
         await SaveAsync(key, content, ct);
         var full = ResolveFullPath(key);
-        // Sidecar second, also atomically: a crash between the two writes
-        // leaves a file with no purpose, which serving treats as PRIVATE
-        // (review R3 H-1) — the safe direction, never a public proof.
-        await WriteAtomicallyAsync(full + ".purpose",
-            System.Text.Encoding.UTF8.GetBytes(purpose), ct);
+        try
+        {
+            // Sidecar second, also atomically: a crash between the two writes
+            // leaves a file with no purpose, which serving treats as PRIVATE
+            // (review R3 H-1) — the safe direction, never a public proof.
+            await WriteAtomicallyAsync(full + ".purpose",
+                System.Text.Encoding.UTF8.GetBytes(purpose), ct);
+        }
+        catch
+        {
+            // Partial-save rollback: a file whose purpose could not be
+            // recorded must not linger as an undiscoverable orphan
+            // eating quota — remove both legs and surface the failure.
+            try { if (File.Exists(full)) File.Delete(full); } catch { /* best effort */ }
+            try { if (File.Exists(full + ".purpose")) File.Delete(full + ".purpose"); } catch { /* best effort */ }
+            throw;
+        }
     }
 
     private static async Task WriteAtomicallyAsync(string fullPath, byte[] content, CancellationToken ct)
@@ -224,8 +249,79 @@ public sealed class LocalFileStorage : IFileStorage
         if (tenantScope.Length != 32 || !tenantScope.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
             return Task.FromResult<long?>(null);
         var directory = Path.Combine(_root, tenantScope);
-        return Task.FromResult<long?>(Directory.Exists(directory) ? DirectoryBytes(directory) : 0);
+        try
+        {
+            return Task.FromResult<long?>(Directory.Exists(directory) ? DirectoryBytes(directory) : 0);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Quota edge: unreadable storage is UNKNOWN usage (503 at
+            // the endpoint), never a 500 and never a guessed zero.
+            return Task.FromResult<long?>(null);
+        }
     }
+
+    public async Task<IReadOnlyList<MediaStoredFile>?> ListTenantFilesAsync(
+        string tenantScope, CancellationToken ct = default)
+    {
+        if (tenantScope.Length != 32 || !tenantScope.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+            return null;
+        var directory = Path.Combine(_root, tenantScope);
+        if (!Directory.Exists(directory)) return Array.Empty<MediaStoredFile>();
+        try
+        {
+            var originals = new Dictionary<string, (long Size, DateTime Modified)>(StringComparer.Ordinal);
+            var variants = new Dictionary<string, (string Stem, long Size, DateTime Modified)>(StringComparer.Ordinal);
+            foreach (var file in Directory.EnumerateFiles(directory))
+            {
+                var name = Path.GetFileName(file);
+                if (name.EndsWith(".purpose", StringComparison.Ordinal)
+                    || name.StartsWith(".tmp-", StringComparison.Ordinal)) continue;
+                var info = new FileInfo(file);
+                if (MediaImageVariants.TryParseVariant(name, out var stem, out _))
+                {
+                    variants[name] = (stem, info.Length, info.LastWriteTimeUtc);
+                    continue;
+                }
+                originals[name] = (info.Length, info.LastWriteTimeUtc);
+            }
+            var originalStems = originals.Keys
+                .Select(n => n[..n.LastIndexOf('.')]).ToHashSet(StringComparer.Ordinal);
+            var result = new List<MediaStoredFile>();
+            foreach (var (name, (size, modified)) in originals)
+            {
+                var stem = name[..name.LastIndexOf('.')];
+                var purpose = await ReadPurposeAsync($"{tenantScope}/{name}", ct);
+                result.Add(new MediaStoredFile(name,
+                    size + variants.Values.Where(v => v.Stem == stem).Sum(v => v.Size), purpose,
+                    ContentTypeForExtension(name), modified));
+            }
+            // Variant-only orphans (original removed out of band) stay
+            // discoverable/deletable under their own name and size.
+            foreach (var (name, (stem, size, modified)) in variants)
+            {
+                if (originalStems.Contains(stem)) continue;
+                result.Add(new MediaStoredFile(name, size,
+                    await ReadPurposeAsync($"{tenantScope}/{name}", ct),
+                    "image/webp", modified));
+            }
+            return result.OrderByDescending(x => x.ModifiedAtUtc).ToArray();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static string ContentTypeForExtension(string fileName)
+        => Path.GetExtension(fileName).ToLowerInvariant() switch
+        {
+            ".jpg" => "image/jpeg",
+            ".png" => "image/png",
+            ".webp" => "image/webp",
+            ".pdf" => "application/pdf",
+            _ => "application/octet-stream",
+        };
 
     public Task<MediaRootUsage?> GetRootUsageAsync(CancellationToken ct = default)
     {

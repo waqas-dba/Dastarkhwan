@@ -14,7 +14,7 @@ using Microsoft.Extensions.Logging;
 
 namespace CoreKit.Catalog.Services;
 
-public sealed partial class CatalogService : ICatalogService, ICatalogExcelService, ICatalogMenuSummaryReader, ICatalogFirstFoodService
+public sealed partial class CatalogService : ICatalogService, ICatalogExcelService, ICatalogMenuSummaryReader, ICatalogFirstFoodService, ICatalogMediaReferences
 {
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
 
@@ -30,6 +30,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private readonly ISubscriptionEntitlementReader? _entitlements;
     private readonly IRlsSystemScope? _rls;
     private readonly IBranchAccessGuard? _branchGuard;
+    private readonly IMediaReferenceVerifier? _mediaVerifier;
     private readonly IValidator<CreateCatalogProductRequest> _createProductValidator;
     private readonly IValidator<UpdateCatalogProductRequest> _updateProductValidator;
     private readonly IValidator<CreateCatalogMenuRequest> _createMenuValidator;
@@ -76,11 +77,13 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         IValidator<StageCatalogImportRowsRequest>? stageImportRowsValidator = null,
         IValidator<ReorderCatalogMenuRequest>? reorderMenuValidator = null,
         IRlsSystemScope? rls = null,
-        IBranchAccessGuard? branchGuard = null)
+        IBranchAccessGuard? branchGuard = null,
+        IMediaReferenceVerifier? mediaVerifier = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _stores = stores;
         _permissions = permissions; _tenantStatus = tenantStatus; _branches = branches;
         _entitlements = entitlements; _rls = rls; _branchGuard = branchGuard;
+        _mediaVerifier = mediaVerifier;
         // Request-shape validators (FluentValidation Stage 4): optional so
         // hand-built instances (tools, tests) keep working with the module's
         // own validators; production composition supplies the registered
@@ -583,6 +586,8 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             return Fail<CatalogProductDto>("catalog.validation", error);
         if (!IsAcceptableImageUrl(request.ImageUrl, scope.TenantId))
             return Fail<CatalogProductDto>("catalog.validation", "The product image must be this tenant's uploaded media URL or an absolute https URL.");
+        if (!await IsStoredPublicPictureAsync(request.ImageUrl, scope.TenantId, ct))
+            return Fail<CatalogProductDto>("catalog.validation", "That picture is not in your saved photos. Please upload it or choose it from your saved photos.");
         // catalog.deals: a NEW deal needs the plan's deals entitlement.
         if (request.IsDeal
             && await EnsureDealsEntitlementAsync<CatalogProductDto>(ct) is { } dealsDenied)
@@ -747,6 +752,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
             return Fail<CatalogProductDto>("catalog.validation", error);
         if (!IsAcceptableImageUrl(request.ImageUrl, scope.TenantId))
             return Fail<CatalogProductDto>("catalog.validation", "The product image must be this tenant's uploaded media URL or an absolute https URL.");
+        // Unchanged picture is grandfathered (legacy file whose sidecar
+        // predates purposes); a NEW own-media picture must exist as a
+        // stored public picture.
+        if (CleanText(request.ImageUrl) != row.ImageUrl
+            && !await IsStoredPublicPictureAsync(request.ImageUrl, scope.TenantId, ct))
+            return Fail<CatalogProductDto>("catalog.validation", "That picture is not in your saved photos. Please upload it or choose it from your saved photos.");
         if (CheckStamp<CatalogProductDto>(request.ConcurrencyStamp, row.ConcurrencyStamp) is { } stale)
             return stale;
         // Deal (2026-12-15): resolve the requested composition and the
@@ -1357,6 +1368,37 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     // Q-16 (L10-10): one supported-currency registry (CoreKit.Shared).
     private static string NormalizeCurrency(string? currency)
         => CoreKit.Shared.Currencies.Normalize(currency);
+
+    /// <summary>Media lifecycle: an own-media picture being saved must
+    /// be a real stored public picture of this tenant (existence +
+    /// purpose), not merely well-shaped — a payment proof or a deleted
+    /// file can never become a food photo. External https stays
+    /// allowed (import/legacy); blank is fine. No verifier registered
+    /// (hand-built tests) = shape check stands alone.</summary>
+    internal async Task<bool> IsStoredPublicPictureAsync(
+        string? imageUrl, Guid tenantId, CancellationToken ct)
+    {
+        var clean = CleanText(imageUrl);
+        if (clean is null || !clean.StartsWith("/media/files/", StringComparison.Ordinal))
+            return true;
+        if (_mediaVerifier is null) return true;
+        return await _mediaVerifier.IsStoredMediaAsync(tenantId, clean,
+            new[] { "store-logo", "store-cover", "menu-item" }, ct);
+    }
+
+    /// <summary>ICatalogMediaReferences: every product/deal picture
+    /// reference of this tenant, plain-labelled for the library.</summary>
+    public async Task<IReadOnlyList<CatalogMediaReference>> ListCatalogMediaReferencesAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var rows = await _db.Products.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.ImageUrl != null && x.ImageUrl != "")
+            .Select(x => new { x.Name, x.ImageUrl, x.IsDeal })
+            .ToListAsync(ct);
+        return rows.Select(x => new CatalogMediaReference(x.ImageUrl!,
+            x.IsDeal ? $"Deal: {x.Name}" : $"Food: {x.Name}")).ToArray();
+    }
 
     // A product image is either an absolute http/https URL or one of this
     // API's own media URLs — the /media/upload result is a same-origin path

@@ -1515,7 +1515,17 @@ public interface IPaymentProofReferenceReader
 {
     Task<bool> IsProofAwaitingReviewAsync(Guid tenantId, string proofUrl,
         CancellationToken ct = default);
+
+    /// <summary>Media lifecycle: every proof reference with its plain
+    /// where-used label, for the photo library and delete guard.
+    /// Default empty for test doubles.</summary>
+    Task<IReadOnlyList<ProofMediaReference>> ListProofMediaReferencesAsync(
+        Guid tenantId, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<ProofMediaReference>>(Array.Empty<ProofMediaReference>());
 }
+
+/// <summary>One payment-proof media reference: exact URL + label.</summary>
+public sealed record ProofMediaReference(string MediaUrl, string UsedWhere);
 
 /// <summary>One tenant-alert inbox row as the Notifications scan
 /// sees it: identity and kind only — amount, invoice and plan facts

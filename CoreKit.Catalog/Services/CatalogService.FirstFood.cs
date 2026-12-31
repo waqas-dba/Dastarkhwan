@@ -48,6 +48,10 @@ public sealed partial class CatalogService
         else if (!IsAcceptableImageUrl(request.ImageUrl, scope!.TenantId))
             fieldErrors.Add(new CatalogFieldError("imageUrl",
                 "The product image must be this tenant's uploaded media URL or an absolute https URL."));
+        if (fieldErrors.Count == 0
+            && !await IsStoredPublicPictureAsync(request.ImageUrl, scope!.TenantId, ct))
+            fieldErrors.Add(new CatalogFieldError("imageUrl",
+                "That picture is not in your saved photos. Please upload it or choose it from your saved photos."));
         if (fieldErrors.Count > 0)
             return Fail<CatalogFirstFoodDto>("catalog.validation",
                 new ValidationFailure(fieldErrors[0].Message, fieldErrors));

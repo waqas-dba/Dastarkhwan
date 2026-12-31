@@ -310,6 +310,23 @@ public sealed partial class SubscriptionService
             .AnyAsync(x => x.TenantId == tenantId && x.ProofUrl == proofUrl
                 && x.Status == ManualPaymentStatus.PendingReview, ct);
 
+    /// <summary>Media lifecycle: every proof attached to a payment of
+    /// this tenant, labelled by review state — a decided payment's
+    /// proof is still a reference (deleting it would dangle the
+    /// payment record), never-submitted uploads have no row here.</summary>
+    public async Task<IReadOnlyList<ProofMediaReference>> ListProofMediaReferencesAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        var rows = await _db.Payments.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.ProofUrl != null && x.ProofUrl != "")
+            .Select(x => new { x.ProofUrl, x.Status })
+            .ToListAsync(ct);
+        return rows.Select(x => new ProofMediaReference(x.ProofUrl!,
+            x.Status == ManualPaymentStatus.PendingReview
+                ? "Payment receipt (being checked)"
+                : "Payment receipt")).ToArray();
+    }
+
     public async Task<SubscriptionResult<ManualPaymentDto>> WithdrawPaymentAsync(Guid paymentId, CancellationToken ct = default)
     {
         if (await GuardTenantAsync<ManualPaymentDto>(SubscriptionPermissionNames.SubmitPayment, fresh: true, ct) is { } denied) return denied;

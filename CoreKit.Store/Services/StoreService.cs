@@ -61,6 +61,7 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
     private readonly IDomainTxtResolver? _txtResolver;
     private readonly IRlsSystemScope? _rls;
     private readonly IBranchAccessGuard? _branchGuard;
+    private readonly IMediaReferenceVerifier? _mediaVerifier;
     private readonly int _maxBoundaryPolygonPoints;
 
     public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
@@ -99,9 +100,11 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
         IValidator<SaveStoreBoundaryRequest>? saveBoundaryValidator = null,
         IValidator<UpdateStoreLocationRequest>? updateStoreLocationValidator = null,
         IConfiguration? configuration = null,
-        IValidator<SaveBranchDineInVerificationRequest>? saveDineInVerificationValidator = null)
+        IValidator<SaveBranchDineInVerificationRequest>? saveDineInVerificationValidator = null,
+        IMediaReferenceVerifier? mediaVerifier = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
+        _mediaVerifier = mediaVerifier;
         // An unwired gate is not an error: the gate with no reader behind it resolves
         // every question fail-closed (limit 0), which is exactly the ST-02 contract.
         _entitlements = entitlements ?? new StoreEntitlementGate(null);
@@ -630,6 +633,23 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
             || !IsOwnedBrandingValue(request.CoverUrl, row.CoverUrl, tenantId))
             return Fail<StoreDto>("store.validation",
                 "Logo and cover must be pictures uploaded to your own shop. Please upload the picture instead of pasting a link.");
+        // Media lifecycle: a NEW logo/cover must be a real stored
+        // public picture (existence + purpose), not merely a
+        // well-shaped own-scope URL naming a deleted file or a
+        // payment proof. Unchanged values stay grandfathered.
+        if (_mediaVerifier is not null
+            && ((CleanText(request.LogoUrl) is { } newLogo
+                    && newLogo != CleanText(row.LogoUrl)
+                    && newLogo.StartsWith("/media/files/", StringComparison.Ordinal)
+                    && !await _mediaVerifier.IsStoredMediaAsync(tenantId, newLogo,
+                        new[] { "store-logo", "store-cover", "menu-item" }, ct))
+                || (CleanText(request.CoverUrl) is { } newCover
+                    && newCover != CleanText(row.CoverUrl)
+                    && newCover.StartsWith("/media/files/", StringComparison.Ordinal)
+                    && !await _mediaVerifier.IsStoredMediaAsync(tenantId, newCover,
+                        new[] { "store-logo", "store-cover", "menu-item" }, ct))))
+            return Fail<StoreDto>("store.validation",
+                "That picture is not in your saved photos. Please upload it or choose it from your saved photos.");
 
         row.LogoUrl = CleanText(request.LogoUrl);
         row.CoverUrl = CleanText(request.CoverUrl);
@@ -669,6 +689,21 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
         using var _ = _rls?.EnterSystem();
         return await _db.Stores.AsPlatformAdmin().AsNoTracking()
             .AnyAsync(x => x.TenantId == tenantId && (x.LogoUrl == mediaUrl || x.CoverUrl == mediaUrl), ct);
+    }
+
+    public async Task<IReadOnlyList<MediaReference>> ListBrandingMediaReferencesAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var row = await _db.Stores.AsPlatformAdmin().AsNoTracking()
+            .FirstOrDefaultAsync(x => x.TenantId == tenantId, ct);
+        if (row is null) return Array.Empty<MediaReference>();
+        var references = new List<MediaReference>();
+        if (!string.IsNullOrWhiteSpace(row.LogoUrl))
+            references.Add(new MediaReference(row.LogoUrl, "Shop logo"));
+        if (!string.IsNullOrWhiteSpace(row.CoverUrl))
+            references.Add(new MediaReference(row.CoverUrl, "Cover picture"));
+        return references;
     }
 
     public async Task<bool> ClearBrandingMediaReferenceAsync(Guid tenantId, string mediaUrl, CancellationToken ct = default)

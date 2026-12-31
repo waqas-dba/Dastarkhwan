@@ -40,10 +40,14 @@ namespace Dastarkhwan.Web.Media;
 ///
 /// GET /media/list (media lifecycle) — the caller's OWN tenant files
 /// with purpose, size (variants folded in) and where each is used
-/// (branding / catalog product+deal / payment-proof reference scan),
-/// purpose-scoped by the caller's manage permissions, so unused
-/// uploads are discoverable instead of orphaning against quota.
-/// Unknown storage/reference state answers 503, never a guessed list.
+/// (branding / catalog product+deal+live published snapshot /
+/// payment-proof reference scan), purpose-scoped by the caller's
+/// manage permissions, so unused uploads are discoverable instead
+/// of orphaning against quota. Paged (?skip=&take=, take capped at
+/// 200, totalCount always answers the full visible count) and
+/// rate-limited by tenant.write — the reference scan is the
+/// expensive read on this surface. Unknown storage/reference state
+/// answers 503, never a guessed list.
 ///
 /// DELETE /media/files/{tenantScope}/{fileName} (D-146B, media
 /// lifecycle) — removes an UNUSED uploaded file. Tenant-scoped by
@@ -53,9 +57,13 @@ namespace Dastarkhwan.Web.Media;
 /// purpose-scoped and fresh: store.manage deletes logo/cover,
 /// catalog.manage menu pictures, subscription.payments.submit
 /// proofs; legacy unknown-purpose files delete under store/catalog.
-/// A file still referenced as logo/cover, a food/deal photo, or a
+/// A file still referenced as logo/cover, a food/deal photo
+/// (including only inside the LIVE published menu snapshot), or a
 /// payment receipt is refused 409 naming where it is used — remove
 /// it there first; a failed reference scan keeps the file (503).
+/// Scan + removal run under the per-tenant media assignment lock
+/// (see IMediaReferenceVerifier), the same lock referencing writes
+/// hold from check through save, so assign/delete cannot race.
 /// There is deliberately NO automatic cleanup on replace: one file
 /// may legitimately be referenced from several places, and explicit
 /// delete of an unused file is the safe cleanup path.
@@ -237,7 +245,8 @@ public static class MediaEndpoints
         // the kinds they may manage (proofs never list for
         // catalog/store-only staff; legacy unknown-purpose files list
         // for store/catalog managers for cleanup).
-        app.MapGet("/media/list", async (IFileStorage storage, ICurrentTenant tenant,
+        app.MapGet("/media/list", async (int? skip, int? take,
+            IFileStorage storage, ICurrentTenant tenant,
             IBranchAccessGuard permissions, IOptions<MediaOptions> options,
             IStoreBrandingMediaReferences branding, ICatalogMediaReferences catalog,
             IPaymentProofReferenceReader proofReferences, CancellationToken ct) =>
@@ -270,16 +279,32 @@ public static class MediaEndpoints
                 MediaFileValidator.PurposeStoreLogo or MediaFileValidator.PurposeStoreCover => canStore,
                 MediaFileValidator.PurposeMenuItem => canCatalog,
                 MediaFileValidator.PurposePaymentProof => canProof,
+                // Legacy unknown-purpose IMAGE: cleanup visibility for
+                // store/catalog managers. A legacy PDF never reaches
+                // here as unknown — EffectivePurpose reads it as the
+                // payment proof it can only be, so it lists (and
+                // deletes) under proof permission only, exactly like
+                // the private read treats it.
                 _ => canStore || canCatalog,
             };
-            var items = files.Where(f => Visible(f.Purpose)).Select(f =>
+            var visible = files
+                .Select(f => (File: f, Purpose: EffectivePurpose(f.Purpose, f.FileName)))
+                .Where(x => Visible(x.Purpose))
+                .ToArray();
+            // Bounded page (media review): one response never carries
+            // an unbounded library; totalCount keeps the full visible
+            // count honest so the client can page or say so.
+            var pageSkip = Math.Max(0, skip ?? 0);
+            var pageTake = Math.Clamp(take ?? 200, 1, 200);
+            var items = visible.Skip(pageSkip).Take(pageTake).Select(x =>
             {
+                var f = x.File;
                 var url = $"/media/files/{scope}/{f.FileName}";
                 return new
                 {
                     url,
                     fileName = f.FileName,
-                    purpose = f.Purpose,
+                    purpose = x.Purpose,
                     sizeBytes = f.SizeBytes,
                     contentType = f.ContentType,
                     uploadedAtUtc = f.ModifiedAtUtc,
@@ -289,10 +314,13 @@ public static class MediaEndpoints
             return Results.Ok(new
             {
                 items,
+                totalCount = visible.Length,
+                skip = pageSkip,
+                take = pageTake,
                 usageBytes = usage.Value,
                 quotaBytes = options.Value.TenantQuotaBytes,
             });
-        }).RequireAuthorization().RequireTenant();
+        }).RequireAuthorization().RequireTenant().RequireRateLimiting("tenant.write");
 
         app.MapGet("/media/files/{tenantScope}/{fileName}", async (string tenantScope, string fileName,
             HttpContext http, IFileStorage storage, ICurrentTenant tenant,
@@ -386,12 +414,21 @@ public static class MediaEndpoints
             var canCatalog = await permissions.HasTenantPermissionAsync("catalog.manage", fresh: true, ct);
             var canProof = await permissions.HasTenantPermissionAsync("subscription.payments.submit", fresh: true, ct);
             if (!canStore && !canCatalog && !canProof) return Results.Forbid();
+            // Assign/delete race lock: purpose read, reference scan
+            // and removal are one act against referencing writes
+            // (product/branding/proof/publish hold the same lock from
+            // their stored-file check through their save).
+            await using var mediaLock = await MediaTenantLocks.AcquireAsync(tenantScope, ct);
             // Purpose-scoped delete: the permission that could upload
             // this kind is the one that may delete it — catalog.manage
             // never deletes a payment proof, store.manage never
-            // deletes a menu photo. Legacy unknown-purpose files
-            // delete under store/catalog (cleanup), never proof-only.
-            var purpose = await storage.ReadPurposeAsync($"{tenantScope}/{fileName}", ct);
+            // deletes a menu photo. Legacy unknown-purpose IMAGES
+            // delete under store/catalog (cleanup); a legacy PDF is
+            // a payment proof by construction (EffectivePurpose) and
+            // deletes under proof permission only — the same reading
+            // the private GET and the library list apply.
+            var purpose = EffectivePurpose(
+                await storage.ReadPurposeAsync($"{tenantScope}/{fileName}", ct), fileName);
             var purposeAllowed = purpose switch
             {
                 MediaFileValidator.PurposeStoreLogo or MediaFileValidator.PurposeStoreCover => canStore,
@@ -427,7 +464,7 @@ public static class MediaEndpoints
                 await storage.DeleteAsync(
                     $"{tenantScope}/{MediaImageVariants.VariantFileName(fileName, width)}", ct);
             return Results.NoContent();
-        }).RequireAuthorization().RequireTenant();
+        }).RequireAuthorization().RequireTenant().RequireRateLimiting("tenant.write");
 
         return app;
     }
@@ -589,6 +626,24 @@ public static class MediaEndpoints
         }
     }
 
+    /// <summary>Legacy purpose coherence (media review): ONE reading
+    /// of a file with no/unknown purpose sidecar, applied by list,
+    /// delete and (via its pdf leg) the private read. A PDF could
+    /// only ever be stored as a payment proof, so a legacy PDF IS a
+    /// proof everywhere — never listable/deletable by picture
+    /// managers. A legacy image stays unknown (null): private by
+    /// default, cleanup-visible to store/catalog, and NOT assignable
+    /// as a new public picture (the reference verifier requires a
+    /// known public purpose) — the library says upload it again to
+    /// use it, instead of offering a pick the save then refuses.
+    /// An unchanged already-referenced legacy value stays
+    /// grandfathered on its referencing write.</summary>
+    internal static string? EffectivePurpose(string? purpose, string fileName)
+        => MediaFileValidator.IsKnownPurpose(purpose) ? purpose
+            : fileName.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)
+                ? MediaFileValidator.PurposePaymentProof
+                : null;
+
     private static bool IsHexScope(string value)
         => value.Length == 32 && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
@@ -622,6 +677,10 @@ public sealed class MediaPaymentProofVerifier : IPaymentProofVerifier
     private readonly IFileStorage _storage;
 
     public MediaPaymentProofVerifier(IFileStorage storage) => _storage = storage;
+
+    public Task<IAsyncDisposable> AcquireMediaAssignmentLockAsync(Guid tenantId,
+        CancellationToken ct = default)
+        => MediaTenantLocks.AcquireAsync(tenantId.ToString("N"), ct);
 
     public async Task<bool> IsStoredPaymentProofAsync(Guid tenantId, string proofUrl,
         CancellationToken ct = default)
@@ -657,6 +716,10 @@ public sealed class MediaReferenceVerifier : IMediaReferenceVerifier
 
     public MediaReferenceVerifier(IFileStorage storage) => _storage = storage;
 
+    public Task<IAsyncDisposable> AcquireMediaAssignmentLockAsync(Guid tenantId,
+        CancellationToken ct = default)
+        => MediaTenantLocks.AcquireAsync(tenantId.ToString("N"), ct);
+
     public async Task<bool> IsStoredMediaAsync(Guid tenantId, string mediaUrl,
         IReadOnlyCollection<string> allowedPurposes, CancellationToken ct = default)
     {
@@ -675,6 +738,37 @@ public sealed class MediaReferenceVerifier : IMediaReferenceVerifier
         catch (Exception) when (!ct.IsCancellationRequested)
         {
             return false;
+        }
+    }
+}
+
+/// <summary>
+/// The per-tenant media assignment lock (media review fix): ONE
+/// semaphore per tenant scope shared by the delete path (scan +
+/// removal) and every referencing write (product/branding/proof
+/// check + save, menu publish snapshot). In-process only — the
+/// single-VPS deployment, the same boundary the upload quota lock
+/// already documents. Scopes are bounded by tenant count.
+/// </summary>
+internal static class MediaTenantLocks
+{
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim>
+        Locks = new();
+
+    public static async Task<IAsyncDisposable> AcquireAsync(string tenantScope, CancellationToken ct)
+    {
+        var gate = Locks.GetOrAdd(tenantScope, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        return new Releaser(gate);
+    }
+
+    private sealed class Releaser(SemaphoreSlim gate) : IAsyncDisposable
+    {
+        private int _released;
+        public ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0) gate.Release();
+            return ValueTask.CompletedTask;
         }
     }
 }

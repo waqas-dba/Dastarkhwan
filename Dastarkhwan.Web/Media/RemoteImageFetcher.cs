@@ -33,11 +33,21 @@ public sealed record RemoteImageResult(
 /// - redirects are followed manually (max 3) and each target goes
 ///   through the same validation — a public URL cannot bounce the
 ///   fetch to a private address;
-/// - no proxy (a proxy would bypass the pin), no automatic
-///   decompression, one total timeout, the response Content-Type must
-///   be JPG/PNG/WebP and the body is read with a hard size cap. The
-///   caller still magic-byte validates, strips metadata and applies
-///   the tenant quota exactly like an upload.
+/// - no proxy (a proxy would bypass the pin), one total timeout,
+///   and the body is read with a hard size cap. The claimed
+///   Content-Type is NOT trusted (owner live report, iStock link):
+///   stock-photo CDNs transcode silently — WebP bytes under a .jpg
+///   URL claiming image/jpeg, JPEG claiming image/webp, or a plain
+///   application/octet-stream — and refusing on the claim made
+///   working picture links fail. The MAGIC BYTES decide: only a
+///   real JPG/PNG/WebP body is accepted, under its detected type;
+///   an HTML page or PDF fails the same check whatever it claims.
+///   Content-Encoding is decoded explicitly (gzip/deflate/br — some
+///   CDNs compress despite Accept-Encoding: identity, and the
+///   compressed bytes then fail magic-byte validation) with the
+///   size cap applied to the DECODED stream. The caller still
+///   strips metadata and applies the tenant quota exactly like an
+///   upload.
 ///
 /// Resolver/handler seams exist only so tests can prove the refusals
 /// without real DNS or network.
@@ -96,6 +106,32 @@ public sealed class RemoteImageFetcher
                 throw last ?? new SocketException((int)SocketError.HostNotFound);
             },
         };
+
+    /// <summary>Wraps the body stream in the decoders its
+    /// Content-Encoding names (applied in reverse order, per HTTP).
+    /// Unknown encodings pass through raw — magic-byte validation
+    /// then refuses whatever they actually are. The caller's size
+    /// cap reads the decoded stream, so a compression bomb is
+    /// refused at the cap, never buffered whole.</summary>
+    private static Stream DecodeContentEncoding(
+        Stream stream, ICollection<string> encodings)
+    {
+        var result = stream;
+        foreach (var encoding in encodings.Reverse())
+        {
+            result = encoding.Trim().ToLowerInvariant() switch
+            {
+                "gzip" or "x-gzip" => new System.IO.Compression.GZipStream(
+                    result, System.IO.Compression.CompressionMode.Decompress),
+                "deflate" => new System.IO.Compression.DeflateStream(
+                    result, System.IO.Compression.CompressionMode.Decompress),
+                "br" => new System.IO.Compression.BrotliStream(
+                    result, System.IO.Compression.CompressionMode.Decompress),
+                _ => result,
+            };
+        }
+        return result;
+    }
 
     /// <summary>True only for a globally routable unicast address.</summary>
     public static bool IsPublicAddress(IPAddress address)
@@ -203,8 +239,12 @@ public sealed class RemoteImageFetcher
                 };
                 using var request = new HttpRequestMessage(HttpMethod.Get, uri);
                 request.Headers.Accept.ParseAdd("image/jpeg, image/png, image/webp");
-                request.Headers.AcceptEncoding.ParseAdd("identity");
-                request.Headers.UserAgent.ParseAdd("Dastarkhwan/1.0 (+image import)");
+                request.Headers.AcceptEncoding.ParseAdd("gzip, deflate, br");
+                // Mozilla-compatible token: several stock-photo CDNs
+                // 403 unknown bot agents on otherwise public picture
+                // URLs; the agent still names itself honestly.
+                request.Headers.UserAgent.ParseAdd(
+                    "Mozilla/5.0 (compatible; Dastarkhwan/1.0; +image import)");
 
                 using var response = await client.SendAsync(
                     request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -224,16 +264,19 @@ public sealed class RemoteImageFetcher
                     return RemoteImageResult.Fail("media.link_unreachable",
                         "That picture link did not give a picture. Check the link opens the picture itself, or choose the picture from your phone instead.");
 
-                var mediaType = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant();
-                if (mediaType is not ("image/jpeg" or "image/jpg" or "image/png" or "image/webp"))
-                    return RemoteImageResult.Fail("media.link_not_image",
-                        "That link is not a JPG, PNG or WebP picture. Paste a link to the picture itself, not a web page.");
-                if (response.Content.Headers.ContentLength is { } declared && declared > maxBytes)
+                // Declared length is only an early refusal when the
+                // body is NOT compressed (a compressed length says
+                // nothing about the decoded size the cap governs).
+                var encodings = response.Content.Headers.ContentEncoding;
+                if (encodings.Count == 0
+                    && response.Content.Headers.ContentLength is { } declared
+                    && declared > maxBytes)
                     return RemoteImageResult.Fail("media.file_too_large",
                         $"That picture is too big. Please use one smaller than {Math.Max(1, maxBytes / (1024 * 1024))} MB.",
                         StatusCodes.Status413PayloadTooLarge);
 
-                await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+                await using var rawStream = await response.Content.ReadAsStreamAsync(timeout.Token);
+                await using var stream = DecodeContentEncoding(rawStream, encodings);
                 using var buffer = new MemoryStream();
                 var chunk = new byte[81920];
                 int read;
@@ -248,8 +291,14 @@ public sealed class RemoteImageFetcher
                 if (buffer.Length == 0)
                     return RemoteImageResult.Fail("media.link_not_image",
                         "That link gave an empty file, not a picture.");
-                return RemoteImageResult.Ok(buffer.ToArray(),
-                    mediaType == "image/jpg" ? "image/jpeg" : mediaType);
+                var bytes = buffer.ToArray();
+                // Magic bytes decide, never the claimed Content-Type
+                // or the URL extension (iStock-style CDN transcodes).
+                var kind = MediaFileValidator.Detect(bytes);
+                if (kind is not (MediaKind.Jpeg or MediaKind.Png or MediaKind.WebP))
+                    return RemoteImageResult.Fail("media.link_not_image",
+                        "That link is not a JPG, PNG or WebP picture. Paste a link to the picture itself, not a web page.");
+                return RemoteImageResult.Ok(bytes, MediaFileValidator.ContentTypeOf(kind.Value));
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -258,7 +307,7 @@ public sealed class RemoteImageFetcher
                 "That picture link took too long. Try again, or choose the picture from your phone instead.",
                 StatusCodes.Status504GatewayTimeout);
         }
-        catch (Exception e) when (e is HttpRequestException or SocketException or IOException)
+        catch (Exception e) when (e is HttpRequestException or SocketException or IOException or InvalidDataException)
         {
             return RemoteImageResult.Fail("media.link_unreachable",
                 "That picture link could not be reached. Check the link, or choose the picture from your phone instead.");

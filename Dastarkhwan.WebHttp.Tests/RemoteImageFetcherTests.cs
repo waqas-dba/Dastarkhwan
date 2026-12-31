@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Text;
 using Dastarkhwan.Web.Media;
@@ -155,5 +156,62 @@ public sealed class RemoteImageFetcherTests
         var result = await fetcher.FetchAsync("https://cdn.example.com/slow.png", Max);
         Assert.False(result.IsValid);
         Assert.Equal("media.link_timeout", result.ErrorCode);
+    }
+
+    // Owner live report (iStock link failed): stock-photo CDNs
+    // transcode silently and claim whatever the URL extension says.
+    // Magic bytes must decide, in both mismatch directions, and a
+    // generic octet-stream claim must not refuse a real picture.
+    [Theory]
+    [InlineData("image/webp")]           // JPEG bytes, WebP claim
+    [InlineData("application/octet-stream")]
+    [InlineData("binary/octet-stream")]
+    public async Task Istock_style_jpeg_with_wrong_claimed_type_is_fetched(string claimed)
+    {
+        var jpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 0x4A, 0x46, 0x49, 0x46, 0 };
+        var result = await Fetcher(_ => Image(jpeg, claimed)).FetchAsync(
+            "https://media.istockphoto.com/id/123456789/photo/biryani.jpg?s=612x612&w=0&k=20&c=abc123=",
+            Max);
+        Assert.True(result.IsValid);
+        Assert.Equal(jpeg, result.Content);
+        Assert.Equal("image/jpeg", result.ContentType);
+    }
+
+    [Fact]
+    public async Task Webp_bytes_under_a_jpg_url_claiming_jpeg_are_fetched_as_webp()
+    {
+        var webp = Encoding.ASCII.GetBytes("RIFF\x24\0\0\0WEBPVP8 ");
+        var result = await Fetcher(_ => Image(webp, "image/jpeg")).FetchAsync(
+            "https://media.istockphoto.com/id/123456789/photo/biryani.jpg?s=612x612&w=0&k=20&c=abc123=",
+            Max);
+        Assert.True(result.IsValid);
+        Assert.Equal("image/webp", result.ContentType);
+    }
+
+    [Fact]
+    public async Task Gzip_encoded_picture_body_is_decoded()
+    {
+        using var compressed = new MemoryStream();
+        using (var gzip = new GZipStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
+            gzip.Write(Png, 0, Png.Length);
+        var result = await Fetcher(_ =>
+        {
+            var response = Image(compressed.ToArray(), "image/png");
+            response.Content.Headers.ContentEncoding.Add("gzip");
+            return response;
+        }).FetchAsync("https://media.istockphoto.com/id/1/photo/x.jpg?s=612x612", Max);
+        Assert.True(result.IsValid);
+        Assert.Equal(Png, result.Content);
+        Assert.Equal("image/png", result.ContentType);
+    }
+
+    [Fact]
+    public async Task Pdf_body_claiming_to_be_a_picture_is_refused()
+    {
+        var result = await Fetcher(_ =>
+                Image(Encoding.ASCII.GetBytes("%PDF-1.4 fake"), "image/jpeg"))
+            .FetchAsync("https://cdn.example.com/not-a-picture.jpg", Max);
+        Assert.False(result.IsValid);
+        Assert.Equal("media.link_not_image", result.ErrorCode);
     }
 }

@@ -31,6 +31,11 @@ public sealed partial class SubscriptionService
         // must be a stored payment-proof upload in this tenant's
         // scope. Absent verifier (hand-built instances/tests) the
         // shape check above stands alone.
+        // Assign/delete race lock: stored-proof check + payment
+        // save are one act against the media delete scan.
+        await using var mediaLock = proofUrl is not null && _proofVerifier is not null
+            ? await _proofVerifier.AcquireMediaAssignmentLockAsync(tenantId, ct)
+            : null;
         if (proofUrl is not null && _proofVerifier is not null
             && !await _proofVerifier.IsStoredPaymentProofAsync(tenantId, proofUrl, ct))
             return Fail<ManualPaymentDto>("subscription.validation", "Payment proof must be this tenant's uploaded media URL.");

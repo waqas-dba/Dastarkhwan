@@ -633,6 +633,11 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
             || !IsOwnedBrandingValue(request.CoverUrl, row.CoverUrl, tenantId))
             return Fail<StoreDto>("store.validation",
                 "Logo and cover must be pictures uploaded to your own shop. Please upload the picture instead of pasting a link.");
+        // Assign/delete race lock: check + save below are one act
+        // against the media delete scan (same per-tenant lock).
+        await using var mediaLock = _mediaVerifier is null
+            ? null
+            : await _mediaVerifier.AcquireMediaAssignmentLockAsync(tenantId, ct);
         // Media lifecycle: a NEW logo/cover must be a real stored
         // public picture (existence + purpose), not merely a
         // well-shaped own-scope URL naming a deleted file or a

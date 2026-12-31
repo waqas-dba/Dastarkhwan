@@ -1500,6 +1500,21 @@ public interface IPaymentProofVerifier
 {
     Task<bool> IsStoredPaymentProofAsync(Guid tenantId, string proofUrl,
         CancellationToken ct = default);
+
+    /// <summary>Assign/delete race lock: proof submission holds this
+    /// per-tenant lock from the stored-proof check through the
+    /// payment save; the host delete path holds the same lock from
+    /// its reference scan through removal. Default: no-op (test
+    /// doubles).</summary>
+    Task<IAsyncDisposable> AcquireMediaAssignmentLockAsync(Guid tenantId,
+        CancellationToken ct = default)
+        => Task.FromResult<IAsyncDisposable>(NoOpMediaLock.Instance);
+
+    private sealed class NoOpMediaLock : IAsyncDisposable
+    {
+        public static readonly NoOpMediaLock Instance = new();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
 }
 
 /// <summary>

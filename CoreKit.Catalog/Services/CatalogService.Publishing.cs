@@ -24,6 +24,12 @@ public sealed partial class CatalogService
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(
             CatalogPermissionNames.Manage, fresh: true, ct);
         if (failure is not null) return failure;
+        // Assign/delete race lock: publishing freezes the draft's
+        // picture URLs into the live snapshot, so compose + snapshot
+        // save run under the same per-tenant media lock the delete
+        // path scans under — a picture cannot be deleted between
+        // compose reading it and the snapshot landing.
+        await using var mediaLock = await AcquireMediaLockAsync(scope!.TenantId, ct);
         var menu = await MenuRowAsync(scope!, menuId, ct);
         if (menu is null)
             return Fail<CatalogMenuDto>("catalog.not_found", "Menu was not found.", 404);

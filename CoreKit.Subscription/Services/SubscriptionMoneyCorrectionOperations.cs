@@ -183,11 +183,22 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
         Guid tenantId, string currency, CancellationToken ct)
     {
         var ledger = await CreditLedgerAsync(tenantId, currency, ct);
+        // One source per PAYMENT, FIFO by its earliest credit row:
+        // a payment can carry two OverpaymentCredit rows (settlement
+        // excess plus a plan-change conversion of its allocated
+        // part), and CreditRemainingFor already totals every row
+        // for the payment — listing it once per row would spend
+        // the same balance twice.
         return ledger
             .Where(x => x.Kind == MoneyCorrectionKind.OverpaymentCredit && x.PaymentId is not null)
-            .OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
-            .Select(x => (x.PaymentId!.Value, CreditRemainingFor(ledger, x.PaymentId!.Value)))
-            .Where(x => x.Item2 > 0m)
+            .GroupBy(x => x.PaymentId!.Value)
+            .Select(g => (SourcePaymentId: g.Key,
+                Remaining: CreditRemainingFor(ledger, g.Key),
+                Earliest: g.Min(x => x.CreatedAtUtc),
+                FirstId: g.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id).First().Id))
+            .Where(x => x.Remaining > 0m)
+            .OrderBy(x => x.Earliest).ThenBy(x => x.FirstId)
+            .Select(x => (x.SourcePaymentId, x.Remaining))
             .ToList();
     }
 
@@ -340,7 +351,28 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                 return true;
             }
         }
+        // Early-settled future period: bill stands Paid, plan
+        // change/entitlements/period wait for that period
+        // (settlement twin).
+        if (invoice.PeriodStartUtc > UtcNow
+            && subscription.PendingPlanVersionId is not null
+            && subscription.PendingChangeKind != PendingChangeKinds.Upgrade
+            && subscription.PendingChangeAtUtc is { } futureChangeAt
+            && invoice.PeriodStartUtc >= futureChangeAt) return false;
         if (invoice.PeriodEndUtc <= subscription.CurrentPeriodStartsAtUtc) return false;
+        // Credit settling a renewal that advances the period
+        // expires a pending upgrade first (settlement twin).
+        var upgradeBillEnd = subscription.PendingChangeKind == PendingChangeKinds.Upgrade
+            ? (await ScopedPlanChangeBillsAsync(subscription, ct))
+                .Select(x => (DateTime?)x.PeriodEndUtc).Max()
+            : null;
+        if (subscription.PendingChangeKind == PendingChangeKinds.Upgrade
+            && upgradeBillEnd is { } billEnd
+            && invoice.PeriodStartUtc >= billEnd)
+            await ExpirePendingUpgradeAsync(subscription,
+                "subscription.plan_change_expired",
+                "Pending upgrade expired because the renewal bill was settled by credit and the period advanced; "
+                + "request the upgrade again on the new period if still wanted.", ct);
         if (subscription.Status == SubscriptionStatus.Active
             && subscription.CurrentPeriodStartsAtUtc == invoice.PeriodStartUtc
             && subscription.CurrentPeriodEndsAtUtc == invoice.PeriodEndUtc) return false;
@@ -362,6 +394,7 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
                 subscription.GracePeriodDays = pending.GracePeriodDays;
                 subscription.PendingPlanVersionId = null; subscription.PendingBillingCycle = null;
                 subscription.PendingChangeAtUtc = null; subscription.PendingChangeRequestedAtUtc = null; subscription.PendingChangeKind = null;
+                await SupersedeAgreementForPlanChangeAsync(subscription, pending.Id, pending.PlanId, ct);
                 await AddAuditAsync(subscription.TenantId, "subscription.plan_changed", "subscription", subscription.Id, null, ct);
             }
         }
@@ -505,6 +538,28 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
             invoice.Status = InvoiceStatus.Void;
             invoice.ConcurrencyStamp = Guid.NewGuid();
             await ResolveAlertsForInvoiceAsync(invoice.Id, innerCt);
+            // Admin-voiding the pending upgrade's bill withdraws
+            // the change itself: markers clear so the shop can
+            // request again instead of deadlocking on a bill
+            // that no longer stands.
+            if (invoice.Purpose == "PlanChange")
+            {
+                var owner = await _db.Subscriptions.IgnoreQueryFilters()
+                    .FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId
+                        && x.TenantId == tenantId, innerCt);
+                if (owner is not null
+                    && owner.PendingChangeKind == PendingChangeKinds.Upgrade
+                    && owner.PendingPlanVersionId is not null
+                    && (owner.PendingChangeRequestedAtUtc is not { } reqAt
+                        || invoice.IssuedAtUtc >= reqAt))
+                {
+                    ClearPendingChangeMarkers(owner);
+                    await AddAuditAsync(tenantId, "subscription.plan_change_cancelled",
+                        "subscription", owner.Id,
+                        "Pending upgrade withdrawn because its bill was cancelled by the platform; "
+                        + "the shop can request the upgrade again.", innerCt);
+                }
+            }
             var row = StageCorrection(tenantId, invoice.SubscriptionId, invoice.Id, null,
                 MoneyCorrectionKind.VoidInvoice, 0m, invoice.Currency, 0,
                 request!.Reason, before, InvoiceFacts(invoice)
@@ -712,7 +767,59 @@ public sealed partial class SubscriptionService : ISubscriptionMoneyCorrectionSe
             // §8.5.3 point (d): grant credit serializes on the money
             // lock with every other credit-balance mutation.
             await LockCreditBalanceAsync(tenantId, innerCt);
+            // Like cash recording: a payment awaiting review is
+            // verified or rejected first — granting credit beside
+            // it would settle the bill under the waiting payment
+            // and strand the tenant's money in the queue.
+            if (await _db.Payments.IgnoreQueryFilters().AnyAsync(x =>
+                    x.InvoiceId == invoice.Id
+                    && x.Status == ManualPaymentStatus.PendingReview, innerCt))
+                return Fail<MoneyCorrectionDto>("subscription.payment_pending",
+                    "A payment for this invoice is already awaiting review; verify or reject it before granting credit.", 409);
+            // Legacy full-price upgrade bill reprices first, so
+            // credit is judged against the prorated difference.
+            if (invoice.Purpose == "PlanChange")
+            {
+                var owner = await _db.Subscriptions.IgnoreQueryFilters()
+                    .FirstOrDefaultAsync(x => x.Id == invoice.SubscriptionId
+                        && x.TenantId == tenantId, innerCt);
+                if (owner is not null)
+                    await NormalizeLegacyUpgradeBillAsync(owner, invoice, innerCt);
+            }
             var outstanding = invoice.Total - invoice.Paid;
+            if (invoice.Status == InvoiceStatus.Void)
+                return Fail<MoneyCorrectionDto>("subscription.invoice_settled",
+                    "This invoice was cancelled, so credit cannot be added to it.", 409);
+            // Already-settled bill: excess credit only, held for
+            // the next bill — no generic activation/period move
+            // over a bill that already settled.
+            if (invoice.Status == InvoiceStatus.Paid && outstanding <= 0m)
+            {
+                var settledBefore = InvoiceFacts(invoice);
+                var settledPayment = new ManualPayment
+                {
+                    Id = Guid.NewGuid(), TenantId = tenantId, InvoiceId = invoice.Id,
+                    IdempotencyKey = $"platform-credit-{Guid.NewGuid():N}",
+                    Amount = request.Amount, Currency = invoice.Currency, Method = "Credit",
+                    Reference = $"CREDIT-{invoice.Number}-{Guid.NewGuid():N}"[..40],
+                    PaidAtUtc = UtcNow, Remarks = CleanReason(request.Reason),
+                    Status = ManualPaymentStatus.Approved, Source = PaymentSource.PlatformRecorded,
+                    SubmittedAtUtc = UtcNow, SubmittedBy = ActorId,
+                    VerifiedAtUtc = UtcNow, VerifiedBy = ActorId,
+                    VerificationReason = CleanReason(request.Reason),
+                };
+                _db.Payments.Add(settledPayment);
+                StageCorrection(tenantId, invoice.SubscriptionId, invoice.Id, settledPayment.Id,
+                    MoneyCorrectionKind.OverpaymentCredit, request.Amount, invoice.Currency, 0,
+                    request.Reason, settledBefore,
+                    $"{InvoiceFacts(invoice)}; {CorrectionMoney(request.Amount, invoice.Currency)} credit held for the next bill (bill already settled; subscription unchanged)");
+                var settledRow = StageCorrection(tenantId, invoice.SubscriptionId, invoice.Id, settledPayment.Id,
+                    MoneyCorrectionKind.Credit, request.Amount, invoice.Currency, 0,
+                    request.Reason, settledBefore,
+                    $"{InvoiceFacts(invoice)}; credit of {CorrectionMoney(request.Amount, invoice.Currency)} granted as held balance (no money moved, subscription unchanged)");
+                await AddAuditAsync(tenantId, "payment.credit_granted", "payment", settledPayment.Id, request.Reason, innerCt);
+                return SubscriptionResult<MoneyCorrectionDto>.Success(ToCorrectionDto(settledRow));
+            }
             if (invoice.Status is not (InvoiceStatus.Issued or InvoiceStatus.Overdue) || outstanding <= 0m)
                 return Fail<MoneyCorrectionDto>("subscription.invoice_settled",
                     "This invoice has nothing still owed, so credit cannot be added to it.", 409);

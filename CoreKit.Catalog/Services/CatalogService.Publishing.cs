@@ -21,8 +21,13 @@ public sealed partial class CatalogService
     public async Task<CatalogResult<CatalogMenuDto>> PublishMenuAsync(
         Guid menuId, Guid? concurrencyStamp = null, CancellationToken ct = default)
     {
+        // branchPublish: a tenant catalog.manage caller takes the ordinary
+        // path unchanged; a branch-scoped caller (own-branch Sold/Price
+        // auto-live, owner 2027-01-01) is admitted carrying their managed
+        // branches and must pass the branch gate below before anything
+        // publishes. Unpublish does NOT pass this flag — tenant-only.
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
+            CatalogPermissionNames.Manage, fresh: true, ct, branchPublish: true);
         if (failure is not null) return failure;
         // Assign/delete race lock: publishing freezes the draft's
         // picture URLs into the live snapshot, so compose + snapshot
@@ -33,6 +38,25 @@ public sealed partial class CatalogService
         var menu = await MenuRowAsync(scope!, menuId, ct);
         if (menu is null)
             return Fail<CatalogMenuDto>("catalog.not_found", "Menu was not found.", 404);
+        // Branch gate, part 1 (before the no-change shortcut, so a branch
+        // caller outside the gate is refused even when nothing changed):
+        // the menu must already be live (usable snapshot, not archived)
+        // and serve at least one branch the caller manages. Every refusal
+        // is the plain forbidden — no structure/state detail leaks to a
+        // caller who may not publish this menu. The tenant path keeps its
+        // existing stamp/archived answers verbatim.
+        var managedBranchIds = scope!.BranchPublishBranchIds;
+        CatalogPublishedContent? branchLiveContent = null;
+        if (managedBranchIds is not null)
+        {
+            if (menu.Status == CatalogMenuStatus.Archived)
+                return Fail<CatalogMenuDto>(ForbiddenCode, ForbiddenMessage, 403);
+            branchLiveContent = await BranchPublishLiveContentAsync(scope, menu, ct);
+            if (branchLiveContent is null
+                || !await BranchPublishServesManagedBranchAsync(
+                    scope, menu, managedBranchIds, ct))
+                return Fail<CatalogMenuDto>(ForbiddenCode, ForbiddenMessage, 403);
+        }
         if (CheckStamp<CatalogMenuDto>(concurrencyStamp, menu.ConcurrencyStamp) is { } stale)
             return stale;
         if (menu.Status == CatalogMenuStatus.Archived)
@@ -65,6 +89,33 @@ public sealed partial class CatalogService
         }
 
         var composed = await ComposeForPublishAsync(scope!, menu, ct);
+        // Branch gate, part 2: the composed draft must equal the live
+        // snapshot except for exception legs on branches the caller
+        // manages (fresh-checked per differing branch). Judged BEFORE
+        // publish problems, so a pending structure change answers the
+        // plain 403, never a validation report about a publish this
+        // caller may not perform. A concurrent edit between compose and
+        // the snapshot save still loses on the menu concurrency stamp
+        // below (every content mutation touches it), so the diff judged
+        // here is the diff that lands.
+        if (managedBranchIds is not null)
+        {
+            var diffBranches = composed.Content is { } composedContent
+                && branchLiveContent is not null
+                    ? BranchExceptionDiffBranches(composedContent, branchLiveContent)
+                    : null;
+            if (diffBranches is null)
+                return Fail<CatalogMenuDto>(ForbiddenCode, ForbiddenMessage, 403);
+            var managed = managedBranchIds.ToHashSet();
+            foreach (var diffBranchId in diffBranches)
+            {
+                if (!managed.Contains(diffBranchId)
+                    || _branchGuard is null
+                    || !await _branchGuard.HasPermissionForBranchAsync(
+                        diffBranchId, CatalogPermissionNames.Manage, fresh: true, ct))
+                    return Fail<CatalogMenuDto>(ForbiddenCode, ForbiddenMessage, 403);
+            }
+        }
         // A product placed in several sections reports each of its problems
         // once per placement; the merchant reads distinct problems.
         var problems = composed.Problems

@@ -68,9 +68,11 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
         // The operations-entitled formula verbatim: PastDue is entitled
         // only inside grace, which EffectiveStatusOf already encodes by
         // mapping past-grace rows to Expired.
+        // A pending plan change never restricts the current plan
+        // (policy 2027-01-01): entitlements stay the pinned
+        // version's until the change actually takes effect.
         var entitled = effective is SubscriptionStatus.Active or SubscriptionStatus.Trialing
                 or SubscriptionStatus.PastDue
-            && row.PendingChangeKind != PendingChangeKinds.Upgrade
             && row.StartsAtUtc <= now && (row.CancelAtUtc is null || row.CancelAtUtc > now);
         var state = effective switch
         {
@@ -200,14 +202,7 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
     /// episodes are not current and never answer (nor veto). The
     /// value lookup itself is LookupValueAsync verbatim:
     /// unset/off/inactive-feature fail closed exactly like the
-    /// general reader. No operational entitlement is granted here.
-    /// D-175: this leg also bypasses the pending-upgrade
-    /// restriction that binds the general reader — phone alerts
-    /// (billing and security included) continue while an upgrade
-    /// bill is unpaid/awaiting verification, provided the plan
-    /// value is on. Deliberate: a shop that cannot trade until it
-    /// pays must still be reachable about the payment and about
-    /// account security.</summary>
+    /// general reader. No operational entitlement is granted here.</summary>
     public async Task<bool> HasFeatureForNotificationsAsync(
         Guid tenantId, string featureKey, CancellationToken ct = default)
     {
@@ -396,14 +391,10 @@ public sealed class SubscriptionEntitlementReader(SubscriptionDbContext db, Time
 
     private static bool IsEntitled(TenantSubscription row, DateTime now)
     {
-        // D-175 upgrade restriction: while an upgrade bill is
-        // unpaid/awaiting verification, normal subscription-
-        // entitled operations are restricted. Account, billing
-        // reads and payment submission do not pass through this
-        // reader and stay available. Verified payment (or
-        // cancelling the pending upgrade) clears the kind and
-        // lifts the restriction.
-        if (row.PendingChangeKind == PendingChangeKinds.Upgrade) return false;
+        // Policy 2027-01-01: a pending upgrade/downgrade never
+        // restricts the current plan — the pinned version's
+        // entitlements answer until the change takes effect
+        // (verified difference / admin acceptance / renewal).
         if (row.StartsAtUtc > now || row.CancelAtUtc is { } cancelAt && cancelAt <= now) return false;
         // BL-4 (D-066): for Active/Trialing rows the grace end is COMPUTED here
         // (the row is not yet PastDue, so no stored GraceEndsAtUtc exists), and

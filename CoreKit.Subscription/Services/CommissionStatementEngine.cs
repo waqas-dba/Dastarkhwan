@@ -1301,8 +1301,19 @@ internal sealed class CommissionStatementEngine
             all.Add((staged.Entity.PaymentId!.Value, staged.Entity.Kind,
                 staged.Entity.Amount, staged.Entity.CreatedAtUtc));
 
+        // One source per PAYMENT, FIFO by its earliest credit row
+        // (twin of SubscriptionService.CreditSourcesAsync): a
+        // payment can carry two OverpaymentCredit rows (settlement
+        // excess plus a plan-change conversion), and the spent /
+        // restored legs are per payment — netting them against
+        // each earn row separately double-counts the spend and
+        // understates (or, read the other way, misstates) the
+        // balance available to this statement.
         var earns = all.Where(x => x.Kind == MoneyCorrectionKind.OverpaymentCredit)
-            .OrderBy(x => x.CreatedAtUtc)
+            .GroupBy(x => x.PaymentId)
+            .Select(g => (PaymentId: g.Key, Earned: g.Sum(x => x.Amount),
+                Earliest: g.Min(x => x.CreatedAtUtc)))
+            .OrderBy(x => x.Earliest)
             .ThenBy(x => x.PaymentId.ToString("N"), StringComparer.Ordinal);
         var result = new List<(Guid, decimal)>();
         foreach (var earn in earns)
@@ -1315,7 +1326,7 @@ internal sealed class CommissionStatementEngine
             var restored = all.Where(x => x.PaymentId == earn.PaymentId
                     && x.Kind == MoneyCorrectionKind.CreditRestored)
                 .Sum(x => x.Amount);
-            var available = earn.Amount - spent + restored;
+            var available = earn.Earned - spent + restored;
             if (available > 0) result.Add((earn.PaymentId, available));
         }
         return result;

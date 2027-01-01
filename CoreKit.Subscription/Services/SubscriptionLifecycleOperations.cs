@@ -185,6 +185,18 @@ public sealed partial class SubscriptionService
                         // for a never-activated Pending episode) — legacy rows
                         // scheduled before cancellation voided at request time
                         // are cleaned up here instead of standing as dues.
+                        // Verified plan-change money converts to
+                        // held credit before the markers clear
+                        // (request-time cancellation twin).
+                        if (row.PendingPlanVersionId is not null)
+                        {
+                            foreach (var bill in await ScopedPlanChangeBillsAsync(row, ct))
+                                await ConvertPlanChangeBillToCreditAsync(row, bill,
+                                    paymentId: null,
+                                    "The subscription was cancelled, so this plan-change bill was withdrawn; "
+                                    + "its verified money is held as tenant credit (or refundable).", ct);
+                            ClearPendingChangeMarkers(row);
+                        }
                         await VoidOpenInvoicesAsync(row,
                             row.Status == SubscriptionStatus.Pending ? null : cancelAt, ct);
                         row.Status = SubscriptionStatus.Cancelled; row.CancelledAtUtc = now; row.ConcurrencyStamp = Guid.NewGuid();
@@ -196,6 +208,13 @@ public sealed partial class SubscriptionService
                     }
                     else if (row.Status == SubscriptionStatus.PastDue)
                     {
+                        // A pending upgrade does not survive expiry:
+                        // its verified part-payment becomes held
+                        // credit and the markers clear, so renewal
+                        // is never deadlocked beside it.
+                        await ExpirePendingUpgradeAsync(row,
+                            "subscription.plan_change_expired",
+                            "Pending upgrade expired because the subscription expired unpaid.", ct);
                         // The grace episode ends here, so the platform extension that lengthened
                         // it is consumed (D-041, owner's consume-once decision after the
                         // independent review): the counter resets, and a later revival starts
@@ -224,12 +243,26 @@ public sealed partial class SubscriptionService
                     else
                     {
                         var periodStart = row.CurrentPeriodEndsAtUtc!.Value;
-                        // D-175: a pending UPGRADE never applies at
-                        // rollover — only verified payment applies it.
-                        // Renewal proceeds on current terms, the
-                        // upgrade bill and restriction stand.
+                        // Policy 2027-01-01: a pending UPGRADE that
+                        // is still unpaid at renewal EXPIRES — it
+                        // never applies at rollover and does not
+                        // linger into the new cycle at a stale
+                        // prorated price. Its bill is withdrawn
+                        // (verified part-payments become account
+                        // credit, awaiting-review payments expire)
+                        // and renewal proceeds on the current plan;
+                        // the owner can request the upgrade again.
+                        await ExpirePendingUpgradeAsync(row,
+                            "subscription.plan_change_expired",
+                            "Pending upgrade expired unpaid at renewal; renewal proceeds on the current plan.", ct);
+                        // Honour PendingChangeAtUtc: a downgrade
+                        // dated after this period starts does not
+                        // apply at this rollover (early downgrade);
+                        // it stands for the period its date opens.
                         var changedPlan = row.PendingPlanVersionId.HasValue
-                            && row.PendingChangeKind != PendingChangeKinds.Upgrade;
+                            && row.PendingChangeKind != PendingChangeKinds.Upgrade
+                            && (row.PendingChangeAtUtc is null
+                                || row.PendingChangeAtUtc.Value <= periodStart);
                         var targetCycle = row.PendingBillingCycle ?? row.BillingCycle;
                         SubscriptionPlanVersion? version = changedPlan
                             ? await _db.PlanVersions.Include(x => x.Plan).FirstOrDefaultAsync(x => x.Id == row.PendingPlanVersionId!.Value, ct)
@@ -276,6 +309,7 @@ public sealed partial class SubscriptionService
                                 row.Currency = version.Currency; row.GracePeriodDays = version.GracePeriodDays;
                                 row.PendingPlanVersionId = null; row.PendingBillingCycle = null; row.PendingChangeAtUtc = null;
                                 row.PendingChangeRequestedAtUtc = null; row.PendingChangeKind = null;
+                                await SupersedeAgreementForPlanChangeAsync(row, version.Id, version.PlanId, ct);
                             }
                             else if (version.Id != row.PlanVersionId
                                 && await PendingDowngradeBlockAsync(row, version.Id, ct) is { } resnapshotBlock)

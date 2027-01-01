@@ -271,6 +271,35 @@ public sealed partial class SubscriptionService
         return agreement;
     }
 
+    /// <summary>A plan change that takes effect supersedes the
+    /// agreement negotiated for the old plan/version — including
+    /// a same-plan version change, where the governing-record
+    /// lookup (plan + cycle) would otherwise keep renewing at
+    /// the old agreed price forever and silently undo the
+    /// change. An agreement already naming the exact target
+    /// version stands. Caller saves; audited.</summary>
+    private async Task SupersedeAgreementForPlanChangeAsync(
+        TenantSubscription row, Guid targetVersionId, Guid targetPlanId,
+        CancellationToken ct)
+    {
+        var active = await _db.Agreements.IgnoreQueryFilters()
+            .Where(x => x.SubscriptionId == row.Id
+                && x.Status == AgreementStatus.Active
+                && !(x.PlanId == targetPlanId && x.PlanVersionId == targetVersionId))
+            .ToListAsync(ct);
+        foreach (var agreement in active)
+        {
+            agreement.Status = AgreementStatus.Superseded;
+            agreement.EndedAtUtc = UtcNow;
+            agreement.EndReason = "Superseded by a plan change; renewal follows the new plan's price.";
+            agreement.ConcurrencyStamp = Guid.NewGuid();
+            await AddAuditAsync(row.TenantId, "subscription.agreement_superseded",
+                "agreement", agreement.Id,
+                $"Agreement price {Money(agreement.AgreedPrice)} {agreement.Currency} "
+                + "superseded by the plan change taking effect; renewal follows the new plan's price.", ct);
+        }
+    }
+
     /// <summary>The governing agreement record for this subscription's
     /// plan/cycle, or null — regardless of validity window, so the
     /// explicit record fully supersedes legacy price inference (an

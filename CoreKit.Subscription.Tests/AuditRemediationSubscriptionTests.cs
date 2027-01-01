@@ -44,10 +44,17 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
         var (basic, pro, max) = await CreatePlansAsync();
         var tenantId = Guid.NewGuid();
         await ActivatePaidSubscriptionAsync(tenantId, basic, "audit-b02-void");
-        Assert.True((await _service.RequestChangeAsync(new ChangePlanRequest(pro, BillingCycle.Monthly))).IsSuccess);
-        var preIssued = await _service.RenewAsync();
+        var change = await _service.RequestChangeAsync(new ChangePlanRequest(pro, BillingCycle.Monthly));
+        Assert.True(change.IsSuccess);
+        // Renewal refuses beside a pending upgrade; the prorated
+        // difference bill (full cycle left: 2000-1000) is the bill.
+        var renew = await _service.RenewAsync();
+        Assert.False(renew.IsSuccess);
+        Assert.Equal("subscription.plan_change_pending", renew.Failure!.Code);
+        var preIssued = await _service.GetTenantInvoiceAsync(
+            change.Value!.PendingChangeInvoiceId!.Value);
         Assert.True(preIssued.IsSuccess);
-        Assert.Equal(2000m, preIssued.Value!.Total);
+        Assert.Equal(1000m, preIssued.Value!.Total);
         // B-14: the line names the billed (Pro) plan, not the outgoing Basic.
         Assert.Contains("Plan PRO", preIssued.Value.Lines.Single().Description);
 
@@ -71,8 +78,10 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
         var (basic, pro, max) = await CreatePlansAsync();
         var tenantId = Guid.NewGuid();
         await ActivatePaidSubscriptionAsync(tenantId, basic, "audit-b02-paid");
-        Assert.True((await _service.RequestChangeAsync(new ChangePlanRequest(pro, BillingCycle.Monthly))).IsSuccess);
-        var preIssued = await _service.RenewAsync();
+        var change = await _service.RequestChangeAsync(new ChangePlanRequest(pro, BillingCycle.Monthly));
+        Assert.True(change.IsSuccess);
+        var preIssued = await _service.GetTenantInvoiceAsync(
+            change.Value!.PendingChangeInvoiceId!.Value);
         Assert.True(preIssued.IsSuccess);
         // Paid-but-unapplied (direct row edit: settlement would normally
         // apply the change, so this is the unpublished-target state).
@@ -96,8 +105,10 @@ public sealed class AuditRemediationSubscriptionTests : IDisposable
         var (basic, pro, max) = await CreatePlansAsync();
         var tenantId = Guid.NewGuid();
         await ActivatePaidSubscriptionAsync(tenantId, basic, "audit-b02-pending");
-        Assert.True((await _service.RequestChangeAsync(new ChangePlanRequest(pro, BillingCycle.Monthly))).IsSuccess);
-        var preIssued = await _service.RenewAsync();
+        var change = await _service.RequestChangeAsync(new ChangePlanRequest(pro, BillingCycle.Monthly));
+        Assert.True(change.IsSuccess);
+        var preIssued = await _service.GetTenantInvoiceAsync(
+            change.Value!.PendingChangeInvoiceId!.Value);
         Assert.True(preIssued.IsSuccess);
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             preIssued.Value!.Id, "BankTransfer", "REF-audit-b02-pending-2",

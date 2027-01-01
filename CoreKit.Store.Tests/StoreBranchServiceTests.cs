@@ -387,6 +387,88 @@ public sealed class StoreBranchServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Draft_activation_enforces_current_limit_and_usage_counts_non_closed()
+    {
+        var (tenantId, _) = await SetupAsync(branchLimit: 2);
+        var first = await CreateBranchAsync("One");
+        var second = await CreateBranchAsync("Two");
+        var service = Service();
+        await CompletenessSeed.OpenBranchAsync(service, _entitlements, first.Id);
+        await CompletenessSeed.CompleteBranchAsync(service, _entitlements, second.Id);
+
+        // Downgrade to 1: the Active branch is grandfathered, but
+        // opening the Draft is an addition over the current limit.
+        _entitlements.ScriptNumeric("store.max_branches", 1);
+        service = Service(); // fresh gate reads the downgraded limit
+        var refused = await service.ActivateBranchAsync(second.Id,
+            new ChangeBranchStatusRequest());
+        Assert.False(refused.IsSuccess);
+        Assert.Equal("store.branch_limit_reached", refused.Failure!.Code);
+        Assert.Equal(StoreBranchStatus.Draft,
+            (await service.GetBranchAsync(second.Id)).Value!.Status);
+        Assert.Equal(StoreBranchStatus.Active,
+            (await service.GetBranchAsync(first.Id)).Value!.Status);
+
+        // Downgrade impact usage counts non-Closed (Active+Draft),
+        // matching the creation gate — not Active alone.
+        var usage = await new StoreResolver(_db).GetUsageAsync(tenantId);
+        Assert.Equal(2, usage!.ActiveBranches);
+
+        // Suspended->Active return is not gated by the limit.
+        Assert.True((await service.SetMainBranchAsync(second.Id)).IsSuccess);
+        Assert.True((await service.SuspendBranchAsync(first.Id,
+            new ChangeBranchStatusRequest())).IsSuccess);
+        var back = await service.ReactivateBranchAsync(first.Id,
+            new ChangeBranchStatusRequest());
+        Assert.True(back.IsSuccess, back.Failure?.Message);
+    }
+
+    [Fact]
+    public async Task Suspend_then_draft_activate_then_reactivate_cannot_bypass_limit()
+    {
+        var (tenantId, _) = await SetupAsync(branchLimit: 2);
+        var first = await CreateBranchAsync("One");
+        var second = await CreateBranchAsync("Two");
+        var service = Service();
+        await CompletenessSeed.OpenBranchAsync(service, _entitlements, first.Id);
+        await CompletenessSeed.CompleteBranchAsync(service, _entitlements, second.Id);
+
+        // Downgrade to 1, then try the bypass: suspend the Active
+        // branch to free its slot, open the Draft, reactivate.
+        // The Draft gate counts non-Closed others (the Suspended
+        // branch included), matching creation/usage.
+        _entitlements.ScriptNumeric("store.max_branches", 1);
+        service = Service();
+        Assert.True((await service.SetMainBranchAsync(second.Id)).IsSuccess);
+        Assert.True((await service.SuspendBranchAsync(first.Id,
+            new ChangeBranchStatusRequest())).IsSuccess);
+        var refused = await service.ActivateBranchAsync(second.Id,
+            new ChangeBranchStatusRequest());
+        Assert.False(refused.IsSuccess);
+        Assert.Equal("store.branch_limit_reached", refused.Failure!.Code);
+        Assert.Equal(StoreBranchStatus.Draft,
+            (await service.GetBranchAsync(second.Id)).Value!.Status);
+
+        // Reactivating the suspended branch still works, and only
+        // one branch is Active — never two over the limit.
+        var back = await service.ReactivateBranchAsync(first.Id,
+            new ChangeBranchStatusRequest());
+        Assert.True(back.IsSuccess, back.Failure?.Message);
+        Assert.Equal(StoreBranchStatus.Active,
+            (await service.GetBranchAsync(first.Id)).Value!.Status);
+        Assert.Equal(2, (await new StoreResolver(_db).GetUsageAsync(tenantId))!
+            .ActiveBranches);
+
+        // Closing the other branch frees the slot for real.
+        Assert.True((await service.CloseBranchAsync(first.Id,
+            new ChangeBranchStatusRequest())).IsSuccess);
+        var opened = await service.ActivateBranchAsync(second.Id,
+            new ChangeBranchStatusRequest());
+        Assert.True(opened.IsSuccess, opened.Failure?.Message);
+        Assert.Equal(StoreBranchStatus.Active, opened.Value!.Status);
+    }
+
+    [Fact]
     public async Task Branch_writes_are_blocked_once_the_store_is_closed_but_reads_still_work()
     {
         await SetupAsync();

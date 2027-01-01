@@ -13,9 +13,9 @@ namespace CoreKit.Subscription.Tests;
 /// <summary>
 /// D-175: default plan VERSION auto-assignment, merchant
 /// self-selection retired, kitchen-board verdict, and the owner
-/// extension plan-change policies (upgrade full-price/restricted
-/// until verified, downgrade scheduled at renewal, cycle
-/// preserved, one pending change maximum).
+/// extension plan-change policies (upgrade prorated difference,
+/// current plan unrestricted while pending, downgrade scheduled
+/// at renewal, cycle preserved, one pending change maximum).
 /// </summary>
 public sealed class DefaultPlanAndPlanChangeTests : IDisposable
 {
@@ -293,7 +293,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
     // ---------------- plan change policies ----------------
 
     [Fact]
-    public async Task Upgrade_full_price_restricted_until_verified_then_applies_preserving_renewal()
+    public async Task Upgrade_prorated_difference_current_plan_unrestricted_then_applies_preserving_renewal()
     {
         var (_, basic) = await PublishedPlanAsync("BASIC", 1000m, kitchen: false);
         var (_, pro) = await PublishedPlanAsync("PRO", 2000m, kitchen: true);
@@ -312,23 +312,32 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         // FE reconciliation fields on the pending-change payload.
         Assert.Equal("Upgrade", change.Value.PendingChangeDirection);
         Assert.Equal(2000m, change.Value.PendingChangePrice);
-        Assert.True(change.Value.OperationsRestricted);
-        Assert.Equal("upgrade_payment_pending", change.Value.RestrictionReason);
+        Assert.False(change.Value.OperationsRestricted);
+        Assert.Null(change.Value.RestrictionReason);
+        // Calculation facts: full cycle left, difference due.
+        Assert.Equal(1000m, change.Value.PendingChangeCurrentPrice);
+        Assert.Equal(2000m, change.Value.PendingChangeNewPrice);
+        Assert.Equal(30, change.Value.PendingChangeDaysLeft);
+        Assert.Equal(30, change.Value.PendingChangeDaysInPeriod);
+        Assert.Equal(1000m, change.Value.PendingChangeAmountDue);
+        Assert.Equal(1000m, change.Value.PendingChangeAmountOutstanding);
+        Assert.False(change.Value.PendingChangeAwaitingAdminAcceptance);
         Assert.Equal(renewal, change.Value.CurrentPeriodEndsAtUtc);
         Assert.Equal(basic, change.Value.PlanVersionId); // not yet applied
 
         var invoice = await _db.Invoices.IgnoreQueryFilters()
             .SingleAsync(x => x.Id == change.Value.PendingChangeInvoiceId);
-        Assert.Equal(2000m, invoice.Total); // full price, no proration
+        Assert.Equal(1000m, invoice.Total); // prorated difference, not full price
         Assert.Equal("PlanChange", invoice.Purpose);
         Assert.Equal(renewal, invoice.PeriodEndUtc);
 
-        // Restricted: reader + operations gate refuse, kitchen paused.
-        Assert.False(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
-        Assert.Equal("paused", (await _reader.GetKitchenBoardAccessAsync(tenantId)).State);
+        // Not restricted: current (Basic) entitlements answer,
+        // kitchen stays Basic's explicit off, operations entitled.
+        Assert.True(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
+        Assert.Equal("not_included", (await _reader.GetKitchenBoardAccessAsync(tenantId)).State);
         var ops = await _service.GetOperationsEntitledAsync();
-        Assert.False(ops.Value!.IsEntitled);
-        Assert.Equal("upgrade_payment_pending", ops.Value.ReasonCode);
+        Assert.True(ops.Value!.IsEntitled);
+        Assert.Equal("entitled", ops.Value.ReasonCode);
         // Billing read preserved.
         Assert.True((await _service.ListTenantInvoicesAsync(1, 10)).Items.Count >= 2);
 
@@ -343,8 +352,9 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
             invoice.Id, "BankTransfer", "REF-up1-upgrade", _time.Now.UtcDateTime,
             invoice.Total, null, "up1-pay", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Message);
-        // Awaiting verification still restricted.
-        Assert.False(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
+        // Awaiting verification: still Basic, still working.
+        Assert.True(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
+        Assert.Equal("not_included", (await _reader.GetKitchenBoardAccessAsync(tenantId)).State);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
             new VerifyManualPaymentRequest())).IsSuccess);
         _db.ChangeTracker.Clear();
@@ -362,7 +372,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
     }
 
     [Fact]
-    public async Task Upgrade_rejected_payment_never_applies_and_cancel_lifts_restriction()
+    public async Task Upgrade_rejected_payment_never_applies_and_cancel_voids_bill()
     {
         var (_, basic) = await PublishedPlanAsync("BASIC", 1000m);
         var (_, pro) = await PublishedPlanAsync("PRO", 2000m);
@@ -375,12 +385,8 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         var invoiceId = change.Value!.PendingChangeInvoiceId!.Value;
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             invoiceId, "BankTransfer", "REF-up2-upgrade", _time.Now.UtcDateTime,
-            2000m, null, "up2-pay", SenderName: "Test Sender", SenderMobile: "03001234567"));
+            1000m, null, "up2-pay", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(payment.IsSuccess, payment.Failure?.Message);
-        // Cancel refused while payment under review.
-        var cancelEarly = await _service.CancelPendingPlanChangeAsync();
-        Assert.False(cancelEarly.IsSuccess);
-        Assert.Equal("subscription.payment_pending", cancelEarly.Failure!.Code);
         Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, false,
             new VerifyManualPaymentRequest("wrong reference"))).IsSuccess);
         _db.ChangeTracker.Clear();
@@ -388,8 +394,8 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
             .SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(basic, row.PlanVersionId);
         Assert.Equal(PendingChangeKinds.Upgrade, row.PendingChangeKind);
-        Assert.False(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
-        // Cancel now: invoice voided, restriction lifted.
+        Assert.True(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
+        // Cancel now: invoice voided, current plan untouched.
         var cancelled = await _service.CancelPendingPlanChangeAsync();
         Assert.True(cancelled.IsSuccess, cancelled.Failure?.Message);
         _db.ChangeTracker.Clear();
@@ -461,7 +467,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
     // ---------------- fix cycle 1 (independent review P1/P2) ----------------
 
     [Fact]
-    public async Task Cancel_upgrade_voids_only_its_own_bill_preexisting_planchange_renewal_survives()
+    public async Task Cancel_upgrade_voids_its_bill_and_future_renewal_was_superseded()
     {
         var (_, basic) = await PublishedPlanAsync("BASIC", 1000m);
         var (_, pro) = await PublishedPlanAsync("PRO", 2000m);
@@ -499,11 +505,12 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         _db.ChangeTracker.Clear();
         Assert.Equal(InvoiceStatus.Void, (await _db.Invoices.IgnoreQueryFilters()
             .SingleAsync(x => x.Id == upgradeInvoiceId)).Status);
-        // The unrelated bill stands, still payable.
+        // The future-period bill was superseded at upgrade
+        // request (priced from the old plan beside the change it
+        // would undercharge); renewal reissues at the right price.
         var survivor = await _db.Invoices.IgnoreQueryFilters()
             .SingleAsync(x => x.Id == preexisting.Id);
-        Assert.Equal(InvoiceStatus.Issued, survivor.Status);
-        Assert.Equal(1000m, survivor.Total - survivor.Paid);
+        Assert.Equal(InvoiceStatus.Void, survivor.Status);
         Assert.True(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
     }
 
@@ -553,7 +560,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
             new ChangePlanRequest(pro, BillingCycle.Monthly));
         Assert.True(change.IsSuccess, change.Failure?.Message);
         var invoiceId = change.Value!.PendingChangeInvoiceId!.Value;
-        Assert.False(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
+        Assert.True(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
 
         // Archive lands despite the guard (legacy row / direct data /
         // race): flip the stored status behind the service's back.
@@ -571,7 +578,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         _db.ChangeTracker.Clear();
 
         // Never stranded: still on Basic, pending cleared,
-        // restriction lifted, bill voided at Paid 0.
+        // bill voided at Paid 0.
         var row = await _db.Subscriptions.IgnoreQueryFilters()
             .SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(basic, row.PlanVersionId);
@@ -582,7 +589,8 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
             .SingleAsync(x => x.Id == invoiceId);
         Assert.Equal(InvoiceStatus.Void, invoice.Status);
         Assert.Equal(0m, invoice.Paid);
-        // The verified 2000 is held credit sourced to the payment.
+        // The verified 2000 (1000 difference + 1000 overpay) is
+        // held credit sourced to the payment.
         var credit = await _db.MoneyCorrections.IgnoreQueryFilters()
             .Where(x => x.TenantId == tenantId
                 && x.Kind == MoneyCorrectionKind.OverpaymentCredit)
@@ -730,7 +738,7 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
     // ---------------- tenant-UI audit mismatches ----------------
 
     [Fact]
-    public async Task Renewal_rollover_never_grants_pending_upgrade_before_payment()
+    public async Task Renewal_expires_unpaid_pending_upgrade_and_bills_current_plan()
     {
         var (_, basic) = await PublishedPlanAsync("BASIC", 1000m);
         var (_, pro) = await PublishedPlanAsync("PRO", 2000m, kitchen: true);
@@ -742,39 +750,38 @@ public sealed class DefaultPlanAndPlanChangeTests : IDisposable
         Assert.True(change.IsSuccess, change.Failure?.Message);
         var upgradeInvoiceId = change.Value!.PendingChangeInvoiceId!.Value;
 
-        // Renewal rolls while the upgrade bill is unpaid: renewal
-        // proceeds on CURRENT terms, the pending upgrade and the
-        // whole-shop restriction stand, no target entitlements.
+        // Renewal rolls while the upgrade difference is unpaid:
+        // the pending upgrade expires, its bill voids, renewal
+        // bills the current (Basic) plan, Basic keeps working.
         _time.Now = _time.Now.AddDays(31);
         await _service.ProcessDueAsync(50);
         _db.ChangeTracker.Clear();
         var rolled = await _db.Subscriptions.IgnoreQueryFilters()
             .SingleAsync(x => x.TenantId == tenantId);
         Assert.Equal(basic, rolled.PlanVersionId);
-        Assert.Equal(pro, rolled.PendingPlanVersionId);
-        Assert.Equal(PendingChangeKinds.Upgrade, rolled.PendingChangeKind);
-        Assert.False(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
-        Assert.Equal("paused", (await _reader.GetKitchenBoardAccessAsync(tenantId)).State);
+        Assert.Null(rolled.PendingPlanVersionId);
+        Assert.Null(rolled.PendingChangeKind);
+        Assert.Equal(InvoiceStatus.Void, (await _db.Invoices.IgnoreQueryFilters()
+            .SingleAsync(x => x.Id == upgradeInvoiceId)).Status);
+        var renewalBill = await _db.Invoices.IgnoreQueryFilters()
+            .Where(x => x.SubscriptionId == rolled.Id && x.Purpose == "Renewal")
+            .SingleAsync();
+        Assert.Equal(1000m, renewalBill.Total);
+        Assert.True(await _db.AuditLogs.IgnoreQueryFilters().AnyAsync(x =>
+            x.TenantId == tenantId
+            && x.Operation == "subscription.plan_change_expired"));
+        // PastDue inside grace: Basic entitlements still answer.
+        Assert.True(await _reader.HasFeatureAsync(tenantId, "store.digital_menu"));
         _tenant.Id = tenantId;
         var ops = await _service.GetOperationsEntitledAsync();
-        Assert.False(ops.Value!.IsEntitled);
-        Assert.Equal("upgrade_payment_pending", ops.Value.ReasonCode);
-        // Billing read-only preserved while restricted.
-        Assert.True((await _service.ListTenantInvoicesAsync(1, 10)).Items.Count >= 2);
-        Assert.True((await _service.GetCurrentAsync()).Value!.OperationsRestricted);
+        Assert.True(ops.Value!.IsEntitled);
 
-        // Verified payment after rollover still applies the target.
+        // The expired upgrade bill can no longer be paid.
         var payment = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(
             upgradeInvoiceId, "BankTransfer", "REF-roll1-upgrade",
-            _time.Now.UtcDateTime, 2000m, null, "roll1-pay", SenderName: "Test Sender", SenderMobile: "03001234567"));
-        Assert.True(payment.IsSuccess, payment.Failure?.Message);
-        Assert.True((await _service.VerifyPaymentAsync(payment.Value!.Id, true,
-            new VerifyManualPaymentRequest())).IsSuccess);
-        _db.ChangeTracker.Clear();
-        var after = await _db.Subscriptions.IgnoreQueryFilters()
-            .SingleAsync(x => x.TenantId == tenantId);
-        Assert.Equal(pro, after.PlanVersionId);
-        Assert.Null(after.PendingPlanVersionId);
+            _time.Now.UtcDateTime, 1000m, null, "roll1-pay", SenderName: "Test Sender", SenderMobile: "03001234567"));
+        Assert.False(payment.IsSuccess);
+        Assert.Equal("subscription.invoice_settled", payment.Failure!.Code);
     }
 
     [Fact]

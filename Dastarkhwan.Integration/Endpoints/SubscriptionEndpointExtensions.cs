@@ -340,6 +340,13 @@ public static class SubscriptionEndpointExtensions
         group.MapPost("/{tenantId:guid}/payments/record-cash", async (Guid tenantId, RecordCashPaymentRequest request, ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.RecordCashPaymentAsync(tenantId, request, ct)))
             .RequirePlatformScopePermission("platform.subscriptions.manage");
+        // Plan-change policy 2027-01-01: accept a pending upgrade
+        // with nothing outstanding (zero-due prorated difference).
+        // Acceptance never substitutes for verified payment — the
+        // service refuses while any amount is still owed.
+        group.MapPost("/{tenantId:guid}/plan-change/accept", async (Guid tenantId, AcceptPlanChangeRequest? request, ISubscriptionService service, CancellationToken ct) =>
+            ToHttp(await service.AcceptPendingPlanChangeAsync(tenantId, request ?? new AcceptPlanChangeRequest(), ct)))
+            .RequirePlatformScopePermission("platform.subscriptions.manage");
         // MVP-05 money corrections (platform admin only, audited):
         // void invoice/payment, credit, refund record, extend paid
         // period, plus the correction + tenant-payment history reads

@@ -1083,7 +1083,7 @@ public sealed class SubscriptionServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Plan_change_is_priced_at_renewal_and_applies_when_the_renewal_is_paid()
+    public async Task Upgrade_is_priced_as_prorated_difference_and_applies_when_verified()
     {
         await AddFeaturesAsync();
         var basic = await CreatePublishedPlanAsync("BASIC", trialDays: 0);
@@ -1096,21 +1096,25 @@ public sealed class SubscriptionServiceTests : IDisposable
 
         var change = await _service.RequestChangeAsync(new ChangePlanRequest(pro.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, AtNextRenewal: true));
         Assert.True(change.IsSuccess);
-        // Still on the old plan until renewal (D-025).
+        // Still on the old plan until the difference is verified;
+        // renewal billing refuses beside the pending upgrade.
         Assert.Equal(basic.Value.PublishedVersionId, change.Value!.PlanVersionId);
+        Assert.Equal(1000m, change.Value.PendingChangeAmountDue);
+        var renew = await _service.RenewAsync();
+        Assert.False(renew.IsSuccess);
+        Assert.Equal("subscription.plan_change_pending", renew.Failure!.Code);
 
-        var renewal = await _service.RenewAsync();
-        Assert.True(renewal.IsSuccess);
-        Assert.Equal(2000m, renewal.Value!.Total);
-        var afterRenewalInvoice = await _service.GetCurrentAsync();
-        Assert.Equal(basic.Value.PublishedVersionId, afterRenewalInvoice.Value!.PlanVersionId);
-
-        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id, "BankTransfer", "REF-PRO", _time.Now.UtcDateTime, 2000m, null, "key-pro", SenderName: "Test Sender", SenderMobile: "03001234567"));
+        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(change.Value.PendingChangeInvoiceId!.Value, "BankTransfer", "REF-PRO", _time.Now.UtcDateTime, 1000m, null, "key-pro", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(pay2.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(pay2.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var current = await _service.GetCurrentAsync();
         Assert.Equal(pro.Value.PublishedVersionId, current.Value!.PlanVersionId);
         Assert.Equal(2000m, current.Value.AgreedPrice);
+
+        // Renewal then bills the full new price.
+        var renewal = await _service.RenewAsync();
+        Assert.True(renewal.IsSuccess);
+        Assert.Equal(2000m, renewal.Value!.Total);
     }
 
     [Fact]
@@ -1135,20 +1139,19 @@ public sealed class SubscriptionServiceTests : IDisposable
         var change = await _service.RequestChangeAsync(new ChangePlanRequest(pro.Value!.PublishedVersionId!.Value, BillingCycle.Monthly, AtNextRenewal: true));
         Assert.True(change.IsSuccess);
 
-        // Paying that pre-change invoice settles it and advances the period, but must not
-        // apply the new plan at the old plan's price (F-03).
+        // The pre-change renewal bill was superseded by the plan
+        // change (priced from the old plan, it must not apply the
+        // new plan at the old price — F-03): it is void and no
+        // longer payable; renewal reissues at the new price.
         var payEarly = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(earlyRenewal.Value.Id, "BankTransfer", "REF-EARLY-2", _time.Now.UtcDateTime, 1000m, null, "key-early-2", SenderName: "Test Sender", SenderMobile: "03001234567"));
-        Assert.True(payEarly.IsSuccess);
-        Assert.True((await _service.VerifyPaymentAsync(payEarly.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
+        Assert.False(payEarly.IsSuccess);
         var afterEarly = await _service.GetCurrentAsync();
         Assert.Equal(basic.Value.PublishedVersionId, afterEarly.Value!.PlanVersionId);
         Assert.Equal(1000m, afterEarly.Value.AgreedPrice);
+        Assert.Equal(pro.Value.PublishedVersionId, afterEarly.Value.PendingPlanVersionId);
 
-        // The change stays pending and applies from the next newly priced invoice.
-        var renewal = await _service.RenewAsync();
-        Assert.True(renewal.IsSuccess);
-        Assert.Equal(2000m, renewal.Value!.Total);
-        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(renewal.Value.Id, "BankTransfer", "REF-EARLY-3", _time.Now.UtcDateTime, 2000m, null, "key-early-3", SenderName: "Test Sender", SenderMobile: "03001234567"));
+        // Paying the prorated difference bill applies the upgrade.
+        var pay2 = await _service.SubmitPaymentAsync(new SubmitManualPaymentRequest(change.Value!.PendingChangeInvoiceId!.Value, "BankTransfer", "REF-EARLY-3", _time.Now.UtcDateTime, change.Value.PendingChangeAmountDue!.Value, null, "key-early-3", SenderName: "Test Sender", SenderMobile: "03001234567"));
         Assert.True(pay2.IsSuccess);
         Assert.True((await _service.VerifyPaymentAsync(pay2.Value!.Id, true, new VerifyManualPaymentRequest())).IsSuccess);
         var current = await _service.GetCurrentAsync();

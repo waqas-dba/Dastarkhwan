@@ -300,8 +300,7 @@ public sealed partial class SubscriptionService
         // pending plan change cannot be paused or archived either —
         // mirror of the default guard above. Archiving an upgrade
         // target stranded a verified payment (invoice Paid, change
-        // never applies, restriction forever, cancel refused as
-        // paid); archiving a scheduled-downgrade target stranded
+        // never applies); archiving a scheduled-downgrade target stranded
         // the renewal the same way. The pending changes must apply
         // or be cancelled first, as a deliberate act.
         // Platform/system operation: cross-tenant by design (permission-guarded).

@@ -338,6 +338,10 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
                 if (!result.IsSuccess)
                 {
                     await tx.RollbackAsync(ct);
+                    // A refused operation writes nothing — including
+                    // staged entities a later save on this scoped
+                    // context could otherwise commit by accident.
+                    _db.ChangeTracker.Clear();
                     return result;
                 }
 
@@ -583,23 +587,25 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         foreach (var invoice in open.Where(x => periodStartAtOrAfter is null
                      || x.PeriodStartUtc >= periodStartAtOrAfter.Value))
         {
-            // Applied overpayment credit on a voided bill returns to
-            // the tenant's credit balance, never stranded (must-fix 2).
-            await RestoreAppliedCreditAsync(invoice,
-                "Invoice voided; applied overpayment credit returned to the balance.", ct);
-            invoice.Status = InvoiceStatus.Void; invoice.ConcurrencyStamp = Guid.NewGuid();
-            var pendingPayments = await _db.Payments.IgnoreQueryFilters()
-                .Where(x => x.InvoiceId == invoice.Id && x.Status == ManualPaymentStatus.PendingReview)
-                .ToListAsync(ct);
-            foreach (var payment in pendingPayments)
-            {
-                payment.Status = ManualPaymentStatus.Expired; payment.ConcurrencyStamp = Guid.NewGuid();
-                await AddAuditAsync(row.TenantId, "payment.expired", "payment", payment.Id,
-                    "Invoice was voided; the pending payment can no longer settle.", ct);
-            }
-            await ResolveAlertsForInvoiceAsync(invoice.Id, ct);
-            await AddAuditAsync(row.TenantId, "invoice.voided", "invoice", invoice.Id,
+            // Applied credit returns to the balance AND verified
+            // part-payments convert to held credit (awaiting-
+            // review payments expire): voiding a bill never
+            // strands money already verified on it.
+            var (credited, stranded) = await ConvertPlanChangeBillToCreditAsync(
+                row, invoice, paymentId: null,
                 voidReason ?? "Subscription ended before this invoice's period was consumed.", ct);
+            if (stranded > 0m)
+            {
+                invoice.Status = InvoiceStatus.Void;
+                invoice.ConcurrencyStamp = Guid.NewGuid();
+                _logger?.LogWarning(
+                    "Voided invoice {InvoiceId} for tenant {TenantId} carries {Stranded} {Currency} with no payment source to credit from; support refund needed.",
+                    invoice.Id, row.TenantId, stranded, invoice.Currency);
+                await AddAuditAsync(row.TenantId, "invoice.voided", "invoice", invoice.Id,
+                    (voidReason ?? "Subscription ended before this invoice's period was consumed.")
+                    + $" {CorrectionMoney(stranded, invoice.Currency)} on it has no payment source to credit from and needs support to refund.", ct);
+            }
+            _ = credited;
         }
     }
 
@@ -687,6 +693,7 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
         Guid? pendingPlanId = null;
         Guid? pendingChangeInvoiceId = null;
         decimal? pendingChangePrice = null;
+        PendingChangeFacts? pendingFacts = null;
         if (row.PendingPlanVersionId is { } pendingId)
         {
             var pending = await _db.PlanVersions.AsNoTracking().Where(x => x.Id == pendingId)
@@ -697,19 +704,25 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             pendingChangePrice = pending is null ? null
                 : (row.PendingBillingCycle ?? row.BillingCycle) == BillingCycle.Annual
                     ? pending.AnnualPrice : pending.MonthlyPrice;
-            // D-175 upgrade: name the open upgrade bill so Plan &
-            // bills can take the owner straight to payment. Scoped
-            // to bills issued for THIS request (P1-1 family): an
-            // unrelated pre-existing open PlanChange bill must never
-            // be named as the upgrade bill.
+            // The pending change's calculation facts (policy
+            // 2027-01-01), derived from the markers + the upgrade
+            // bill — no extra storage. The bill is scoped to THIS
+            // request (P1-1 family) and includes a zero-due bill
+            // born Paid awaiting admin acceptance.
+            SubscriptionInvoice? bill = null;
             if (row.PendingChangeKind == PendingChangeKinds.Upgrade)
-                pendingChangeInvoiceId = await _db.Invoices.IgnoreQueryFilters().AsNoTracking()
+            {
+                bill = (await _db.Invoices.IgnoreQueryFilters().AsNoTracking()
                     .Where(x => x.SubscriptionId == row.Id && x.Purpose == "PlanChange"
-                        && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue)
+                        && x.Status != InvoiceStatus.Void
                         && (row.PendingChangeRequestedAtUtc == null
                             || x.IssuedAtUtc >= row.PendingChangeRequestedAtUtc.Value))
-                    .OrderByDescending(x => x.IssuedAtUtc)
-                    .Select(x => (Guid?)x.Id).FirstOrDefaultAsync(ct);
+                    .OrderByDescending(x => x.IssuedAtUtc).ToListAsync(ct))
+                    .FirstOrDefault(x => IsScopedUpgradeBill(row, x));
+                pendingChangeInvoiceId = bill?.Id;
+            }
+            pendingFacts = await PendingChangeFactsAsync(row, pendingId, bill,
+                pendingChangePrice, ct);
         }
         // B3: an earlier episode of this tenant already consumed the
         // plan-default trial (durable TrialStartedAtUtc marker, F-01).
@@ -720,17 +733,94 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             .AnyAsync(x => x.TenantId == row.TenantId && x.Id != row.Id
                 && x.TrialStartedAtUtc != null && x.TrialStartedAtUtc <= row.StartsAtUtc, ct);
         return Summary(row, await ReadEntitlementsAsync(row.PlanVersionId, row.Id, ct), pendingPlanName,
-            trialAlreadyUsed, pendingPlanId, pendingChangeInvoiceId, pendingChangePrice);
+            trialAlreadyUsed, pendingPlanId, pendingChangeInvoiceId, pendingChangePrice, pendingFacts);
     }
 
     // D-146C: the one summary projection — pending plan-change markers ride
     // along so tenant and platform readers see a recorded change without a
     // second read. TenantName stays null here: names are Tenant's fact,
     // composed by the Integration endpoint layer.
+    /// <summary>Derived pending-change calculation/impact facts
+    /// for the summary DTO (see PendingChange* fields).</summary>
+    private sealed record PendingChangeFacts(
+        int DaysLeft, int DaysInPeriod, decimal AmountDue, decimal AmountPaid,
+        bool AwaitingAdminAcceptance,
+        IReadOnlyList<PlanChangeImpactDto>? Impact);
+
+    private async Task<PendingChangeFacts> PendingChangeFactsAsync(
+        TenantSubscription row, Guid pendingVersionId,
+        SubscriptionInvoice? bill, decimal? pendingPrice, CancellationToken ct)
+    {
+        var requestedAt = row.PendingChangeRequestedAtUtc ?? bill?.IssuedAtUtc ?? UtcNow;
+        var periodStart = bill?.PeriodStartUtc ?? row.CurrentPeriodStartsAtUtc;
+        var periodEnd = bill?.PeriodEndUtc ?? row.PendingChangeAtUtc
+            ?? row.CurrentPeriodEndsAtUtc ?? row.TrialEndsAtUtc ?? requestedAt;
+        // One proration window with the request/settlement paths
+        // (trial denominator = cycle, PastDue = started period),
+        // and a legacy full-price bill's due is capped at the
+        // prorated difference it will be repriced to — the
+        // summary maths never disagree with what settlement
+        // will actually charge.
+        int daysLeft, daysInPeriod;
+        var amountDue = bill?.Total ?? 0m;
+        if (row.PendingChangeKind == PendingChangeKinds.Upgrade
+            && bill is not null && pendingPrice is { } targetPrice)
+        {
+            var (dl, dp, prorated, _, _) = UpgradeProration(row,
+                row.AgreedPrice, targetPrice, periodStart, periodEnd, requestedAt);
+            daysLeft = dl; daysInPeriod = dp;
+            amountDue = Math.Min(amountDue, prorated);
+        }
+        else
+        {
+            daysInPeriod = Math.Max(1,
+                (int)Math.Ceiling((periodEnd - periodStart).TotalDays));
+            daysLeft = Math.Clamp(
+                (int)Math.Ceiling((periodEnd - requestedAt).TotalDays), 0, daysInPeriod);
+        }
+        var amountPaid = bill?.Paid ?? 0m;
+        // Impact: current usage against the target's numeric
+        // limits (overrides ride along, as they survive the
+        // change). Usage unknown stays null, never a guessed 0.
+        SubscriptionUsageDto? usage = null;
+        if (_usage is not null)
+        {
+            try { usage = await _usage.GetUsageAsync(row.TenantId, ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { usage = null; }
+        }
+        var target = (await ReadEntitlementsAsync(pendingVersionId, row.Id, ct))
+            .ToDictionary(x => x.FeatureKey, StringComparer.Ordinal);
+        PlanChangeImpactDto Impact(string key, string label, decimal? currentUsage)
+        {
+            target.TryGetValue(key, out var limit);
+            var unlimited = limit?.Unlimited == true;
+            var newLimit = unlimited ? null : limit?.NumericValue;
+            return new PlanChangeImpactDto(key, label, currentUsage, newLimit,
+                unlimited,
+                currentUsage is { } used && !unlimited
+                    && (newLimit is null || used > newLimit));
+        }
+        var impact = new[]
+        {
+            Impact(KnownEntitlementKeys.StoreMaxBranches, "Branches",
+                usage?.ActiveBranches),
+            Impact(KnownEntitlementKeys.StoreMaxEmployeesPerBranch,
+                "Employees per branch",
+                usage is { MaxEmployeesOnBranch: >= 0 } u
+                    ? u.MaxEmployeesOnBranch : null),
+            Impact(KnownEntitlementKeys.DeliveryMaxZonesPerBranch,
+                "Delivery areas per branch", usage?.MaxZonesOnBranch),
+        };
+        return new PendingChangeFacts(daysLeft, daysInPeriod, amountDue, amountPaid,
+            row.PendingChangeKind == PendingChangeKinds.Upgrade
+                && bill is not null && amountDue - amountPaid <= 0m,
+            impact);
+    }
+
     private SubscriptionSummaryDto Summary(TenantSubscription row,
         IReadOnlyList<EntitlementInput> entitlements, string? pendingPlanName, bool trialAlreadyUsed = false,
         Guid? pendingPlanId = null, Guid? pendingChangeInvoiceId = null,
-        decimal? pendingChangePrice = null)
+        decimal? pendingChangePrice = null, PendingChangeFacts? pendingFacts = null)
         => new(row.Id, row.TenantId, row.PlanId, row.PlanVersionId,
             row.PlanNameSnapshot, row.PlanVersionNumber, row.Status, row.BillingCycle, row.AgreedPrice,
             row.Currency, row.StartsAtUtc, row.CurrentPeriodEndsAtUtc, row.TrialEndsAtUtc, row.GraceEndsAtUtc,
@@ -747,17 +837,28 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             // above only runs for a recorded pending version).
             PendingPlanId: pendingPlanId,
             CancellationReason: row.CancellationReason,
-            // D-175 FE reconciliation: direction/price/restriction
-            // derived from the same pending markers the reader
-            // enforces, so the surface can never disagree with
-            // the gate. A pre-extension scheduled row (kind null)
-            // behaves as a downgrade and reads as one.
+            // Direction/price/calculation derived from the same
+            // pending markers the service enforces, so the surface
+            // can never disagree with the gate. A pre-extension
+            // scheduled row (kind null) behaves as a downgrade and
+            // reads as one. OperationsRestricted is always false
+            // since 2027-01-01 (wire compatibility only).
             PendingChangeDirection: row.PendingPlanVersionId is null ? null
                 : row.PendingChangeKind ?? PendingChangeKinds.Downgrade,
             PendingChangePrice: row.PendingPlanVersionId is null ? null : pendingChangePrice,
-            OperationsRestricted: row.PendingChangeKind == PendingChangeKinds.Upgrade,
-            RestrictionReason: row.PendingChangeKind == PendingChangeKinds.Upgrade
-                ? "upgrade_payment_pending" : null);
+            OperationsRestricted: false,
+            RestrictionReason: null,
+            PendingChangeCurrentPrice: row.PendingPlanVersionId is null ? null : row.AgreedPrice,
+            PendingChangeNewPrice: row.PendingPlanVersionId is null ? null : pendingChangePrice,
+            PendingChangeDaysLeft: pendingFacts?.DaysLeft,
+            PendingChangeDaysInPeriod: pendingFacts?.DaysInPeriod,
+            PendingChangeAmountDue: pendingFacts?.AmountDue,
+            PendingChangeAmountPaid: pendingFacts?.AmountPaid,
+            PendingChangeAmountOutstanding: pendingFacts is null ? null
+                : Math.Max(0m, pendingFacts.AmountDue - pendingFacts.AmountPaid),
+            PendingChangeAwaitingAdminAcceptance:
+                pendingFacts?.AwaitingAdminAcceptance ?? false,
+            PendingChangeImpact: pendingFacts?.Impact);
 
     // Audit B-07: the entitlement reader's effective-status computation
     // (SubscriptionEntitlementReader.GetStatusAsync), shared so the summary
@@ -803,20 +904,20 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             : (await _db.PlanVersions.AsNoTracking().Where(x => pendingIds.Contains(x.Id))
                 .Select(x => new { x.Id, x.Name, x.PlanId, x.MonthlyPrice, x.AnnualPrice }).ToListAsync(ct))
                 .ToDictionary(x => x.Id, x => (x.Name, x.PlanId, x.MonthlyPrice, x.AnnualPrice));
-        // D-175: open upgrade bills for the page, one query.
+        // Upgrade bills for the page, one query (calculation facts
+        // included; impact stays single-summary only).
         var upgradeSubscriptionIds = rows
             .Where(x => x.PendingChangeKind == PendingChangeKinds.Upgrade)
             .Select(x => x.Id).ToArray();
-        var upgradeInvoices = upgradeSubscriptionIds.Length == 0
-            ? new Dictionary<Guid, Guid>()
+        var upgradeInvoiceLists = upgradeSubscriptionIds.Length == 0
+            ? new Dictionary<Guid, List<SubscriptionInvoice>>()
             : (await _db.Invoices.IgnoreQueryFilters().AsNoTracking()
                 .Where(x => upgradeSubscriptionIds.Contains(x.SubscriptionId)
                     && x.Purpose == "PlanChange"
-                    && (x.Status == InvoiceStatus.Issued || x.Status == InvoiceStatus.Overdue))
-                .OrderByDescending(x => x.IssuedAtUtc)
-                .Select(x => new { x.SubscriptionId, x.Id }).ToListAsync(ct))
+                    && x.Status != InvoiceStatus.Void)
+                .OrderByDescending(x => x.IssuedAtUtc).ToListAsync(ct))
                 .GroupBy(x => x.SubscriptionId)
-                .ToDictionary(g => g.Key, g => g.First().Id);
+                .ToDictionary(g => g.Key, g => g.ToList());
         if (overrides.Count > 0)
         {
             // B5: overrides on inactive/missing features drop out, matching
@@ -861,15 +962,54 @@ public sealed partial class SubscriptionService : ISubscriptionService, ISubscri
             (string Name, Guid PlanId, decimal MonthlyPrice, decimal AnnualPrice)? pending =
                 row.PendingPlanVersionId is { } pid
                 && pendingVersions.TryGetValue(pid, out var version) ? version : null;
+            // Scoped to THIS request (P1-1): an unrelated earlier
+            // PlanChange bill is never named as the upgrade bill.
+            var upgradeBill = upgradeInvoiceLists.TryGetValue(row.Id, out var bills)
+                ? bills.FirstOrDefault(x => IsScopedUpgradeBill(row, x))
+                : null;
+            PendingChangeFacts? facts = null;
+            if (row.PendingPlanVersionId is not null)
+            {
+                var requestedAt = row.PendingChangeRequestedAtUtc
+                    ?? upgradeBill?.IssuedAtUtc ?? UtcNow;
+                var periodStart = upgradeBill?.PeriodStartUtc
+                    ?? row.CurrentPeriodStartsAtUtc;
+                var periodEnd = upgradeBill?.PeriodEndUtc
+                    ?? row.PendingChangeAtUtc ?? row.CurrentPeriodEndsAtUtc
+                    ?? row.TrialEndsAtUtc ?? requestedAt;
+                var daysInPeriod = Math.Max(1,
+                    (int)Math.Ceiling((periodEnd - periodStart).TotalDays));
+                var daysLeft = Math.Clamp((int)Math.Ceiling(
+                    (periodEnd - requestedAt).TotalDays), 0, daysInPeriod);
+                var amountDue = upgradeBill?.Total ?? 0m;
+                if (row.PendingChangeKind == PendingChangeKinds.Upgrade
+                    && upgradeBill is not null && pending is not null)
+                {
+                    var targetPrice = (row.PendingBillingCycle ?? row.BillingCycle)
+                        == BillingCycle.Annual
+                        ? pending.Value.AnnualPrice : pending.Value.MonthlyPrice;
+                    var (dl, dp, prorated, _, _) = UpgradeProration(row,
+                        row.AgreedPrice, targetPrice, periodStart, periodEnd,
+                        requestedAt);
+                    daysLeft = dl; daysInPeriod = dp;
+                    amountDue = Math.Min(amountDue, prorated);
+                }
+                facts = new PendingChangeFacts(
+                    daysLeft, daysInPeriod, amountDue,
+                    upgradeBill?.Paid ?? 0m,
+                    row.PendingChangeKind == PendingChangeKinds.Upgrade
+                        && upgradeBill is not null
+                        && amountDue - upgradeBill.Paid <= 0m,
+                    Impact: null);
+            }
             return Summary(row, values, pending?.Name,
                 trialMarkers.Any(m => m.TenantId == row.TenantId && m.Id != row.Id
                     && m.TrialStartedAtUtc <= row.StartsAtUtc),
-                pending?.PlanId,
-                upgradeInvoices.TryGetValue(row.Id, out var upgradeInvoiceId)
-                    ? upgradeInvoiceId : null,
+                pending?.PlanId, upgradeBill?.Id,
                 pending is null ? null
                     : (row.PendingBillingCycle ?? row.BillingCycle) == BillingCycle.Annual
-                        ? pending.Value.AnnualPrice : pending.Value.MonthlyPrice);
+                        ? pending.Value.AnnualPrice : pending.Value.MonthlyPrice,
+                facts);
         }).ToArray();
     }
 

@@ -367,15 +367,20 @@ public sealed record PlanVersionDto(Guid Id, int VersionNumber, string Name, Pla
 /// CancellationReason (2026-12-16, additive) projects the stored reason
 /// recorded with a scheduled/performed cancellation (cleaned, max 500);
 /// null when none was given or the cancellation was undone.</summary>
-/// <summary>D-175 owner extension: the two pending plan-change
-/// kinds. Upgrade = full target price invoiced at request, no
-/// proration/credit/refund, renewal date preserved, entitlements
-/// switch only after verified payment, normal operations
-/// restricted while the upgrade bill is unpaid/awaiting
-/// verification. Downgrade = scheduled at next renewal, current
-/// entitlements until then, no refund/credit, snapshot applies at
-/// the effective date, over-limit resources are never auto-deleted
-/// (additions over the new limits are refused instead).</summary>
+/// <summary>The two pending plan-change kinds (plan-change policy
+/// 2027-01-01, superseding the D-175 full-price/restricted upgrade).
+/// Upgrade = only the prorated difference for the days left in the
+/// current cycle is invoiced at request (rounded to the nearest
+/// Rs. 10, renewal date preserved, full new price from renewal);
+/// the current plan keeps working normally while pending and the
+/// new entitlements switch only after the difference is verified
+/// in full (or, when the amount due is 0, after a platform admin
+/// accepts the request). Downgrade = scheduled at next renewal,
+/// current entitlements until then, no refund/credit, snapshot
+/// applies at the effective date, over-limit resources are never
+/// auto-deleted (additions over the new limits are refused
+/// instead). One pending change maximum; either kind can be
+/// cancelled before it takes effect.</summary>
 public static class PendingChangeKinds
 {
     public const string Upgrade = "Upgrade";
@@ -390,9 +395,11 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
     Guid? PendingPlanVersionId = null, string? PendingPlanName = null,
     BillingCycle? PendingBillingCycle = null, DateTime? PendingChangeAtUtc = null,
     DateTime? PendingChangeRequestedAtUtc = null, string? PendingPlanChangeStatus = null,
-    // D-175 owner extension (additive): "Upgrade" (invoice issued,
-    // restricted until verified payment) or "Downgrade" (scheduled
-    // at renewal); PendingChangeInvoiceId is the upgrade bill to pay.
+    // "Upgrade" (prorated-difference invoice issued; current plan
+    // keeps working, new plan on verified payment / admin accept
+    // when nothing is due) or "Downgrade" (scheduled at renewal);
+    // PendingChangeInvoiceId is the upgrade bill to pay (also named
+    // for a zero-due upgrade awaiting admin acceptance).
     string? PendingChangeKind = null, Guid? PendingChangeInvoiceId = null,
     bool TrialAlreadyUsed = false,
     // Audit B-07 (additive): the entitlement reader's effective status at
@@ -408,18 +415,54 @@ public sealed record SubscriptionSummaryDto(Guid Id, Guid TenantId, Guid PlanId,
     // so the owner hears about them at scheduling time, not after.
     // Populated on the scheduling response only; null elsewhere.
     IReadOnlyList<string>? PlanChangeWarnings = null,
-    // D-175 FE reconciliation (additive): same facts as
+    // FE reconciliation (additive): same facts as
     // PendingChangeKind under the names the Plan & bills surface
     // reads. PendingChangeDirection is "Upgrade"/"Downgrade"
     // (a pre-extension scheduled row reads "Downgrade" — that is
     // how it behaves), null when nothing is pending.
     // PendingChangePrice is the target version's catalogue price
-    // for the (preserved) cycle. OperationsRestricted is true
-    // exactly while an upgrade invoice is unpaid / awaiting
-    // verification; RestrictionReason is then the stable code
-    // "upgrade_payment_pending", else null.
+    // for the (preserved) cycle — the full price from renewal.
+    // OperationsRestricted/RestrictionReason are RETAINED for wire
+    // compatibility and are always false/null since 2027-01-01: a
+    // pending plan change never restricts the current plan.
     string? PendingChangeDirection = null, decimal? PendingChangePrice = null,
-    bool OperationsRestricted = false, string? RestrictionReason = null);
+    bool OperationsRestricted = false, string? RestrictionReason = null,
+    // Plan-change policy 2027-01-01 (additive): the plain
+    // calculation behind a pending change, so the surface shows
+    // the maths without re-deriving it. CurrentPrice is what the
+    // shop pays now for the cycle, NewPrice the target's full
+    // cycle price (== PendingChangePrice), DaysLeft/DaysInPeriod
+    // the prorated fraction at request time, AmountDue the
+    // upgrade bill total (0 for a downgrade and for a zero-due
+    // upgrade), AmountPaid the verified part already settled on
+    // that bill, AmountOutstanding what is still owed before the
+    // new plan can start. AwaitingAdminAcceptance is true exactly
+    // for a zero-due upgrade: no payment to verify, a platform
+    // admin accepts it (POST .../plan-change/accept) and only
+    // then does the new plan start. Impact names current usage
+    // against the target's numeric limits (branches, employees
+    // per branch, delivery areas per branch) on single-summary
+    // reads; null on list projections and when nothing is pending.
+    decimal? PendingChangeCurrentPrice = null,
+    decimal? PendingChangeNewPrice = null,
+    int? PendingChangeDaysLeft = null,
+    int? PendingChangeDaysInPeriod = null,
+    decimal? PendingChangeAmountDue = null,
+    decimal? PendingChangeAmountPaid = null,
+    decimal? PendingChangeAmountOutstanding = null,
+    bool PendingChangeAwaitingAdminAcceptance = false,
+    IReadOnlyList<PlanChangeImpactDto>? PendingChangeImpact = null);
+
+/// <summary>One numeric limit's effect in a pending plan change:
+/// what the shop uses now against what the target plan allows.
+/// CurrentUsage is null when usage could not be checked (never a
+/// guessed zero); NewLimit is null when the target sets no value
+/// or is Unlimited (Unlimited distinguishes the two). OverLimit is
+/// true only when usage is known and above a finite limit —
+/// excess resources are never deleted; additions over the new
+/// limit are refused once the change takes effect.</summary>
+public sealed record PlanChangeImpactDto(string FeatureKey, string Label,
+    decimal? CurrentUsage, decimal? NewLimit, bool Unlimited, bool OverLimit);
 // MVP-18 recorded default: trial is OPT-IN (D-146F no auto-trial);
 // an untouched choice never starts a trial.
 /// <summary>MVP-19: platform attention counts (pending/ageing payments,
@@ -644,6 +687,11 @@ public sealed record RecordAgreementRequest(decimal? AgreedPrice, string Terms, 
     AgreementRenewalBehaviour RenewalBehaviour = AgreementRenewalBehaviour.KeepAgreedPrice);
 public sealed record EndAgreementRequest(string Reason);
 public sealed record ChangePlanRequest(Guid PlanVersionId, BillingCycle BillingCycle, bool AtNextRenewal = true, string? Reason = null);
+/// <summary>Platform admin accepting a pending upgrade whose
+/// prorated amount due is 0 (or already fully verified): there is
+/// no payment to verify, so acceptance is the act that starts the
+/// new plan. Reason is an optional operator note, audited.</summary>
+public sealed record AcceptPlanChangeRequest(string? Reason = null);
 public sealed record CancelSubscriptionRequest(bool AtPeriodEnd = true, string? Reason = null);
 /// <summary>Review R3 (M-4): ForceDowngrade is the platform operator's
 /// recorded escape hatch for SetOverrides reductions below current usage
@@ -1153,6 +1201,18 @@ public interface IPlatformSubscriptionService
     Task<SubscriptionResult<SubscriptionSummaryDto>> ExtendGracePeriodAsync(Guid tenantId, ExtendGracePeriodRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<InvoiceDto>> ListInvoicesAsync(Guid tenantId, int page, int pageSize, CancellationToken ct = default);
     Task<SubscriptionResult<ManualPaymentDto>> VerifyPaymentAsync(Guid paymentId, bool approve, VerifyManualPaymentRequest request, CancellationToken ct = default);
+    /// <summary>Accepts one tenant's pending upgrade when nothing
+    /// is outstanding on its prorated bill (amount due 0, or fully
+    /// verified but not yet applied): the new plan version pins
+    /// immediately, renewal date preserved. Refuses while any
+    /// amount is still owed — acceptance never substitutes for
+    /// verified payment — and refuses downgrades (they apply at
+    /// renewal by themselves). platform.subscriptions.manage only.
+    /// Default body keeps test fakes compiling.</summary>
+    Task<SubscriptionResult<SubscriptionSummaryDto>> AcceptPendingPlanChangeAsync(
+        Guid tenantId, AcceptPlanChangeRequest request, CancellationToken ct = default)
+        => Task.FromResult(SubscriptionResult<SubscriptionSummaryDto>.Fail(
+            "subscription.no_pending_change", "There is no pending plan change to accept.", 409));
     Task<SubscriptionResult<ManualPaymentDto>> RecordCashPaymentAsync(Guid tenantId, RecordCashPaymentRequest request, CancellationToken ct = default);
     Task<SubscriptionPage<ManualPaymentDto>> ListPendingPaymentsAsync(int page, int pageSize, CancellationToken ct = default);
     /// <summary>MVP-19 platform attention summary: counts only, no
@@ -1237,17 +1297,16 @@ public interface ITenantSubscriptionService
         => Task.FromResult(SubscriptionResult<SubscriptionAgreementDto?>.Success(null));
     Task<SubscriptionResult<SubscriptionSummaryDto>> RequestPlanAsync(TenantPlanRequest request, CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionSummaryDto>> RequestChangeAsync(ChangePlanRequest request, CancellationToken ct = default);
-    /// <summary>Cancels the caller's scheduled (pending) plan change before it
-    /// applies (Plan &amp; Bills B1, owner-approved 2026-12-11): clears every
-    /// pending-change marker on the current subscription, leaving status,
-    /// period, price and entitlements untouched. No current subscription is
-    /// subscription.not_found (404); a current subscription with no pending
-    /// change is subscription.no_pending_change (409); a payment for the
-    /// change's pre-issued bill awaiting review is
-    /// subscription.payment_pending (409), and that bill already paid
-    /// while the change is still pending (paid-but-unapplied, including a
-    /// zero-price bill born Paid) is subscription.plan_change_paid (409)
-    /// — the markers stay for support to reconcile. Audited as
+    /// <summary>Cancels the caller's pending plan change any time
+    /// before it takes effect (upgrade: before verified payment /
+    /// admin acceptance; downgrade: before renewal): clears every
+    /// pending-change marker, leaving status, period, price and
+    /// entitlements untouched. The change's bill is voided; any
+    /// verified part-payment on it becomes account credit for the
+    /// next bill, and a payment still awaiting review is expired
+    /// (its reference released). No current subscription is
+    /// subscription.not_found (404); no pending change is
+    /// subscription.no_pending_change (409). Audited as
     /// subscription.plan_change_cancelled. Default body keeps test fakes
     /// compiling; SubscriptionService implements it.</summary>
     Task<SubscriptionResult<SubscriptionSummaryDto>> CancelPendingPlanChangeAsync(CancellationToken ct = default)

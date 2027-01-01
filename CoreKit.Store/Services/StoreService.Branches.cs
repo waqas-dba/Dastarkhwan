@@ -537,6 +537,66 @@ public sealed partial class StoreService
             if (!allowedFrom.Contains(row.Status))
                 return Fail<StoreBranchDto>("store.invalid_transition",
                     $"A {row.Status} branch cannot become {target}; the transition is not part of the branch lifecycle.", 409);
+            // Draft→Active is an ADDITION against the current
+            // branch limit: branches already Active when a
+            // downgrade landed are grandfathered (never closed),
+            // but opening a Draft beyond the limit the plan now
+            // allows is refused plainly. The count is every
+            // non-Closed branch other than this Draft — the
+            // creation/usage counting rule — so suspending the
+            // Active branch cannot free a slot for the Draft and
+            // then reactivating it land over the limit.
+            // Suspended→Active is a return of an existing branch
+            // and is not gated here.
+            // The whole activation runs under the per-store
+            // branch lock with the limit re-resolved inside it,
+            // like creation, so two Drafts cannot both slip past.
+            if (target == StoreBranchStatus.Active
+                && row.Status == StoreBranchStatus.Draft)
+            {
+                var activationStrategy = _db.Database.CreateExecutionStrategy();
+                try
+                {
+                    return await activationStrategy.ExecuteAsync(async () =>
+                    {
+                        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                        await TakeBranchLockAsync(store!.Id, ct);
+                        await _db.Entry(row).ReloadAsync(ct);
+                        if (row.Status != StoreBranchStatus.Draft)
+                            return Fail<StoreBranchDto>("store.invalid_transition",
+                                $"A {row.Status} branch cannot become {target}; the transition is not part of the branch lifecycle.", 409);
+                        // Completeness first: readiness reader and
+                        // activation refusal agree on the code.
+                        if (await BranchMissingAsync(store!, row, ct) is { Count: > 0 } missing)
+                            return Fail<StoreBranchDto>("store.incomplete",
+                                IncompleteMessage("This branch", missing), 409);
+                        var limit = await _entitlements.GetBranchLimitAsync(tenantId, ct);
+                        var otherCount = await _db.Branches.CountAsync(
+                            x => x.StoreId == store.Id && x.Id != row.Id
+                                && x.Status != StoreBranchStatus.Closed, ct);
+                        if (!limit.IsUnlimited && otherCount >= limit.Limit)
+                            return Fail<StoreBranchDto>("store.branch_limit_reached",
+                                limit.Limit == 0
+                                    ? "Your plan does not include branches, so this branch cannot be opened. Upgrade the plan to open it."
+                                    : $"Your plan allows {limit.Limit} branch(es) and the store already has {otherCount} other branch(es), so this branch cannot be opened yet. Close another branch or upgrade the plan.", 409);
+                        row.Status = target;
+                        row.PausedAtUtc = null;
+                        row.PausedUntilUtc = null;
+                        Touch(row);
+                        StageBranchAudit(store!, row, operation, request?.Reason);
+                        await _db.SaveChangesAsync(ct);
+                        await tx.CommitAsync(ct);
+                        _logger?.LogInformation("Branch {BranchId} of store {StoreId} (tenant {TenantId}) changed status from {FromStatus} to {ToStatus}.",
+                            row.Id, store!.Id, tenantId, StoreBranchStatus.Draft, target);
+                        return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+                    });
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    _db.ChangeTracker.Clear();
+                    return ConcurrencyConflict<StoreBranchDto>();
+                }
+            }
             // Completeness-before-public gate (owner directive 2026-12-10):
             // entering Active is opening to customers, so the branch must be
             // complete first — address, map pin, contact, hours, a way to

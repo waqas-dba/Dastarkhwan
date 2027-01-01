@@ -89,6 +89,10 @@ public sealed class ReviewRound3SubscriptionTests : IDisposable
         var row = await _db.Subscriptions.IgnoreQueryFilters().SingleAsync(x => x.TenantId == tenantId);
         var bigVersion = row.PlanVersionId;
         row.CurrentPeriodEndsAtUtc = _time.Now.UtcDateTime.AddHours(-1);
+        // The downgrade's own date is the renewal instant:
+        // lifecycle honours PendingChangeAtUtc, so seeding the
+        // period end earlier must move the change date with it.
+        row.PendingChangeAtUtc = row.CurrentPeriodEndsAtUtc;
         await _db.SaveChangesAsync();
         _db.ChangeTracker.Clear();
 

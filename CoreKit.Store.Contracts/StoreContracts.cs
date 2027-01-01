@@ -2250,7 +2250,8 @@ public interface IStoreEmployeeLimitReader
 }
 
 /// <summary>Current usage for safer plan downgrades (B-10), trusted server
-/// callers with explicit tenant. ActiveBranches counts Active branches;
+/// callers with explicit tenant. ActiveBranches counts every
+/// non-Closed branch (the creation gate's counting rule);
 /// channel flags mean at least one non-Closed branch has it configured;
 /// UsesCustomDomain means an Active primary domain exists.</summary>
 public sealed record StoreUsageDto(int ActiveBranches, bool UsesDineIn, bool UsesTakeaway,

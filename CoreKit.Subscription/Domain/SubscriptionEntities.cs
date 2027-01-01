@@ -121,10 +121,11 @@ public sealed class TenantSubscription
     public DateTime? CancelledAtUtc { get; set; }
     public string? CancellationReason { get; set; }
     public Guid? PendingPlanVersionId { get; set; }
-    // D-175 owner extension: "Upgrade" (full-price invoice issued at
-    // request, entitlements switch only on verified payment, normal
-    // operations restricted while unpaid) or "Downgrade" (scheduled
-    // at renewal, current entitlements until then). Null on rows
+    // "Upgrade" (prorated-difference invoice issued at request,
+    // current plan keeps working, entitlements switch only on
+    // verified payment or admin acceptance when nothing is due;
+    // unpaid at renewal it expires) or "Downgrade" (scheduled at
+    // renewal, current entitlements until then). Null on rows
     // scheduled before the kind was recorded — those keep the
     // scheduled-at-renewal behaviour they were created under.
     public string? PendingChangeKind { get; set; }

@@ -434,6 +434,52 @@ public sealed class CommissionIssuanceTests : IDisposable
     }
 
     [Fact]
+    public async Task TwoOverpaymentRowsSamePayment_NetOnceAgainstSpend()
+    {
+        // Plan-change conversion + settlement excess can put two
+        // OverpaymentCredit rows on one payment. Available is
+        // (60 + 40) - 50 already applied = 50, so a net-30
+        // statement is fully covered by overpayment credit —
+        // netting the spend against each earn row separately
+        // would see only 10.
+        var episodeId = await GoLiveAsync();
+        var paymentId = SeedOverpaymentCredit(_tenantId, episodeId, 60m);
+        var invoiceId = await _db.Payments.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.Id == paymentId).Select(x => x.InvoiceId)
+            .SingleAsync();
+        _db.MoneyCorrections.Add(new SubscriptionMoneyCorrection
+        {
+            Id = Guid.NewGuid(), TenantId = _tenantId,
+            SubscriptionId = episodeId, InvoiceId = invoiceId,
+            PaymentId = paymentId, Kind = MoneyCorrectionKind.OverpaymentCredit,
+            Amount = 40m, Currency = "PKR", Days = 0,
+            Reason = "Plan-change conversion held as credit.",
+            Before = "seed", After = "seed", ActorId = _actor,
+            CreatedAtUtc = T0.AddDays(-58),
+        });
+        _db.MoneyCorrections.Add(new SubscriptionMoneyCorrection
+        {
+            Id = Guid.NewGuid(), TenantId = _tenantId,
+            SubscriptionId = episodeId, InvoiceId = invoiceId,
+            PaymentId = paymentId, Kind = MoneyCorrectionKind.CreditApplied,
+            Amount = 50m, Currency = "PKR", Days = 0,
+            Reason = "Applied to an earlier bill.",
+            Before = "seed", After = "seed", ActorId = _actor,
+            CreatedAtUtc = T0.AddDays(-57),
+        });
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        await AccrueAsync(T0.AddDays(1)); // net 30 at 3%
+        SetNow(T0.AddDays(30));
+        var generated = await CommissionKey().GenerateDueAsync(_tenantId,
+            new CommissionGenerateDueRequest());
+        var statement = Assert.Single(generated.Value!.Generated);
+        Assert.Equal(30m, statement.OverpaymentCreditApplied);
+        Assert.Equal(0m, statement.AmountDueAtIssue);
+    }
+
+    [Fact]
     public async Task SubscriptionInvoice_NeverConsumesCommissionCredit()
     {
         var episodeId = await GoLiveAsync();

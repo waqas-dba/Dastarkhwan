@@ -257,8 +257,12 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         var hasPublishedTheme = await _db.StorefrontConfigs.AsPlatformAdmin().AsNoTracking()
             .AnyAsync(x => x.TenantId == tenantId && x.PublishedJson != null, ct);
         var usesStorefront = hasPublishedTheme;
+        // Branch usage counts every non-Closed branch — the
+        // creation gate's counting rule — so downgrade impact
+        // never understates usage by hiding Draft/Suspended
+        // branches the limit already counts.
         return new StoreUsageDto(
-            branches.Count(x => x.Status == StoreBranchStatus.Active),
+            branches.Count,
             branches.Any(x => x.DineInEnabled), branches.Any(x => x.TakeawayEnabled),
             branches.Any(x => x.WhatsAppOrderingEnabled), usesDelivery, usesDomain,
             maxZones, store is not null && store.Status != StoreStatus.Closed,

@@ -72,13 +72,13 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     public async Task<StoreBranchSummary?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
-            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone))
             .FirstOrDefaultAsync(ct);
 
     public async Task<StoreBranchSummary?> GetBranchByIdAsync(Guid branchId, CancellationToken ct = default)
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.Id == branchId)
-            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone))
             .FirstOrDefaultAsync(ct);
 
     // Staff-receipt identity (printer module MVP): the display facts a
@@ -137,7 +137,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     public async Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default)
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.IsMain && x.Status != StoreBranchStatus.Closed)
-            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone))
             .FirstOrDefaultAsync(ct);
 
     // Branch-table name (public-ordering program): the table row is a
@@ -273,7 +273,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId)
             .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
-            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain))
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone))
             .ToListAsync(ct);
 
     // Readiness (OB-01): the store + per-branch completeness picture for

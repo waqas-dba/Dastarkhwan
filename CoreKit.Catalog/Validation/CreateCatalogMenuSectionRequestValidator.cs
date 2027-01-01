@@ -16,7 +16,7 @@ public sealed class CreateCatalogMenuSectionRequestValidator : AbstractValidator
     public CreateCatalogMenuSectionRequestValidator()
     {
         RuleFor(request => request)
-            .Must(request => CatalogService.ValidateSection(request.Name) is null)
-            .WithMessage((request, _) => CatalogService.ValidateSection(request.Name) ?? string.Empty);
+            .Must(request => CatalogService.ValidateSection(request.Name, request.ShowFrom, request.ShowTo) is null)
+            .WithMessage((request, _) => CatalogService.ValidateSection(request.Name, request.ShowFrom, request.ShowTo) ?? string.Empty);
     }
 }

@@ -206,16 +206,22 @@ public sealed record UpdateCatalogMenuRequest(string Name, string? Description, 
 /// </summary>
 public sealed record CatalogMenuSectionDto(Guid Id, Guid MenuId, string Name, int DisplayOrder, bool IsActive, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     // D-146B: the row's concurrency stamp, for guarded full-replace updates.
-    Guid? ConcurrencyStamp = null);
+    Guid? ConcurrencyStamp = null,
+    // Seasonal window (Ramadan group): shop-local inclusive dates the
+    // group shows to customers; null leg = open, both null = always.
+    DateOnly? ShowFrom = null, DateOnly? ShowTo = null);
 
 /// <summary>Creates a section on a menu. The name must be free within the menu,
 /// among all its sections, active or not.</summary>
-public sealed record CreateCatalogMenuSectionRequest(string Name, int DisplayOrder = 0);
+public sealed record CreateCatalogMenuSectionRequest(string Name, int DisplayOrder = 0,
+    DateOnly? ShowFrom = null, DateOnly? ShowTo = null);
 
 /// <summary>Full replace of a section's editable fields; the active flag flips only
 /// through the dedicated operations.</summary>
 public sealed record UpdateCatalogMenuSectionRequest(string Name, int DisplayOrder,
-    Guid? ConcurrencyStamp = null);
+    Guid? ConcurrencyStamp = null,
+    // Full replace: both null clears the seasonal window (always shows).
+    DateOnly? ShowFrom = null, DateOnly? ShowTo = null);
 
 /// <summary>
 /// The placement of a product on a menu (spec §7.4): the product reference, the
@@ -540,6 +546,19 @@ public interface ICatalogService
     /// published pointer. No auto-publish ever happens on edit — this explicit
     /// operation is the only way draft content reaches customers.</summary>
     Task<CatalogResult<CatalogMenuDto>> PublishMenuAsync(Guid menuId, Guid? concurrencyStamp = null, CancellationToken ct = default);
+
+    /// <summary>Single-menu facade read (Phase 2): every non-archived
+    /// legacy menu merged into one groups+foods list — see
+    /// CatalogMergedMenuDto. Read-only; creates nothing (the default
+    /// menu lazy-init stays on its own surface).</summary>
+    Task<CatalogResult<CatalogMergedMenuDto>> GetMergedMenuAsync(CancellationToken ct = default);
+
+    /// <summary>Publish-all-serving (Phase 2): validates every serving
+    /// menu (default + already-published) first, then publishes them
+    /// in one transaction — all live or none changed. A validation
+    /// failure on any serving menu refuses the whole operation with
+    /// that menu's problems; no menu is half-published.</summary>
+    Task<CatalogResult<CatalogPublishAllResultDto>> PublishAllServingAsync(CancellationToken ct = default);
 
     /// <summary>Takes a published menu offline (D-146B): clears the published
     /// pointer so customers stop seeing it, WITHOUT archiving or touching the

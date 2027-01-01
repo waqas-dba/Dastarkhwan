@@ -29,9 +29,14 @@ public sealed partial class CatalogService
         var (failure, scope) = await ResolveScopeAnyAsync<CatalogStaffMenuDto>(
             StaffMenuPermissions, ct);
         if (failure is not null) return failure;
-        if (branchId is { } namedBranch
-            && await ResolveOwnBranchAsync(scope!, namedBranch, ct) is null)
-            return Fail<CatalogStaffMenuDto>("catalog.not_found", "Branch was not found.", 404);
+        string? branchTimezone = null;
+        if (branchId is { } namedBranch)
+        {
+            var named = await ResolveOwnBranchAsync(scope!, namedBranch, ct);
+            if (named is null)
+                return Fail<CatalogStaffMenuDto>("catalog.not_found", "Branch was not found.", 404);
+            branchTimezone = named.Timezone;
+        }
         // D-153: a named branch's composed menu needs a staff permission there.
         if (branchId is { } staffBranch && _branchGuard is not null && !IsSystemCall)
         {
@@ -108,8 +113,13 @@ public sealed partial class CatalogService
                             || x.Components.Any(c => !liveProducts.TryGetValue(c.ProductId, out var active) || !active))
                         .Select(x => x.MenuItemId).ToHashSet();
                 }
+                // Seasonal groups hide outside their window at read
+                // time (shop timezone), staff surface included — the
+                // validator refuses them too, so staff never ring up
+                // a group customers cannot see.
+                var shopToday = CatalogSeasonalWindow.ShopToday(UtcNow, branchTimezone);
                 return CatalogResult<CatalogStaffMenuDto>.Success(
-                    ProjectStaffMenu(menu, content, branchId, finishedDeals, deletedItems));
+                    ProjectStaffMenu(menu, content, branchId, finishedDeals, deletedItems, shopToday));
             }
         }
         return Fail<CatalogStaffMenuDto>("catalog.menu_not_published",
@@ -119,7 +129,7 @@ public sealed partial class CatalogService
     private static CatalogStaffMenuDto ProjectStaffMenu(
         CatalogMenu menu, CatalogPublishedContent content, Guid? branchId,
         IReadOnlySet<Guid> finishedDealMenuItemIds,
-        IReadOnlySet<Guid> deletedMenuItemIds)
+        IReadOnlySet<Guid> deletedMenuItemIds, DateOnly shopToday)
     {
         CatalogStaffMenuItemDto Project(CatalogPublishedItem item)
         {
@@ -205,6 +215,7 @@ public sealed partial class CatalogService
             sections.Add(new CatalogStaffMenuSectionDto(null, unsectioned));
         foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
         {
+            if (!CatalogSeasonalWindow.ShowsOn(section, shopToday)) continue;
             var items = section.Items
                 .Where(i => !deletedMenuItemIds.Contains(i.MenuItemId))
                 .Select(Project).ToArray();

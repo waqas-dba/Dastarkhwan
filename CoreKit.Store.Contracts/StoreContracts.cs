@@ -2067,7 +2067,10 @@ public interface IStoreResolver
 /// Order, the future public surface) resolve branches through this, never through
 /// Store's DbContext (STR-INT-006).</summary>
 public sealed record StoreBranchSummary(Guid BranchId, Guid StoreId, Guid TenantId, string Code, string Name,
-    StoreBranchStatus Status, bool IsMain);
+    StoreBranchStatus Status, bool IsMain,
+    // Branch timezone (seasonal menu windows read shop-local dates in
+    // it); appended optional, market default for older constructions.
+    string Timezone = "Asia/Karachi");
 
 /// <summary>
 /// The store/branch display identity a STAFF receipt prints (printer

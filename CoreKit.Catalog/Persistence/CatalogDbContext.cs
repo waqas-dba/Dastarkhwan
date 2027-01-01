@@ -114,7 +114,10 @@ public sealed class CatalogDbContext : DbContext
             // No tenant filter: sections are grandchild rows reached through the
             // tenant-filtered menu (the Store grandchild discipline, STR-SEC-004).
             // Every read loads them by a MenuId resolved inside the caller's scope.
-            e.ToTable("CAT_MenuSections"); e.HasKey(x => x.Id);
+            e.ToTable("CAT_MenuSections", t =>
+                t.HasCheckConstraint("CK_CAT_MenuSections_ShowWindow",
+                    "\"ShowFrom\" IS NULL OR \"ShowTo\" IS NULL OR \"ShowFrom\" <= \"ShowTo\""));
+            e.HasKey(x => x.Id);
             e.HasAlternateKey(x => new { x.MenuId, x.Id });
             e.Property(x => x.Name).HasMaxLength(120).IsRequired();
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();

@@ -55,7 +55,8 @@ public sealed partial class CatalogService
             DisplayOrder = request.DisplayOrder == 0 && existingSections.Count > 0
                 ? existingSections.Max(x => x.DisplayOrder) + 1
                 : request.DisplayOrder,
-            IsActive = true, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            IsActive = true, ShowFrom = request.ShowFrom, ShowTo = request.ShowTo,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         _db.MenuSections.Add(row);
         TouchMenu(menu);
@@ -95,11 +96,15 @@ public sealed partial class CatalogService
             return Fail<CatalogMenuSectionDto>("catalog.section_name_taken", "A section with that name already exists on this menu.", 409);
         // BE-15: identical replace — no revision bump, no audit.
         if (row.Name == name
-            && row.DisplayOrder == request.DisplayOrder)
+            && row.DisplayOrder == request.DisplayOrder
+            && row.ShowFrom == request.ShowFrom
+            && row.ShowTo == request.ShowTo)
             return CatalogResult<CatalogMenuSectionDto>.Success(ToDto(row));
 
         row.Name = name;
         row.DisplayOrder = request.DisplayOrder;
+        row.ShowFrom = request.ShowFrom;
+        row.ShowTo = request.ShowTo;
         Touch(row);
         TouchMenu(menu!);
         StageAudit(scope!.Store.StoreId, "catalog.section_updated", "menu_section", row.Id, null);
@@ -234,7 +239,8 @@ public sealed partial class CatalogService
             Id = Guid.NewGuid(), MenuId = menu!.Id, Name = copyName,
             DisplayOrder = siblings.Count == 0 ? source.DisplayOrder
                 : siblings.Max(x => x.DisplayOrder) + 1,
-            IsActive = source.IsActive, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+            IsActive = source.IsActive, ShowFrom = source.ShowFrom, ShowTo = source.ShowTo,
+            CreatedAtUtc = UtcNow, CreatedBy = ActorId
         };
         _db.MenuSections.Add(copy);
 
@@ -466,10 +472,13 @@ public sealed partial class CatalogService
 
     // Internal since FluentValidation Stage 4: the section request validators
     // delegate to this lifted helper verbatim.
-    internal static string? ValidateSection(string? name)
+    internal static string? ValidateSection(string? name,
+        DateOnly? showFrom = null, DateOnly? showTo = null)
     {
         var cleanName = CleanText(name);
         if (cleanName is null || cleanName.Length > 120) return "A section name of at most 120 characters is required.";
+        if (showFrom is { } from && showTo is { } to && from > to)
+            return "The group cannot stop showing before it starts showing — check the show-from and show-to dates.";
         return null;
     }
 

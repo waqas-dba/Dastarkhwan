@@ -88,10 +88,17 @@ public sealed partial class CatalogService
             if (!liveSections.TryGetValue(section.SectionId, out var liveSection))
                 changes.Add(new CatalogPublishChangeDto(
                     CatalogPublishChangeKind.Added, section.Name, IsSection: true));
-            else if (liveSection.Name != section.Name)
+            else if (liveSection.Name != section.Name
+                || liveSection.ShowFrom != section.ShowFrom
+                || liveSection.ShowTo != section.ShowTo)
                 changes.Add(new CatalogPublishChangeDto(
                     CatalogPublishChangeKind.Changed, section.Name, IsSection: true,
-                    Details: new[] { $"Renamed from '{liveSection.Name}'" }));
+                    Details: new[]
+                    {
+                        liveSection.Name != section.Name
+                            ? $"Renamed from '{liveSection.Name}'"
+                            : "Show dates changed"
+                    }));
         }
         foreach (var section in liveSections.Values)
             if (!draftSections.ContainsKey(section.SectionId))

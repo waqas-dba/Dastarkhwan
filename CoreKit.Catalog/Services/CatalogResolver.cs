@@ -34,6 +34,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     private readonly IBranchResolver _branches;
     private readonly IRlsSystemScope? _rls;
     private readonly IMemoryCache? _cache;
+    private readonly TimeProvider _time;
 
     // The cross-module ports are REQUIRED (N-26): as optional parameters an
     // unwired composition compiled, started, and then answered every public
@@ -50,7 +51,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         ISubscriptionEntitlementReader entitlements, IBranchResolver branches,
         IRlsSystemScope? rls = null,
         [FromKeyedServices(CatalogServiceCollectionExtensions.PublishedMenuCacheKey)]
-        IMemoryCache? cache = null)
+        IMemoryCache? cache = null,
+        TimeProvider? time = null)
     {
         _db = db;
         ArgumentNullException.ThrowIfNull(lookup);
@@ -68,7 +70,27 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // R1-03/R3-02). Null = the pre-cache behaviour, never a
         // correctness change.
         _cache = cache;
+        // Seasonal read-time clock; DI supplies the registered
+        // TimeProvider, hand-built test resolvers may pass a fake.
+        _time = time ?? TimeProvider.System;
     }
+
+    /// <summary>Shop-local today for seasonal windows, and the item ids
+    /// hidden by an out-of-window group today. Display projections
+    /// exclude them; the orderable (order-code) projection KEEPS their
+    /// positions so codes never shift at a season boundary — resolve/
+    /// validate refuse them instead (the finished-deal discipline).</summary>
+    private DateOnly ShopToday(string? timezoneId)
+        => CatalogSeasonalWindow.ShopToday(_time.GetUtcNow().UtcDateTime, timezoneId);
+
+    private static HashSet<Guid> SeasonalHiddenItemIds(
+        CatalogPublishedContent content, DateOnly shopToday)
+        => content.Sections
+            .Where(s => !CatalogSeasonalWindow.ShowsOn(s, shopToday))
+            .SelectMany(s => s.Items).Select(i => i.MenuItemId).ToHashSet();
+
+    private static bool HasSeasonalWindow(CatalogPublishedContent content)
+        => content.Sections.Any(s => s.ShowFrom is not null || s.ShowTo is not null);
 
     /// <summary>Q-02 (L1-11): any live published snapshot for the
     /// tenant — the store.digital_menu usage fact. Explicit tenant
@@ -97,7 +119,12 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         if (published is null) return null;
         var (menu, content) = published.Value;
         var live = await LiveMenuStateAsync(store.TenantId, store.StoreId, content, ct);
-        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null, channel, live);
+        // No branch context: the shop timezone is the main branch's
+        // (only read when a seasonal window exists to judge).
+        var timezone = HasSeasonalWindow(content)
+            ? (await _lookup.GetPublicMainBranchIdentityAsync(slug, ct))?.Timezone
+            : null;
+        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null, channel, live, ShopToday(timezone));
     }
 
     public async Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(
@@ -113,7 +140,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         if (published is null) return null;
         var (menu, content) = published.Value;
         var live = await LiveMenuStateAsync(store.TenantId, store.StoreId, content, ct);
-        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel, live);
+        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel, live, ShopToday(branch.Timezone));
     }
 
     /// <summary>Table-token menu (2026-12-16): the caller resolved
@@ -135,8 +162,11 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var (menu, content, _) = await LoadPublishedCoreAsync(tenantId, storeId, branchId, ct);
         if (menu is null || content is null) return null;
         var live = await LiveMenuStateAsync(tenantId, storeId, content, ct);
+        var timezone = HasSeasonalWindow(content)
+            ? (await _branches.GetBranchAsync(tenantId, branchId, ct))?.Timezone
+            : null;
         return ProjectPublicMenu(storeName, branchCode, branchName, menu, content,
-            branchId, CatalogChannel.DineIn, live);
+            branchId, CatalogChannel.DineIn, live, ShopToday(timezone));
     }
 
     /// <summary>Store visibility + the digital-menu entitlement: both legs must
@@ -342,7 +372,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     private static CatalogPublicMenuDto ProjectPublicMenu(
         string storeName, string? branchCode, string? branchName,
         PublishedMenuMeta menu, CatalogPublishedContent content, Guid? branchId,
-        CatalogChannel? channel, LiveMenuState live)
+        CatalogChannel? channel, LiveMenuState live, DateOnly shopToday)
     {
         // The projected sections (D-123): the unsectioned items lead (when any
         // are displayable), then the named sections in display order — sections
@@ -386,9 +416,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // With the position reserved, that cart's code still resolves
         // to the deleted item and validation refuses it
         // item_unavailable; no code ever re-points.
+        // Seasonal-hidden items join deleted items in the DISPLAY
+        // exclusion (absent, not greyed); the orderable projection
+        // above keeps their positions (codes never shift).
+        var displayExcluded = new HashSet<Guid>(live.DeletedMenuItemIds);
+        displayExcluded.UnionWith(SeasonalHiddenItemIds(content, shopToday));
         var agnosticDisplay = ProjectSections(
             content, branchId, channel: null, includeSoldOut: true,
-            excludedMenuItemIds: live.DeletedMenuItemIds);
+            excludedMenuItemIds: displayExcluded);
         for (var s = 0; s < agnosticDisplay.Count; s++)
             for (var i = 0; i < agnosticDisplay[s].Items.Count; i++)
                 if (!agnosticDisplay[s].Items[i].IsAvailable
@@ -398,7 +433,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var projected = channel is null
             ? agnosticDisplay
             : ProjectSections(content, branchId, channel, includeSoldOut: true,
-                excludedMenuItemIds: live.DeletedMenuItemIds);
+                excludedMenuItemIds: displayExcluded);
         var sections = new List<CatalogPublicMenuSectionDto>();
         foreach (var (name, items) in projected)
         {
@@ -665,11 +700,13 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
 
         // Branch ownership, exactly the validator's leg: a named branch must
         // BE a branch of this tenant and store.
+        string? branchTimezone = null;
         if (request.BranchId is { } namedBranch)
         {
             var branch = await _branches.GetBranchAsync(request.TenantId, namedBranch, ct);
             if (branch is null || branch.StoreId != request.StoreId)
                 return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
+            branchTimezone = branch.Timezone;
         }
 
         // The store's primary published menu — the same selection
@@ -687,6 +724,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // item — and validation then refuses it item_unavailable —
         // never to a different dish.
         var sections = ProjectSections(content, request.BranchId);
+        var seasonalHidden = SeasonalHiddenItemIds(content, ShopToday(branchTimezone));
         var resolved = new List<CatalogOrderLineRequest>(request.Lines.Count);
         foreach (var line in request.Lines)
         {
@@ -701,6 +739,10 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             if (sectionIdx >= sections.Count || itemIdx >= sections[sectionIdx].Items.Count)
                 return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
             var item = sections[sectionIdx].Items[itemIdx];
+            // Out-of-window seasonal group: position reserved in the
+            // address space, but the code orders nothing today.
+            if (seasonalHidden.Contains(item.MenuItemId))
+                return CatalogPublicOrderResolution.Failed("catalog.order_code_invalid");
             var itemCode = ItemOrderCode(version, sectionIdx, itemIdx);
 
             Guid? variantId = null;
@@ -768,9 +810,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // never read this.) Deactivated products stay — publish
         // semantics unchanged.
         var live = await LiveMenuStateAsync(tenantId, storeId, content, ct);
+        var seasonalTimezone = branchId is { } seasonalBranch && HasSeasonalWindow(content)
+            ? (await _branches.GetBranchAsync(tenantId, seasonalBranch, ct))?.Timezone
+            : null;
+        var seasonalHidden = SeasonalHiddenItemIds(content, ShopToday(seasonalTimezone));
         var rawItems = content.Sections.SelectMany(s => s.Items)
             .Concat(content.UnsectionedItems)
-            .Where(i => !live.DeletedMenuItemIds.Contains(i.MenuItemId))
+            .Where(i => !live.DeletedMenuItemIds.Contains(i.MenuItemId)
+                && !seasonalHidden.Contains(i.MenuItemId))
             .GroupBy(i => i.MenuItemId)
             .Select(g => g.First())
             .ToArray();
@@ -834,11 +881,13 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // store, proven through Store's resolver — a fabricated id or another
         // store's branch fails closed. Without this check a caller could price
         // an order through any branch's overrides by naming its id.
+        string? branchTimezone = null;
         if (request.BranchId is { } namedBranch)
         {
             var branch = await _branches.GetBranchAsync(request.TenantId, namedBranch, ct);
             if (branch is null || branch.StoreId != request.StoreId)
                 return CatalogOrderValidationResult.Invalid("catalog.branch_not_found");
+            branchTimezone = branch.Timezone;
         }
 
         // The published menu for THIS store (and branch, when named): the same
@@ -866,6 +915,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // delete commits refuses the deleted food. No lock needed.
         var live = await LiveMenuStateAsync(
             request.TenantId, request.StoreId, content, ct);
+        var seasonalHidden = SeasonalHiddenItemIds(content, ShopToday(branchTimezone));
 
         var lines = new List<CatalogValidatedLine>();
         string? currency = null;
@@ -884,7 +934,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // tell the customer precisely what cannot be sold and why.
             if (!item.IsAvailable
                 || live.FinishedDealMenuItemIds.Contains(item.MenuItemId)
-                || live.DeletedMenuItemIds.Contains(item.MenuItemId))
+                || live.DeletedMenuItemIds.Contains(item.MenuItemId)
+                || seasonalHidden.Contains(item.MenuItemId))
                 return CatalogOrderValidationResult.Invalid("catalog.item_unavailable");
             CatalogPublishedBranchOverride? branchOverride = request.BranchId is { } bid
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == bid)

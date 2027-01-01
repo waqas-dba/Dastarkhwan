@@ -233,7 +233,8 @@ public sealed partial class CatalogService
             var sectionCopy = new CatalogMenuSection
             {
                 Id = Guid.NewGuid(), MenuId = copy.Id, Name = section.Name,
-                DisplayOrder = section.DisplayOrder, IsActive = section.IsActive, CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                DisplayOrder = section.DisplayOrder, IsActive = section.IsActive,
+                ShowFrom = section.ShowFrom, ShowTo = section.ShowTo, CreatedAtUtc = UtcNow, CreatedBy = ActorId
             };
             sectionMap[section.Id] = sectionCopy.Id;
             _db.MenuSections.Add(sectionCopy);

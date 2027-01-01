@@ -180,6 +180,15 @@ public sealed class CatalogMenuSection
     public string Name { get; set; } = null!;
     public int DisplayOrder { get; set; }
     public bool IsActive { get; set; } = true;
+    /// <summary>Seasonal window (Ramadan group): shop-local dates the
+    /// group shows to customers, inclusive both ends. Null leg = open
+    /// on that side; both null = always shows. Frozen into the
+    /// published snapshot; the resolver hides the whole group outside
+    /// the window at READ time in the shop timezone, so one publish
+    /// before Ramadan serves the season and ends itself — no
+    /// republish at either boundary.</summary>
+    public DateOnly? ShowFrom { get; set; }
+    public DateOnly? ShowTo { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }

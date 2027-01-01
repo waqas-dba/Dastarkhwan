@@ -57,6 +57,14 @@ public static class CatalogEndpointExtensions
 
         // Menus: the default menu read is the lazy-initialization surface (D-076
         // decision 6) — the first Catalog call for a store ensures it exists.
+        // Single-menu facade (Phase 2): one merged menu read +
+        // atomic publish-all-serving over the legacy menus below.
+        group.MapGet("/menu", async (ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.GetMergedMenuAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.view");
+        group.MapPost("/menu/publish-all", async (ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.PublishAllServingAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapGet("/menus/default", async (ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.GetDefaultMenuAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");

@@ -19,10 +19,42 @@ public sealed record CatalogPublishedContent(
     IReadOnlyList<CatalogPublishedItem> UnsectionedItems,
     IReadOnlyList<Guid> BranchIds);
 
-/// <summary>One frozen section. Inactive sections never reach the snapshot.</summary>
+/// <summary>One frozen section. Inactive sections never reach the snapshot.
+/// ShowFrom/ShowTo freeze the seasonal window (appended optional: older
+/// snapshots deserialize always-showing); readers hide the group outside
+/// it at read time, never by rewriting the snapshot.</summary>
 public sealed record CatalogPublishedSection(
     Guid SectionId, string Name, int DisplayOrder,
-    IReadOnlyList<CatalogPublishedItem> Items);
+    IReadOnlyList<CatalogPublishedItem> Items,
+    DateOnly? ShowFrom = null, DateOnly? ShowTo = null);
+
+/// <summary>The one seasonal-window rule every read composes: a group
+/// shows on a shop-local date inside [ShowFrom, ShowTo] (open legs
+/// unbounded). ShopToday resolves "today" in the branch/shop timezone
+/// (Asia/Karachi, the market default, when none/invalid — the Store
+/// branch-timezone discipline), so the Ramadan group appears and ends
+/// on shop dates, not UTC dates.</summary>
+public static class CatalogSeasonalWindow
+{
+    public static bool ShowsOn(DateOnly? showFrom, DateOnly? showTo, DateOnly shopToday)
+        => (showFrom is null || shopToday >= showFrom.Value)
+           && (showTo is null || shopToday <= showTo.Value);
+
+    public static bool ShowsOn(CatalogPublishedSection section, DateOnly shopToday)
+        => ShowsOn(section.ShowFrom, section.ShowTo, shopToday);
+
+    public static DateOnly ShopToday(DateTime utcNow, string? timezoneId)
+    {
+        var utc = DateTime.SpecifyKind(utcNow, DateTimeKind.Utc);
+        foreach (var id in new[] { timezoneId, "Asia/Karachi" })
+        {
+            if (!string.IsNullOrWhiteSpace(id)
+                && TimeZoneInfo.TryFindSystemTimeZoneById(id, out var zone))
+                return DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(utc, zone));
+        }
+        return DateOnly.FromDateTime(utc);
+    }
+}
 
 /// <summary>
 /// One frozen placement: everything a public read or an order validation needs,

@@ -429,50 +429,19 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     // tables). A tenant with no store has no catalog: catalog.store_not_found.
     // ---------------------------------------------------------------------------
 
-    /// <summary>Resolved operation scope. <see cref="BranchPublishBranchIds"/>
-    /// is non-null ONLY for a branch-scoped catalog.manage caller admitted
-    /// through the branchPublish leg below (PublishMenuAsync): it carries the
-    /// branches that caller manages, and PublishMenuAsync must still prove
-    /// the republish changes nothing but those branches' exception legs
-    /// before it may proceed. Null is the ordinary tenant/system path.</summary>
-    private sealed record Scope(Guid TenantId, StoreSummary Store,
-        IReadOnlyList<Guid>? BranchPublishBranchIds = null);
+    private sealed record Scope(Guid TenantId, StoreSummary Store);
 
     private async Task<(CatalogResult<T>? Failure, Scope? Scope)> ResolveScopeAsync<T>(
         string permission, bool fresh, CancellationToken ct, bool requireMenuEntitlement = true,
-        IReadOnlyCollection<Guid>? branchIds = null, bool branchPublish = false)
+        IReadOnlyCollection<Guid>? branchIds = null)
     {
         if (await GuardTenantAsync<T>(permission, fresh, ct) is { } denied) return (denied, null);
         // D-153: catalog.manage is branch-allowable for branch availability /
         // overrides only. Global menu writes (branchIds null) stay tenant-only;
         // branch-targeted writes need manage on every named branch.
-        // branchPublish (owner 2027-01-01, branch-manager auto-live) is the ONE
-        // exception, for PublishMenuAsync only: a caller without tenant
-        // catalog.manage but with it on at least one branch is admitted to
-        // the publish operation carrying those branches in the scope, and
-        // the operation itself refuses (403) unless the menu is already
-        // live, serves a managed branch, and the composed draft differs
-        // from the live snapshot only in managed branches' exception legs.
-        // No other Manage surface passes this flag, so nothing else widens.
-        IReadOnlyList<Guid>? branchPublishBranchIds = null;
         if (permission == CatalogPermissionNames.Manage && _branchGuard is not null && !IsSystemCall)
         {
-            if (branchPublish)
-            {
-                if (!await _branchGuard.HasTenantPermissionAsync(permission, fresh, ct))
-                {
-                    var authorized = await _branchGuard.AuthorizedBranchIdsAsync(permission, ct);
-                    // Null here means the guard's non-fresh tenant read still
-                    // sees a tenant grant the fresh check just denied (a
-                    // just-revoked grant in cache): the managed-branch set
-                    // cannot be enumerated, so fail closed rather than
-                    // treating the caller as tenant-wide.
-                    if (authorized is null || authorized.Count == 0)
-                        return (Fail<T>(ForbiddenCode, ForbiddenMessage, 403), null);
-                    branchPublishBranchIds = authorized.Distinct().ToArray();
-                }
-            }
-            else if (branchIds is null)
+            if (branchIds is null)
             {
                 if (!await _branchGuard.HasTenantPermissionAsync(permission, fresh, ct))
                     return (Fail<T>(ForbiddenCode, ForbiddenMessage, 403), null);
@@ -510,7 +479,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         if (requireMenuEntitlement && permission == CatalogPermissionNames.Manage
             && await EnsureEntitlementAsync<T>(StoreFeatureKeys.DigitalMenu, ct) is { } notEntitled)
             return (notEntitled, null);
-        return (null, new Scope(tenantId, store, branchPublishBranchIds));
+        return (null, new Scope(tenantId, store));
     }
 
     /// <summary>Any-of scope preamble (B7): ResolveScopeAsync's discipline
@@ -1299,7 +1268,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
 
     private static CatalogMenuSectionDto ToDto(CatalogMenuSection row) => new(row.Id, row.MenuId, row.Name,
         row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc,
-        row.ConcurrencyStamp);
+        row.ConcurrencyStamp, row.ShowFrom, row.ShowTo);
 
     private static CatalogMenuItemDto ToDto(CatalogMenuItem row, CatalogProduct? product,
         IReadOnlyCollection<decimal>? variantPrices = null, decimal mandatoryModifierMinimum = 0m)

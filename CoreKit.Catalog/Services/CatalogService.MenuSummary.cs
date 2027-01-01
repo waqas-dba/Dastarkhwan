@@ -70,8 +70,14 @@ public sealed partial class CatalogService
         var sellablePublished = 0;
         if (isPublished && liveContent is not null)
         {
+            // Seasonal groups outside their window sell nothing today
+            // (shop timezone = main branch's, Karachi default).
+            var shopToday = CatalogSeasonalWindow.ShopToday(UtcNow,
+                _branches is null ? null
+                    : (await _branches.GetMainBranchAsync(tenantId, ct))?.Timezone);
             var sectionItems = liveContent.Sections
-                .Where(s => !string.IsNullOrWhiteSpace(s.Name))
+                .Where(s => !string.IsNullOrWhiteSpace(s.Name)
+                    && CatalogSeasonalWindow.ShowsOn(s, shopToday))
                 .SelectMany(s => s.Items)
                 .Where(i => i.IsAvailable
                     && (i.DineIn || i.Takeaway || i.WhatsAppOrdering || i.Delivery))

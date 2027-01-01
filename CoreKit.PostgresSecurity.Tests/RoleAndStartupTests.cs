@@ -104,8 +104,10 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // D-173: PRN_BranchPrintSettings + PRN_PrintingAuditLogs.
             Assert.Equal(2, bySchema["printing"]);
             // Notifications: 5 scope tables x (scope_isolation FOR ALL
-            // + platform SELECT leg) + scan-cursor system_only = 11.
-            Assert.Equal(11, bySchema["notifications"]);
+            // + platform SELECT leg) + scan-cursor system_only = 11;
+            // NOT_PlatformNotificationReads is the sixth scope table
+            // (same two policies, FORCE RLS) = 13.
+            Assert.Equal(13, bySchema["notifications"]);
         }
 
         // Every table that carries a policy is ENABLEd and FORCEd (pg_class flags).
@@ -137,7 +139,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // (eleventh schema, flags) = 80; Store customer policies add two = 82.
         // Notifications (twelfth schema): 5 scope tables + scan cursors = 88;
         // Google sign-in external logins + pending registrations = 90.
-        Assert.Equal(105L, (long)(await forced.ExecuteScalarAsync())!); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables,  +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables, +SUB_Agreements (J-09), +SUB_DefaultPlan +SUB_DefaultPlanChanges (DP), +SUB_CommissionDisclosures (CT-03)
+        Assert.Equal(106L, (long)(await forced.ExecuteScalarAsync())!); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables,  +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables, +SUB_Agreements (J-09), +SUB_DefaultPlan +SUB_DefaultPlanChanges (DP),  +SUB_CommissionDisclosures (CT-03), +NOT_PlatformNotificationReads (platform read state)
     }
 
     [Fact]
@@ -244,7 +246,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // startup validators, platform posture, CanConnect + zero pending
         // migrations for EACH of the twelve contexts, the TOTP/MFA gates,
         // the RLS activation probe (runtime role not superuser/BYPASSRLS;
-        // 105 policied tables ENABLE+FORCE+policy with GUC-bound legs and
+        // 106 policied tables ENABLE+FORCE+policy with GUC-bound legs and
         // full command coverage; named unpolicied-by-design exclusions;
         // branch legs), and finally feature-flag registry synchronization
         // under system scope. Any shortfall throws and fails this fact.

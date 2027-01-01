@@ -9,7 +9,7 @@ namespace CoreKit.PostgresSecurity.Tests;
 
 /// <summary>
 /// Lane B assurance (2026-12-22): machine inventory of every policied
-/// table (105) across the twelve module schemas, with executed CRUD
+/// table (106) across the twelve module schemas, with executed CRUD
 /// probes as the restricted runtime role for each one — tenant A
 /// positive, tenant B negative (and vice versa), no context, unknown
 /// tenant guid, and malformed tenant GUC — plus platform/system legs.
@@ -105,8 +105,11 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         // policies, refund drives system-only) + SUB_Agreements
         // (J-09 split policies) + SUB_CommissionDisclosures
         // (CT-03 split policies) + SUB_DefaultPlan +
-        // SUB_DefaultPlanChanges (DP, split policies).
-        Assert.Equal(105, policied.Count);
+        // SUB_DefaultPlanChanges (DP, split policies)
+        // + NOT_PlatformNotificationReads (platform read state:
+        // scope_isolation FOR ALL + platform SELECT leg, FORCE RLS
+        // in its migration — the sixth notifications scope table).
+        Assert.Equal(106, policied.Count);
         Assert.Equal(new[]
         {
             "identity.Identity_AccountDeletionRequests",
@@ -164,9 +167,9 @@ public sealed class AllPolicyTablesRlsTests : PgSecurityTestBase
         }
 
         Assert.True(_failures.Count == 0,
-            $"{_failures.Count} all-policy-table RLS failure(s); seeded {seededTables}/105:\n"
+            $"{_failures.Count} all-policy-table RLS failure(s); seeded {seededTables}/106:\n"
             + string.Join("\n", _failures));
-        Assert.Equal(105 - SeedGapAllowlist.Count, seededTables);
+        Assert.Equal(106 - SeedGapAllowlist.Count, seededTables);
     }
 
     // ------------------------------------------------------------------

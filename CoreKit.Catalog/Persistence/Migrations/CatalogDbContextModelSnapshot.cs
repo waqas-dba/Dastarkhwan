@@ -619,6 +619,12 @@ namespace CoreKit.Catalog.Persistence.Migrations
                         .HasMaxLength(120)
                         .HasColumnType("character varying(120)");
 
+                    b.Property<DateOnly?>("ShowFrom")
+                        .HasColumnType("date");
+
+                    b.Property<DateOnly?>("ShowTo")
+                        .HasColumnType("date");
+
                     b.Property<DateTime?>("UpdatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -632,7 +638,10 @@ namespace CoreKit.Catalog.Persistence.Migrations
                     b.HasIndex("MenuId", "Name")
                         .IsUnique();
 
-                    b.ToTable("CAT_MenuSections", "catalog");
+                    b.ToTable("CAT_MenuSections", "catalog", t =>
+                        {
+                            t.HasCheckConstraint("CK_CAT_MenuSections_ShowWindow", "\"ShowFrom\" IS NULL OR \"ShowTo\" IS NULL OR \"ShowFrom\" <= \"ShowTo\"");
+                        });
                 });
 
             modelBuilder.Entity("CoreKit.Catalog.Domain.CatalogModifier", b =>

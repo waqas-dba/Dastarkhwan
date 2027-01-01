@@ -76,12 +76,99 @@ public sealed partial class OrderService
     private double ReportingOffsetHours(DateTime fromUtc, DateTime toUtc)
     {
         var midpoint = new DateTimeOffset(fromUtc.AddTicks((toUtc - fromUtc).Ticks / 2), TimeSpan.Zero);
+        return ReportingTimeZone().Zone?.GetUtcOffset(midpoint).TotalHours
+            ?? 5d; // Asia/Karachi is UTC+5 with no DST.
+    }
+
+    /// <summary>The reporting timezone and the id that actually
+    /// resolved (the configured id, else Asia/Karachi — the
+    /// ReportingOffsetHours fallback, shared so day boundaries, hour
+    /// buckets and the echoed TimeZoneId can never disagree). Zone is
+    /// null only when even Asia/Karachi is unknown to the host; callers
+    /// then use the fixed UTC+5 offset.</summary>
+    private (TimeZoneInfo? Zone, string Id) ReportingTimeZone()
+    {
         foreach (var id in new[] { _options.ReportingTimeZoneId, "Asia/Karachi" })
         {
-            try { return TimeZoneInfo.FindSystemTimeZoneById(id).GetUtcOffset(midpoint).TotalHours; }
+            try { return (TimeZoneInfo.FindSystemTimeZoneById(id), id); }
             catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException) { }
         }
-        return 5d; // Asia/Karachi is UTC+5 with no DST.
+        return (null, "Asia/Karachi");
+    }
+
+    /// <summary>Hourly income for one shop-local day (Today dashboard):
+    /// the summary's measures in 24 zero-filled hour buckets. Basic
+    /// reporting beside GetOrderSummaryAsync — same permission gate,
+    /// same branch narrowing (optional branchId, branch-only holders
+    /// confined to their branches by ReportOrdersAsync), and
+    /// deliberately NOT behind reports.advanced, exactly like the
+    /// summary. Date defaults to today in the reporting timezone; the
+    /// day is [local midnight, next local midnight) so an order placed
+    /// exactly at midnight belongs to the new day's hour 0, never both
+    /// days.</summary>
+    public async Task<OrdersResult<HourlyIncomeDto>> GetHourlyIncomeAsync(
+        DateOnly? date = null, Guid? branchId = null, CancellationToken ct = default)
+    {
+        if (await GuardAsync<HourlyIncomeDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        if (!await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
+            return Fail<HourlyIncomeDto>(ForbiddenCode, ForbiddenMessage, 403);
+        var (zone, zoneId) = ReportingTimeZone();
+        var day = date ?? DateOnly.FromDateTime(zone is null
+            ? UtcNow.AddHours(5)
+            : TimeZoneInfo.ConvertTimeFromUtc(UtcNow, zone));
+        DateTime LocalMidnightUtc(DateOnly localDay)
+        {
+            var local = DateTime.SpecifyKind(localDay.ToDateTime(TimeOnly.MinValue), DateTimeKind.Unspecified);
+            if (zone is null) return DateTime.SpecifyKind(local.AddHours(-5), DateTimeKind.Utc);
+            try { return TimeZoneInfo.ConvertTimeToUtc(local, zone); }
+            // A zone whose DST step swallows midnight: fall back to the
+            // offset in force at local noon rather than failing the read.
+            catch (ArgumentException)
+            {
+                var offset = zone.GetUtcOffset(local.AddHours(12));
+                return DateTime.SpecifyKind(local - offset, DateTimeKind.Utc);
+            }
+        }
+        var fromUtc = LocalMidnightUtc(day);
+        var toUtcExclusive = LocalMidnightUtc(day.AddDays(1));
+        // ReportOrdersAsync's range is inclusive at both ends (the
+        // summary/reports contract); shave one tick so the next day's
+        // midnight order is not double-counted in hour 23.
+        var q = await ReportOrdersAsync(fromUtc, toUtcExclusive.AddTicks(-1), branchId, ct);
+        var currency = await ReportCurrencyAsync(q, ct);
+        // Bucketed by shop-local hour, the daily series' offset-shift
+        // discipline (exact for Asia/Karachi; off by at most the DST
+        // step for orders near a transition in zones that have one).
+        var offsetHours = ReportingOffsetHours(fromUtc, toUtcExclusive);
+        var groups = await q.GroupBy(x => x.CreatedAtUtc.AddHours(offsetHours).Hour)
+            .Select(g => new
+            {
+                Hour = g.Key,
+                TotalOrders = g.Count(),
+                CompletedOrders = g.Count(x => x.OrderStatus == OrderStatus.Completed),
+                SalesTotal = g.Where(x => x.OrderStatus == OrderStatus.Completed)
+                    .Sum(x => (decimal?)x.Total),
+                CollectedAmount = g.Where(x => x.OrderStatus != OrderStatus.Cancelled && x.OrderStatus != OrderStatus.Rejected)
+                    .Sum(x => (decimal?)(x.AmountPaid - x.AmountRefunded)),
+                OutstandingAmount = g.Where(x => x.OrderStatus != OrderStatus.Cancelled && x.OrderStatus != OrderStatus.Rejected)
+                    .Sum(x => (decimal?)(x.Total - (x.AmountPaid - x.AmountRefunded))),
+            })
+            .ToListAsync(ct);
+        var byHour = groups.ToDictionary(g => g.Hour);
+        // Always 24 buckets, zero-filled: the Today chart's axis. The
+        // day totals are the buckets' sums (24 rows — not range
+        // aggregation), so the chart and the headline always reconcile.
+        var hours = Enumerable.Range(0, 24).Select(hour =>
+            byHour.TryGetValue(hour, out var g)
+                ? new HourlyIncomeBucketDto(hour, g.TotalOrders, g.CompletedOrders,
+                    g.SalesTotal ?? 0m, g.CollectedAmount ?? 0m, g.OutstandingAmount ?? 0m)
+                : new HourlyIncomeBucketDto(hour, 0, 0, 0m, 0m, 0m)).ToArray();
+        return OrdersResult<HourlyIncomeDto>.Success(new HourlyIncomeDto(
+            day, branchId, zoneId, currency,
+            hours.Sum(h => h.TotalOrders), hours.Sum(h => h.CompletedOrders),
+            hours.Sum(h => h.SalesTotal), hours.Sum(h => h.CollectedAmount),
+            hours.Sum(h => h.OutstandingAmount), hours));
     }
 
     public async Task<OrdersResult<IReadOnlyList<DailySalesDto>>> GetDailySalesAsync(

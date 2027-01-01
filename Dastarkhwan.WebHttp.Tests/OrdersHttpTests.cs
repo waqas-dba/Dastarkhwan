@@ -120,6 +120,35 @@ public sealed class OrdersHttpTests
     }
 
     [Fact]
+    public async Task The_hourly_income_route_answers_24_buckets_for_the_owner()
+    {
+        // Today dashboard hourly income: basic reporting beside
+        // /orders/summary (no reports.advanced entitlement in this
+        // fixture), date defaulting to today in the shop timezone.
+        var (status, body) = await _fx.SendAsync(HttpMethod.Get, "/orders/hourly-income", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+        using (var doc = JsonDocument.Parse(body))
+        {
+            var root = doc.RootElement;
+            Assert.Equal("Asia/Karachi", root.GetProperty("timeZoneId").GetString());
+            Assert.Equal("PKR", root.GetProperty("currency").GetString());
+            var hours = root.GetProperty("hours");
+            Assert.Equal(24, hours.GetArrayLength());
+            Assert.Equal(0, hours[0].GetProperty("hour").GetInt32());
+            Assert.Equal(23, hours[23].GetProperty("hour").GetInt32());
+        }
+
+        // An explicit shop-local date + branch filter bind too.
+        (status, _) = await _fx.SendAsync(HttpMethod.Get,
+            $"/orders/hourly-income?date=2026-12-07&branchId={Guid.NewGuid()}", _fx.TenantAToken);
+        Assert.Equal(HttpStatusCode.OK, status);
+
+        // Anonymous: refused by authorization before anything else.
+        (status, _) = await _fx.SendAsync(HttpMethod.Get, "/orders/hourly-income", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, status);
+    }
+
+    [Fact]
     public async Task The_refund_route_is_mapped_and_guarded()
     {
         var orderId = Guid.NewGuid();

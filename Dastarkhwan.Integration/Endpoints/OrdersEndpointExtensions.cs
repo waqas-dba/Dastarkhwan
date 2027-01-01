@@ -43,6 +43,17 @@ public static class OrdersEndpointExtensions
             ToHttp(await service.GetOrderSummaryAsync(fromUtc, toUtc, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
             .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+        // Hourly income (Today dashboard): the summary's measures in 24
+        // shop-local hour buckets for one day (date defaults to today in
+        // the reporting timezone). Basic reporting beside /summary —
+        // same permission gate, and deliberately NOT under /reports/*
+        // nor behind RequireAdvancedReportsEntitlement, exactly like
+        // the summary it reconciles with.
+        group.MapGet("/hourly-income", async (DateOnly? date, Guid? branchId,
+                IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetHourlyIncomeAsync(date, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         // Reporting (A-04, D-130): the five grouped reads beside the
         // summary — orders.view AND (billing.view OR
         // tenants.members.read), the Customers/Reports gate (02 §4.8):

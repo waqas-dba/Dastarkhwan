@@ -492,6 +492,29 @@ public sealed record OrderSummaryReportDto(DateTime FromUtc, DateTime ToUtc, Gui
 public sealed record DailySalesDto(DateOnly Date, int TotalOrders, int CompletedOrders,
     decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount, string Currency);
 
+/// <summary>One shop-local hour (0–23) of one trading day, for the Today
+/// dashboard's hourly income chart. Measures use the EXACT
+/// GetOrderSummaryAsync definitions (SalesTotal over Completed orders
+/// only; CollectedAmount = AmountPaid − AmountRefunded over live
+/// orders; cancelled/rejected count in TotalOrders only), bucketed by
+/// the order's CreatedAtUtc in the reporting timezone — so the 24
+/// buckets sum to the summary over that shop-local day.</summary>
+public sealed record HourlyIncomeBucketDto(int Hour, int TotalOrders, int CompletedOrders,
+    decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount);
+
+/// <summary>Hourly income for one shop-local day (Today dashboard):
+/// always exactly 24 zero-filled buckets in hour order (unlike the
+/// sparse daily series — a chart axis, not a sparse series), plus the
+/// day totals the buckets sum to. Date is the shop-local calendar date
+/// in TimeZoneId (the configured reporting timezone, Asia/Karachi by
+/// default); BranchId echoes the optional branch filter (null = every
+/// branch the caller may see). Basic reporting like the range summary:
+/// deliberately NOT behind the reports.advanced entitlement.</summary>
+public sealed record HourlyIncomeDto(DateOnly Date, Guid? BranchId, string TimeZoneId,
+    string Currency, int TotalOrders, int CompletedOrders,
+    decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount,
+    IReadOnlyList<HourlyIncomeBucketDto> Hours);
+
 /// <summary>One branch's figures over the range — the summary's measure
 /// set, grouped by branch instead of collapsed. BranchName (D-146C,
 /// additive) is resolved server-side through Store's IBranchResolver
@@ -1253,6 +1276,15 @@ public interface IOrderService
     /// Same range guard as the reports (B7): inverted or over 366 days
     /// answers orders.validation.</summary>
     Task<OrdersResult<OrderSummaryReportDto>> GetOrderSummaryAsync(DateTime fromUtc, DateTime toUtc, Guid? branchId = null, CancellationToken ct = default);
+
+    /// <summary>Hourly income for one shop-local day (Today dashboard):
+    /// the summary's measures in 24 zero-filled hour buckets. Date
+    /// defaults to today in the reporting timezone; the day boundaries
+    /// are that zone's midnights. Same gate as the summary
+    /// (orders.view AND (billing.view OR tenants.members.read)),
+    /// branch-scoped callers narrowed to their own branches, and —
+    /// like the summary — never gated by reports.advanced.</summary>
+    Task<OrdersResult<HourlyIncomeDto>> GetHourlyIncomeAsync(DateOnly? date = null, Guid? branchId = null, CancellationToken ct = default);
 
     /// <summary>Daily sales series over a range (orders.view; A-04,
     /// D-130): the summary's measures bucketed by UTC day, sparse,

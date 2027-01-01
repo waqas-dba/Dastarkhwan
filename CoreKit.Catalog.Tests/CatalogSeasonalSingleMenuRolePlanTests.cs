@@ -50,14 +50,18 @@ public sealed class CatalogSeasonalSingleMenuRolePlanTests : IDisposable
 
     public void Dispose() { _db.Dispose(); _connection.Dispose(); _testDb.Dispose(); }
 
-    private sealed class AssignedBranchGuard(Guid branchId) : IBranchAccessGuard
+    private sealed class AssignedBranchGuard(Guid branchId, string[] permissions) : IBranchAccessGuard
     {
+        // Permission-aware like the real guard: the assigned branch is
+        // authorized only for permissions the role actually holds there
+        // (a cashier's orders.* must not unlock catalog.view surfaces).
         public Task<bool> HasPermissionForBranchAsync(Guid b, string permission, bool fresh = false, CancellationToken ct = default)
-            => Task.FromResult(b == branchId);
+            => Task.FromResult(b == branchId && permissions.Contains(permission));
         public Task<bool> HasTenantPermissionAsync(string permission, bool fresh = false, CancellationToken ct = default)
             => Task.FromResult(false);
         public Task<IReadOnlyList<Guid>?> AuthorizedBranchIdsAsync(string permission, CancellationToken ct = default)
-            => Task.FromResult<IReadOnlyList<Guid>?>(new[] { branchId });
+            => Task.FromResult<IReadOnlyList<Guid>?>(
+                permissions.Contains(permission) ? new[] { branchId } : Array.Empty<Guid>());
     }
 
     private CatalogService Owner(FakeEntitlementReader? entitlements = null) => new(
@@ -69,7 +73,7 @@ public sealed class CatalogSeasonalSingleMenuRolePlanTests : IDisposable
         _db, _tenant, new TestHttpContextAccessor(_actor), _time, _stores,
         new FakeCatalogPermissionChecker(false, permissions), _tenantStatus,
         branches: _stores, entitlements: new FakeEntitlementReader(),
-        branchGuard: new AssignedBranchGuard(branchId));
+        branchGuard: new AssignedBranchGuard(branchId, permissions));
 
     private CatalogResolver Resolver() => new(_db, _lookup, _resolverEntitlements, _stores, time: _time);
 
@@ -94,7 +98,7 @@ public sealed class CatalogSeasonalSingleMenuRolePlanTests : IDisposable
         Guid menuId, Guid sectionId, string name, decimal price)
     {
         var service = Owner();
-        var product = (await service.CreateProductAsync(
+        var product = (await CatalogSeed.CreateProductAsync(service,
             new CreateCatalogProductRequest(name, BasePrice: price))).Value!;
         var item = (await service.AddMenuItemAsync(menuId,
             new CreateCatalogMenuItemRequest(product.Id, sectionId))).Value!;
@@ -236,7 +240,7 @@ public sealed class CatalogSeasonalSingleMenuRolePlanTests : IDisposable
             new CreateCatalogMenuSectionRequest("Burgers", 0))).Value!;
         await AddFoodAsync(legacy.Id, legacySection.Id, "Fries", 200m);
         Assert.True((await owner.PublishMenuAsync(legacy.Id)).IsSuccess);
-        var unpriced = (await owner.CreateProductAsync(
+        var unpriced = (await CatalogSeed.CreateProductAsync(owner,
             new CreateCatalogProductRequest("Mystery"))).Value!;
         await owner.AddMenuItemAsync(legacy.Id,
             new CreateCatalogMenuItemRequest(unpriced.Id, legacySection.Id));
@@ -353,7 +357,7 @@ public sealed class CatalogSeasonalSingleMenuRolePlanTests : IDisposable
         var basic = new FakeEntitlementReader();
         basic.DeniedKeys.Add("kitchen.display");
         basic.DeniedKeys.Add(StoreFeatureKeys.ReportsAdvanced);
-        var deal = await Owner(basic).CreateProductAsync(new CreateCatalogProductRequest(
+        var deal = await CatalogSeed.CreateProductAsync(Owner(basic), new CreateCatalogProductRequest(
             "Family Deal", BasePrice: 900m, IsDeal: true,
             DealComponents: new[]
             {
@@ -368,7 +372,7 @@ public sealed class CatalogSeasonalSingleMenuRolePlanTests : IDisposable
         // Plan without deals: publishing a NEW deal refuses whole.
         var noDeals = new FakeEntitlementReader();
         noDeals.DeniedKeys.Add(StoreFeatureKeys.CatalogDeals);
-        var deal2 = await Owner().CreateProductAsync(new CreateCatalogProductRequest(
+        var deal2 = await CatalogSeed.CreateProductAsync(Owner(), new CreateCatalogProductRequest(
             "Second Deal", BasePrice: 800m, IsDeal: true,
             DealComponents: new[]
             {

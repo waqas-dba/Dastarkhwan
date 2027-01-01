@@ -152,8 +152,14 @@ public sealed class BranchNarrowingMatrixTests
         // 66 -> 65 (2026-12-22 MVP fix stack): legacy multipart
         // POST /catalog/import removed (original spreadsheet never
         // uploaded); its catalog.manage gate went with it.
-        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.manage"] = 65,
-        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.view"] = 17,
+        // 65 -> 66 / 17 -> 18 (2027-01-01 single-menu facade):
+        // GET /catalog/menu (catalog.view; branch overrides filtered
+        // to AuthorizedBranchIdsAsync in-layer) and
+        // POST /catalog/menu/publish-all (catalog.manage; tenant-only
+        // via ResolveScopeAsync branchIds:null — a branch manager's
+        // branch-scoped manage is refused in-layer, never publishes).
+        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.manage"] = 66,
+        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.view"] = 18,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|orders.create"] = 1,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|orders.update"] = 1,
         ["Dastarkhwan.Integration/Endpoints/DeliveryEndpointExtensions.cs|orders.update"] = 2,

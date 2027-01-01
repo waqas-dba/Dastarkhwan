@@ -84,26 +84,31 @@ public sealed class SweepOneSourcePinTests
         // guard; the ambient checker survives only for the
         // platform-reviewer leg.
         Assert.Equal(2, Count(source, "HasTenantPermissionAsync(required, fresh: true"));
-        // Private read is purpose-scoped (media lifecycle): proofs read
-        // under subscription.view/submit only, legacy unknown-purpose
-        // files also under store.manage — catalog.manage no longer
-        // reads private files.
-        Assert.Equal(3, Count(source, "tenantPermissions.HasTenantPermissionAsync("));
-        // 13 = upload + import-url gates (required, fresh, tenant-only;
+        // Private read is purpose-scoped (media lifecycle): known
+        // proofs and legacy PDFs read under subscription.view/
+        // submit only; legacy unknown-purpose IMAGES also read
+        // under store.manage/catalog.manage (cleanup legs, the
+        // same store/catalog-or-proof set list/rename/delete
+        // apply to legacy images).
+        Assert.Equal(4, Count(source, "tenantPermissions.HasTenantPermissionAsync("));
+        // 17 = upload + import-url gates (required, fresh, tenant-only;
         // food-editor Concept A link copy is gated exactly like upload)
         // + delete's store/catalog/subscription tenant-only legs +
         // MVP-03 usage read's store.view/store.manage/catalog.manage/
         // subscription.view legs + media-lifecycle library list's
-        // store.manage/catalog.manage/subscription submit/view legs;
+        // store.manage/catalog.manage/subscription submit/view legs
+        // + Phase A rename's purpose-permission legs (resolved
+        // permission, plus legacy store/catalog/proof fallback);
         // every one is the tenant-only guard (R-01).
-        Assert.Equal(13, Count(source, "permissions.HasTenantPermissionAsync("));
+        Assert.Equal(17, Count(source, "permissions.HasTenantPermissionAsync("));
         Assert.DoesNotContain("HasPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
         Assert.DoesNotContain("HasFreshPermissionAsync(\"catalog.manage\"", source, StringComparison.Ordinal);
         Assert.Contains("HasPlatformPermissionAsync(\"platform.subscriptions.manage\"", source, StringComparison.Ordinal);
         // Media review: upload + import-url + library list (expensive
-        // reference scan) + delete all carry the tenant.write rate
-        // limit; none of the four may silently lose it.
-        Assert.Equal(4, Count(source, "RequireRateLimiting(\"tenant.write\")"));
+        // reference scan) + delete + Phase A rename all carry the
+        // tenant.write rate limit; none of the five may silently
+        // lose it.
+        Assert.Equal(5, Count(source, "RequireRateLimiting(\"tenant.write\")"));
     }
 
     [Fact]

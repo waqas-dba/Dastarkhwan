@@ -55,6 +55,10 @@ public sealed record RemoteImageResult(
 public sealed class RemoteImageFetcher
 {
     public const int MaxRedirects = 3;
+
+    /// <summary>Backend picture-link length limit (characters);
+    /// longer links refuse before any parsing/fetch.</summary>
+    public const int MaxUrlLength = 2048;
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
 
     private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolve;
@@ -197,7 +201,7 @@ public sealed class RemoteImageFetcher
     public async Task<RemoteImageResult> FetchAsync(string? url, long maxBytes, CancellationToken ct = default)
     {
         var text = url?.Trim();
-        if (string.IsNullOrEmpty(text) || text.Length > 2048
+        if (string.IsNullOrEmpty(text) || text.Length > MaxUrlLength
             || !Uri.TryCreate(text, UriKind.Absolute, out var uri))
             return RemoteImageResult.Fail("media.link_invalid",
                 "That does not look like a picture link. Paste the whole https:// address of the picture.");
@@ -211,8 +215,20 @@ public sealed class RemoteImageFetcher
                 if (ValidateUri(uri) is { } problem)
                     return RemoteImageResult.Fail("media.link_invalid", problem);
 
+                // Bracketed IPv6 literal edge: Uri.Host may carry the
+                // "[...]" brackets, which IPAddress.TryParse rejects —
+                // the literal then fell through to DNS resolution
+                // instead of the public-address check. Strip the
+                // brackets (and refuse zone ids) so an IPv6 literal is
+                // always classified here, never resolved.
+                var host = uri.Host.Trim();
+                if (host.StartsWith('[') && host.EndsWith(']'))
+                    host = host[1..^1];
+                if (host.Contains('%'))
+                    return RemoteImageResult.Fail("media.link_private",
+                        "That picture link points inside a private network, so it cannot be used. Choose the picture from your phone instead.");
                 IPAddress[] addresses;
-                if (IPAddress.TryParse(uri.Host, out var literal))
+                if (IPAddress.TryParse(host, out var literal))
                 {
                     addresses = new[] { literal };
                 }
@@ -220,7 +236,7 @@ public sealed class RemoteImageFetcher
                 {
                     try
                     {
-                        addresses = await _resolve(uri.Host, timeout.Token);
+                        addresses = await _resolve(host, timeout.Token);
                     }
                     catch (Exception e) when (e is SocketException or ArgumentException)
                     {

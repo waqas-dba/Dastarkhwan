@@ -29,6 +29,22 @@ public sealed class MediaOptions
     /// value: zero/negative fails startup validation instead of silently
     /// failing open unbounded.</summary>
     public long TenantQuotaBytes { get; set; } = 500L * 1024 * 1024;
+
+    /// <summary>Media lifecycle Phase D: optional WHOLE-ROOT (global)
+    /// media quota in bytes across every tenant on this VPS.
+    /// 0/unset = NOT CONFIGURED: no global cap is enforced, the
+    /// platform dashboard shows global quota/percent/warning as not
+    /// configured (null), and the per-tenant quota above still
+    /// applies. The value is never derived from disk size and no
+    /// percentage-of-disk is hardcoded — the owner sets an explicit
+    /// byte budget (env Media__GlobalQuotaBytes) when they want one.
+    /// A negative value is a misconfiguration and fails startup.</summary>
+    public long GlobalQuotaBytes { get; set; }
+
+    /// <summary>The configured global quota, or null when not
+    /// configured (0/unset).</summary>
+    public long? ConfiguredGlobalQuotaBytes
+        => GlobalQuotaBytes > 0 ? GlobalQuotaBytes : null;
 }
 
 /// <summary>
@@ -82,15 +98,113 @@ public interface IFileStorage
     Task<IReadOnlyList<MediaStoredFile>?> ListTenantFilesAsync(
         string tenantScope, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<MediaStoredFile>?>(null);
+
+    /// <summary>Media lifecycle Phase A: persists content + purpose +
+    /// ".meta.json" display metadata in one act (each leg atomic;
+    /// any failure rolls the earlier legs back, so a stored file
+    /// never lingers without its authoritative purpose sidecar).
+    /// Default: metadata ignored (test doubles).</summary>
+    Task SaveAsync(string key, byte[] content, string purpose,
+        MediaFileMetadata? metadata, CancellationToken ct = default)
+        => SaveAsync(key, content, purpose, ct);
+
+    /// <summary>The ".meta.json" display metadata for a key, or null
+    /// when missing/malformed (legacy files). Never throws for bad
+    /// sidecar content. Default: none (test doubles).</summary>
+    Task<MediaFileMetadata?> ReadMetadataAsync(string key, CancellationToken ct = default)
+        => Task.FromResult<MediaFileMetadata?>(null);
+
+    /// <summary>Atomically replaces the ".meta.json" sidecar (rename
+    /// path; the physical key/URL never changes). Default: not
+    /// supported (test doubles).</summary>
+    Task WriteMetadataAsync(string key, MediaFileMetadata metadata,
+        CancellationToken ct = default)
+        => throw new NotSupportedException("Metadata sidecars are not supported by this storage.");
+
+    /// <summary>Existence without reading the content (serving and
+    /// reference verification must not pull whole originals into
+    /// memory to answer yes/no).</summary>
+    async Task<bool> ExistsAsync(string key, CancellationToken ct = default)
+        => await ReadAsync(key, ct) is not null;
+
+    /// <summary>Cheap stat for serving: length, magic-byte content
+    /// type (header bytes only), last-write time for the ETag —
+    /// never a full original read. Null when missing/unreadable
+    /// type. Default: derived from a full read (test doubles).</summary>
+    async Task<MediaFileStat?> StatAsync(string key, CancellationToken ct = default)
+    {
+        var read = await ReadAsync(key, ct);
+        return read is null ? null
+            : new MediaFileStat(read.Value.Content.LongLength,
+                read.Value.ContentType, DateTime.UtcNow);
+    }
+
+    /// <summary>Opens the stored content as a stream for serving.
+    /// The caller owns/disposes the stream. Null when missing.
+    /// Default: in-memory copy (test doubles).</summary>
+    async Task<Stream?> OpenReadAsync(string key, CancellationToken ct = default)
+    {
+        var read = await ReadAsync(key, ct);
+        return read is null ? null : new MemoryStream(read.Value.Content, writable: false);
+    }
+
+    /// <summary>Deletes the content FIRST and ".purpose"/
+    /// ".meta.json" only once the content is gone, reporting
+    /// exactly what happened so a partial failure is answered
+    /// accurately instead of as success (a kept file keeps its
+    /// sidecars and classification). Default: wraps
+    /// <see cref="DeleteAsync"/> (test doubles).</summary>
+    async Task<MediaDeleteResult> DeleteWithResultAsync(string key,
+        CancellationToken ct = default)
+    {
+        await DeleteAsync(key, ct);
+        return new MediaDeleteResult(true, true, true);
+    }
 }
 
-/// <summary>One stored original in a tenant scope.</summary>
+/// <summary>One stored original in a tenant scope. Metadata is the
+/// parsed ".meta.json" sidecar when present and well-formed; null
+/// for legacy files (the endpoint computes a fallback display
+/// name — legacy files are never bulk-renamed).</summary>
 public sealed record MediaStoredFile(
     string FileName, long SizeBytes, string? Purpose,
-    string ContentType, DateTime? ModifiedAtUtc);
+    string ContentType, DateTime? ModifiedAtUtc,
+    MediaFileMetadata? Metadata = null);
 
-/// <summary>MVP-03: media-root usage snapshot for ops health/alerting.</summary>
-public sealed record MediaRootUsage(long TotalBytes, int TenantCount, long LargestTenantBytes);
+/// <summary>Cheap serving stat: no full-content read.</summary>
+public sealed record MediaFileStat(long Length, string ContentType, DateTime LastWriteUtc)
+{
+    /// <summary>Weak ETag from length + last-write ticks. Physical
+    /// names are GUIDs and content under a name is effectively
+    /// immutable; the weak validator still changes if the bytes are
+    /// ever replaced out of band. Compared weakly per RFC 9110.</summary>
+    public string ETag => $"W/\"{Length:x}-{LastWriteUtc.Ticks:x}\"";
+}
+
+/// <summary>Exact outcome of one delete act (original / purpose
+/// sidecar / metadata sidecar), so partial failure is reported
+/// accurately. "Removed" includes already-absent (idempotent).</summary>
+public sealed record MediaDeleteResult(
+    bool ContentRemoved, bool PurposeRemoved, bool MetadataRemoved)
+{
+    public bool FullyRemoved => ContentRemoved && PurposeRemoved && MetadataRemoved;
+}
+
+/// <summary>One tenant scope's usage inside the media root, split
+/// public/private by the authoritative ".purpose" sidecar (unknown/
+/// legacy counts as private — private by default, as serving).</summary>
+public sealed record MediaTenantRootUsage(
+    string TenantScope, long UsedBytes, long PublicBytes, long PrivateBytes,
+    int FileCount);
+
+/// <summary>MVP-03 + media lifecycle Phase D: media-root usage
+/// snapshot for ops health/alerting — totals, public/private split,
+/// original file count, and per-tenant usage. Byte counts exclude
+/// sidecars (".purpose"/".meta.json") and temp files, matching the
+/// quota accounting.</summary>
+public sealed record MediaRootUsage(long TotalBytes, int TenantCount, long LargestTenantBytes,
+    long PublicBytes = 0, long PrivateBytes = 0, int FileCount = 0,
+    IReadOnlyList<MediaTenantRootUsage>? Tenants = null);
 
 /// <summary>Local-disk <see cref="IFileStorage"/>: one directory per tenant scope under the configured root.
 ///
@@ -151,6 +265,107 @@ public sealed class LocalFileStorage : IFileStorage
             try { if (File.Exists(full)) File.Delete(full); } catch { /* best effort */ }
             try { if (File.Exists(full + ".purpose")) File.Delete(full + ".purpose"); } catch { /* best effort */ }
             throw;
+        }
+    }
+
+    public async Task SaveAsync(string key, byte[] content, string purpose,
+        MediaFileMetadata? metadata, CancellationToken ct = default)
+    {
+        // Content + purpose first (purpose remains authoritative);
+        // the display metadata sidecar last, also atomically. A
+        // metadata failure rolls the whole save back — the upload
+        // answers save-failed and leaves no orphan — rather than
+        // storing a file the library cannot name. (A crash between
+        // legs still leaves a legacy-shaped file, which every reader
+        // tolerates; only a reported failure rolls back.)
+        await SaveAsync(key, content, purpose, ct);
+        if (metadata is null) return;
+        var full = ResolveFullPath(key);
+        try
+        {
+            await WriteAtomicallyAsync(full + ".meta.json", metadata.ToJsonBytes(), ct);
+        }
+        catch
+        {
+            try { if (File.Exists(full)) File.Delete(full); } catch { /* best effort */ }
+            try { if (File.Exists(full + ".purpose")) File.Delete(full + ".purpose"); } catch { /* best effort */ }
+            try { if (File.Exists(full + ".meta.json")) File.Delete(full + ".meta.json"); } catch { /* best effort */ }
+            throw;
+        }
+    }
+
+    public async Task<MediaFileMetadata?> ReadMetadataAsync(string key, CancellationToken ct = default)
+    {
+        var full = ResolveFullPath(key) + ".meta.json";
+        try
+        {
+            if (!File.Exists(full)) return null;
+            // Bounded: a sidecar is a few hundred bytes; anything
+            // huge is foreign/corrupt and reads as legacy (null).
+            var info = new FileInfo(full);
+            if (info.Length is <= 0 or > 64 * 1024) return null;
+            return MediaFileMetadata.TryParse(await File.ReadAllBytesAsync(full, ct));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    public async Task WriteMetadataAsync(string key, MediaFileMetadata metadata,
+        CancellationToken ct = default)
+    {
+        var full = ResolveFullPath(key);
+        await WriteAtomicallyAsync(full + ".meta.json", metadata.ToJsonBytes(), ct);
+    }
+
+    public Task<bool> ExistsAsync(string key, CancellationToken ct = default)
+        => Task.FromResult(File.Exists(ResolveFullPath(key)));
+
+    public async Task<MediaFileStat?> StatAsync(string key, CancellationToken ct = default)
+    {
+        var full = ResolveFullPath(key);
+        var info = new FileInfo(full);
+        if (!info.Exists) return null;
+        // Magic bytes from the header only — serving/ETag never
+        // reads the whole original.
+        var header = new byte[12];
+        int read;
+        try
+        {
+            await using var stream = new FileStream(full, FileMode.Open, FileAccess.Read,
+                FileShare.Read, bufferSize: 4096, useAsync: true);
+            read = await stream.ReadAsync(header.AsMemory(0, header.Length), ct);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Vanish race (concurrent delete between the existence
+            // check and the open): missing, i.e. 404 at the
+            // endpoint — never a 500.
+            return null;
+        }
+        var kind = MediaFileValidator.Detect(header.AsSpan(0, read));
+        return kind is { } k
+            ? new MediaFileStat(info.Length, MediaFileValidator.ContentTypeOf(k),
+                info.LastWriteTimeUtc)
+            : null;
+    }
+
+    public Task<Stream?> OpenReadAsync(string key, CancellationToken ct = default)
+    {
+        var full = ResolveFullPath(key);
+        if (!File.Exists(full)) return Task.FromResult<Stream?>(null);
+        try
+        {
+            Stream stream = new FileStream(full, FileMode.Open, FileAccess.Read,
+                FileShare.Read, bufferSize: 81920, useAsync: true);
+            return Task.FromResult<Stream?>(stream);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Vanish race: deleted between check and open -> null
+            // (404), never a 500.
+            return Task.FromResult<Stream?>(null);
         }
     }
 
@@ -217,16 +432,31 @@ public sealed class LocalFileStorage : IFileStorage
     public async Task<string?> ReadPurposeAsync(string key, CancellationToken ct = default)
     {
         var full = ResolveFullPath(key) + ".purpose";
-        if (!File.Exists(full)) return null;
-        var purpose = (await File.ReadAllTextAsync(full, ct)).Trim();
-        return purpose.Length == 0 ? null : purpose;
+        try
+        {
+            if (!File.Exists(full)) return null;
+            var purpose = (await File.ReadAllTextAsync(full, ct)).Trim();
+            return purpose.Length == 0 ? null : purpose;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Vanished/unreadable sidecar reads as unknown purpose:
+            // private by default at every reader, never a 500 and
+            // never accidentally public.
+            return null;
+        }
     }
 
     public async Task<(byte[] Content, string ContentType)?> ReadAsync(string key, CancellationToken ct = default)
     {
         var full = ResolveFullPath(key);
         if (!File.Exists(full)) return null;
-        var content = await File.ReadAllBytesAsync(full, ct);
+        byte[] content;
+        try { content = await File.ReadAllBytesAsync(full, ct); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null; // vanish race -> missing, never a 500
+        }
         // The content type is re-derived from the stored bytes' magic numbers,
         // never from the extension or a stored claim — a renamed file cannot
         // change what it is served as.
@@ -234,12 +464,42 @@ public sealed class LocalFileStorage : IFileStorage
         return kind is { } k ? (content, MediaFileValidator.ContentTypeOf(k)) : null;
     }
 
-    public Task DeleteAsync(string key, CancellationToken ct = default)
+    public async Task DeleteAsync(string key, CancellationToken ct = default)
+        => await DeleteWithResultAsync(key, ct);
+
+    public Task<MediaDeleteResult> DeleteWithResultAsync(string key,
+        CancellationToken ct = default)
     {
+        // Content FIRST; ".purpose"/".meta.json" are removed only
+        // once the content is actually gone (review M3). Removing
+        // sidecars first would strand a kept file as an
+        // unknown-purpose legacy file — private by default, but
+        // misclassified in the library and stripped of its display
+        // name. Each leg is reported exactly, so a partial failure
+        // (locked file, permission) is answered accurately by the
+        // caller instead of masquerading as a clean delete.
+        // Already-absent counts as removed (idempotent retries).
         var full = ResolveFullPath(key);
-        if (File.Exists(full)) File.Delete(full);
-        if (File.Exists(full + ".purpose")) File.Delete(full + ".purpose");
-        return Task.CompletedTask;
+        static bool Remove(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+                // A directory squatting at the content path is NOT
+                // removed (File.Exists is false for directories) —
+                // report it kept so sidecars stay with it.
+                return !File.Exists(path) && !Directory.Exists(path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+        var contentRemoved = Remove(full);
+        if (!contentRemoved)
+            return Task.FromResult(new MediaDeleteResult(false, false, false));
+        return Task.FromResult(new MediaDeleteResult(
+            true, Remove(full + ".purpose"), Remove(full + ".meta.json")));
     }
 
     public Task<long?> GetTenantUsageBytesAsync(string tenantScope, CancellationToken ct = default)
@@ -276,6 +536,7 @@ public sealed class LocalFileStorage : IFileStorage
             {
                 var name = Path.GetFileName(file);
                 if (name.EndsWith(".purpose", StringComparison.Ordinal)
+                    || name.EndsWith(".meta.json", StringComparison.Ordinal)
                     || name.StartsWith(".tmp-", StringComparison.Ordinal)) continue;
                 long length;
                 DateTime modified;
@@ -318,7 +579,8 @@ public sealed class LocalFileStorage : IFileStorage
                 var purpose = await ReadPurposeAsync($"{tenantScope}/{name}", ct);
                 result.Add(new MediaStoredFile(name,
                     size + variants.Values.Where(v => v.Stem == stem).Sum(v => v.Size), purpose,
-                    ContentTypeForExtension(name), modified));
+                    ContentTypeForExtension(name), modified,
+                    await ReadMetadataAsync($"{tenantScope}/{name}", ct)));
             }
             // Variant-only orphans (original removed out of band) stay
             // discoverable/deletable under their own name and size.
@@ -349,17 +611,67 @@ public sealed class LocalFileStorage : IFileStorage
 
     public Task<MediaRootUsage?> GetRootUsageAsync(CancellationToken ct = default)
     {
-        if (!Directory.Exists(_root)) return Task.FromResult<MediaRootUsage?>(new MediaRootUsage(0, 0, 0));
-        long total = 0, largest = 0;
-        var tenants = 0;
-        foreach (var directory in Directory.EnumerateDirectories(_root))
+        if (!Directory.Exists(_root))
+            return Task.FromResult<MediaRootUsage?>(new MediaRootUsage(0, 0, 0,
+                Tenants: Array.Empty<MediaTenantRootUsage>()));
+        try
         {
-            var bytes = DirectoryBytes(directory);
-            total += bytes;
-            largest = Math.Max(largest, bytes);
-            tenants++;
+            long total = 0, largest = 0, publicBytes = 0, privateBytes = 0;
+            var fileCount = 0;
+            var tenants = new List<MediaTenantRootUsage>();
+            foreach (var directory in Directory.EnumerateDirectories(_root))
+            {
+                var scope = Path.GetFileName(directory);
+                long used = 0, tenantPublic = 0, tenantPrivate = 0;
+                var tenantFiles = 0;
+                foreach (var file in Directory.EnumerateFiles(directory))
+                {
+                    var name = Path.GetFileName(file);
+                    if (name.EndsWith(".purpose", StringComparison.Ordinal)
+                        || name.EndsWith(".meta.json", StringComparison.Ordinal)
+                        || name.StartsWith(".tmp-", StringComparison.Ordinal)) continue;
+                    long length;
+                    try { length = new FileInfo(file).Length; }
+                    catch (IOException) { continue; /* vanished mid-scan */ }
+                    used += length;
+                    // Public/private split by the authoritative
+                    // ".purpose" sidecar; unknown/legacy is private,
+                    // exactly as serving treats it. Variants carry
+                    // their own sidecar, so they split correctly.
+                    string? purpose = null;
+                    try
+                    {
+                        var sidecar = file + ".purpose";
+                        if (File.Exists(sidecar))
+                            purpose = File.ReadAllText(sidecar).Trim();
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        purpose = null;
+                    }
+                    if (MediaFileValidator.IsPublicPurpose(purpose)) tenantPublic += length;
+                    else tenantPrivate += length;
+                    if (!MediaImageVariants.TryParseVariant(name, out _, out _))
+                        tenantFiles++;
+                }
+                total += used;
+                largest = Math.Max(largest, used);
+                publicBytes += tenantPublic;
+                privateBytes += tenantPrivate;
+                fileCount += tenantFiles;
+                tenants.Add(new MediaTenantRootUsage(scope, used,
+                    tenantPublic, tenantPrivate, tenantFiles));
+            }
+            return Task.FromResult<MediaRootUsage?>(new MediaRootUsage(
+                total, tenants.Count, largest, publicBytes, privateBytes,
+                fileCount, tenants));
         }
-        return Task.FromResult<MediaRootUsage?>(new MediaRootUsage(total, tenants, largest));
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Unknown root usage stays unknown (null) — never a
+            // guessed zero on the platform health surface.
+            return Task.FromResult<MediaRootUsage?>(null);
+        }
     }
 
     private static long DirectoryBytes(string directory)
@@ -371,6 +683,7 @@ public sealed class LocalFileStorage : IFileStorage
             // Sidecars are bookkeeping, temp files are in-flight writes;
             // neither is tenant media the quota governs.
             if (name.EndsWith(".purpose", StringComparison.Ordinal)
+                || name.EndsWith(".meta.json", StringComparison.Ordinal)
                 || name.StartsWith(".tmp-", StringComparison.Ordinal)) continue;
             try { total += new FileInfo(file).Length; }
             catch (IOException) { /* vanished mid-scan (delete): counts as gone */ }

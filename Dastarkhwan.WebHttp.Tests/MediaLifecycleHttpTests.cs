@@ -108,7 +108,7 @@ public sealed class MediaLifecycleHttpTests
             Assert.Equal(HttpStatusCode.NotFound, anon.StatusCode);
         (status, _) = await SendAsync(host, HttpMethod.Get, proofUrl, ownerToken);
         Assert.Equal(HttpStatusCode.OK, status);
-        item = await ListItemAsync(host, ownerToken, proofUrl);
+        item = await ListItemAsync(host, ownerToken, proofUrl, "private");
         Assert.Equal("payment-proof", item.GetProperty("purpose").GetString());
 
         (status, body) = await SendAsync(host, HttpMethod.Post, "/catalog/products", ownerToken,
@@ -189,28 +189,43 @@ public sealed class MediaLifecycleHttpTests
         Assert.DoesNotContain(list.RootElement.GetProperty("items").EnumerateArray(),
             i => i.GetProperty("url").GetString() == extraUrl);
 
-        // Legacy coherence + dotless stray (media review): files
-        // seeded with NO purpose sidecar. A legacy PDF lists as the
-        // payment proof it can only be; a legacy image lists with
-        // unknown purpose and cannot be assigned as a new food
-        // photo; a dotless stray file must not 500 the library.
+        // Legacy coherence + dotless stray (media review H2): files
+        // seeded with NO purpose sidecar. A legacy PDF lists as
+        // legacy (purpose null, isLegacy, never pickable as proof);
+        // a legacy image is private
+        // by default — private scope only (purpose null, isPrivate
+        // true), never the public list — cannot be assigned as a
+        // new food photo, and deletes from the private cleanup
+        // scope; a dotless stray file must not 500 the library.
         var storage = host.Services.GetRequiredService<IFileStorage>();
         var scope = tenantId.ToString("N");
         var legacyPdfName = $"{Guid.NewGuid():N}.pdf";
         await storage.SaveAsync($"{scope}/{legacyPdfName}",
             "%PDF-1.4 legacy receipt"u8.ToArray());
         var legacyPdfUrl = $"/media/files/{scope}/{legacyPdfName}";
-        item = await ListItemAsync(host, ownerToken, legacyPdfUrl);
-        Assert.Equal("payment-proof", item.GetProperty("purpose").GetString());
+        item = await ListItemAsync(host, ownerToken, legacyPdfUrl, "private");
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("purpose").ValueKind);
+        Assert.True(item.GetProperty("isLegacy").GetBoolean());
+        Assert.False(item.GetProperty("pickable").GetBoolean());
         var legacyPngName = $"{Guid.NewGuid():N}.png";
         await storage.SaveAsync($"{scope}/{legacyPngName}", Png(32, 24));
         var legacyPngUrl = $"/media/files/{scope}/{legacyPngName}";
-        item = await ListItemAsync(host, ownerToken, legacyPngUrl);
+        var publicAfterLegacy = await GetJsonAsync(host, "/media/list?scope=public", ownerToken);
+        Assert.DoesNotContain(publicAfterLegacy.RootElement.GetProperty("items")
+            .EnumerateArray(), i => i.GetProperty("url").GetString() == legacyPngUrl);
+        item = await ListItemAsync(host, ownerToken, legacyPngUrl, "private");
         Assert.Equal(JsonValueKind.Null, item.GetProperty("purpose").ValueKind);
+        Assert.True(item.GetProperty("isPrivate").GetBoolean());
         (status, body) = await SendAsync(host, HttpMethod.Post, "/catalog/products", ownerToken,
             new { name = "Legacy Burger", basePrice = 100m, imageUrl = legacyPngUrl });
         Assert.True(status is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity,
             $"product with legacy image returned {(int)status}: {body}");
+        // Private-scope cleanup delete of the legacy image.
+        (status, _) = await SendAsync(host, HttpMethod.Delete, legacyPngUrl, ownerToken);
+        Assert.Equal(HttpStatusCode.NoContent, status);
+        var privateAfterDelete = await GetJsonAsync(host, "/media/list?scope=private", ownerToken);
+        Assert.DoesNotContain(privateAfterDelete.RootElement.GetProperty("items")
+            .EnumerateArray(), i => i.GetProperty("url").GetString() == legacyPngUrl);
         await storage.SaveAsync($"{scope}/dotless-stray", new byte[] { 1, 2, 3 });
         (status, _) = await SendAsync(host, HttpMethod.Get, "/media/list", ownerToken);
         Assert.Equal(HttpStatusCode.OK, status);
@@ -315,9 +330,11 @@ public sealed class MediaLifecycleHttpTests
     }
 
     private static async Task<JsonElement> ListItemAsync(
-        WebHttpHost host, string token, string url)
+        WebHttpHost host, string token, string url, string scope = "public")
     {
-        var list = await GetJsonAsync(host, "/media/list", token);
+        // Phase D separation: default list scope is public; proofs
+        // list only under scope=private.
+        var list = await GetJsonAsync(host, $"/media/list?scope={scope}", token);
         Assert.True(list.RootElement.GetProperty("usageBytes").GetInt64() > 0);
         Assert.True(list.RootElement.GetProperty("quotaBytes").GetInt64() > 0);
         return list.RootElement.GetProperty("items").EnumerateArray()

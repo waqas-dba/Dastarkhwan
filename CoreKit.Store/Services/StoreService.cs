@@ -711,6 +711,33 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
         return references;
     }
 
+    // Media lifecycle Phase A: display-name prefix facts (slug/name)
+    // for the host generator. Same trusted-seam discipline as the
+    // reference reads above: explicit tenant, system RLS scope.
+    public async Task<MediaNamingFacts?> GetMediaNamingFactsAsync(
+        Guid tenantId, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var row = await _db.Stores.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.TenantId == tenantId)
+            .Select(x => new { x.Slug, x.Name })
+            .FirstOrDefaultAsync(ct);
+        return row is null ? null : new MediaNamingFacts(row.Slug, row.Name);
+    }
+
+    // Media lifecycle Phase D: tenant/store names for the platform
+    // media-health table. Names only; the caller is the platform
+    // operations surface behind its platform permission.
+    public async Task<IReadOnlyList<MediaTenantStore>> ListMediaTenantStoresAsync(
+        CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        var rows = await _db.Stores.AsPlatformAdmin().AsNoTracking()
+            .Select(x => new { x.TenantId, x.Name })
+            .ToListAsync(ct);
+        return rows.Select(x => new MediaTenantStore(x.TenantId, x.Name)).ToArray();
+    }
+
     public async Task<bool> ClearBrandingMediaReferenceAsync(Guid tenantId, string mediaUrl, CancellationToken ct = default)
     {
         using var _ = _rls?.EnterSystem();

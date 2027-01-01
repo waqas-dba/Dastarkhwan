@@ -91,7 +91,7 @@ fi
 grep -q "TABLE DATA" "$WORK_DIR/$SET_NAME/database.list" \
   || log "WARNING: dump contains no TABLE DATA entries (empty database?)"
 
-# --- 2. Media (logos, menu photos, payment proofs + purpose sidecars) ---
+# --- 2. Media (logos, menu photos, payment proofs + .purpose/.meta.json sidecars) ---
 # The tar root is the media directory itself, so restore extracts the
 # same {tenantScope}/{guid}.{ext} layout the URLs reference.
 if [ "$MODE" = "compose" ]; then

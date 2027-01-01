@@ -311,9 +311,19 @@ public sealed partial class SubscriptionService
     /// false and stay deletable.</summary>
     public async Task<bool> IsProofAwaitingReviewAsync(Guid tenantId, string proofUrl,
         CancellationToken ct = default)
-        => await _db.Payments.IgnoreQueryFilters().AsNoTracking()
+    {
+        // Media lifecycle RLS review: narrow system scope around
+        // ONLY this read, matching the catalog/store reference
+        // seams. The explicit TenantId predicate remains the
+        // isolation boundary; without the scope, a caller whose
+        // ambient RLS tenant differs from the explicit tenant (or a
+        // platform-context caller) would silently read zero rows
+        // and the delete guard would guess "unreferenced".
+        using var _ = _rls?.EnterSystem();
+        return await _db.Payments.IgnoreQueryFilters().AsNoTracking()
             .AnyAsync(x => x.TenantId == tenantId && x.ProofUrl == proofUrl
                 && x.Status == ManualPaymentStatus.PendingReview, ct);
+    }
 
     /// <summary>Media lifecycle: every proof attached to a payment of
     /// this tenant, labelled by review state — a decided payment's
@@ -322,6 +332,10 @@ public sealed partial class SubscriptionService
     public async Task<IReadOnlyList<ProofMediaReference>> ListProofMediaReferencesAsync(
         Guid tenantId, CancellationToken ct = default)
     {
+        // Narrow system scope for this read only (see
+        // IsProofAwaitingReviewAsync): the explicit TenantId
+        // predicate is kept and remains the isolation boundary.
+        using var _ = _rls?.EnterSystem();
         var rows = await _db.Payments.IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.ProofUrl != null && x.ProofUrl != "")
             .Select(x => new { x.ProofUrl, x.Status })

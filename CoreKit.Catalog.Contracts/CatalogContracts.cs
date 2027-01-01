@@ -447,6 +447,20 @@ public interface ICatalogMediaReferences
 {
     Task<IReadOnlyList<CatalogMediaReference>> ListCatalogMediaReferencesAsync(
         Guid tenantId, CancellationToken ct = default);
+
+    /// <summary>Media lifecycle Phase A: resolves a SAVED product/
+    /// deal's name for the media display name, verifying the entity
+    /// belongs to this tenant and matches the claimed kind
+    /// ("product" = not a deal, "deal" = a deal). Null when the
+    /// entity does not exist, belongs to another tenant, or the
+    /// kind does not match — the host then treats the upload as a
+    /// draft label only and never trusts a client-supplied entity
+    /// name. Trusted server callers only. Default null for test
+    /// doubles.</summary>
+    Task<string?> ResolveMediaEntityNameAsync(
+        Guid tenantId, string entityKind, Guid entityId,
+        CancellationToken ct = default)
+        => Task.FromResult<string?>(null);
 }
 
 /// <summary>One catalog media reference: exact URL + where-used label.</summary>

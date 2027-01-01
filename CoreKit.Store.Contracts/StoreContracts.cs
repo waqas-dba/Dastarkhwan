@@ -1512,7 +1512,31 @@ public interface IStoreBrandingMediaReferences
     Task<IReadOnlyList<MediaReference>> ListBrandingMediaReferencesAsync(
         Guid tenantId, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<MediaReference>>(Array.Empty<MediaReference>());
+
+    /// <summary>Media lifecycle Phase A: the store facts the host
+    /// media display-name generator locks its prefix from (store
+    /// slug, store name). Trusted server callers only; tenant id
+    /// from the resolved tenant context. Null when the tenant has
+    /// no store yet (host falls back to tenant name, then "shop").
+    /// Default null for test doubles.</summary>
+    Task<MediaNamingFacts?> GetMediaNamingFactsAsync(
+        Guid tenantId, CancellationToken ct = default)
+        => Task.FromResult<MediaNamingFacts?>(null);
+
+    /// <summary>Media lifecycle Phase D: tenant id + store name for
+    /// every store, for the platform media-health per-tenant table
+    /// (names only — no file names, no paths). Platform-trusted
+    /// caller only. Default empty for test doubles.</summary>
+    Task<IReadOnlyList<MediaTenantStore>> ListMediaTenantStoresAsync(
+        CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<MediaTenantStore>>(Array.Empty<MediaTenantStore>());
 }
+
+/// <summary>Store slug/name facts for media display naming.</summary>
+public sealed record MediaNamingFacts(string? Slug, string? StoreName);
+
+/// <summary>One tenant's store name for platform media health.</summary>
+public sealed record MediaTenantStore(Guid TenantId, string StoreName);
 
 /// <summary>One stored-media reference: the exact media URL and a
 /// plain where-used label ("Shop logo", "Food: Zinger Burger").</summary>

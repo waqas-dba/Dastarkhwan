@@ -71,6 +71,7 @@ PublishProfiles/
 ## root. Neither may ever be committed.
 backups/
 media/
+.local-media/
 
 ## Centralized configuration & secrets parity (keep in step with
 ## .dockerignore; scripts/check-config-parity.sh asserts both)

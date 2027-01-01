@@ -1,6 +1,7 @@
 using CoreKit.Access.Endpoints;
 using CoreKit.Identity.Entities;
 using CoreKit.Identity.Persistence;
+using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Services;
 using CoreKit.Tenant.Entities;
 using CoreKit.Tenant.Persistence;
@@ -17,9 +18,12 @@ namespace Dastarkhwan.Web.Composition;
 /// answer (they prove reachability only). Lives in the Web composition for
 /// the same reason /health/ready does: it aggregates across module
 /// contexts, which only the host may do; each module's own surface stays
-/// inside its boundary. COUNTS AND TIMESTAMPS ONLY — no payload, no error
-/// text, no row identity ever leaves this endpoint (PII discipline): a
-/// stuck row is a number here, its contents stay in the owning module.
+/// inside its boundary. Outbox/lifecycle sections are COUNTS AND
+/// TIMESTAMPS ONLY — no payload, no error text, no row identity: a
+/// stuck row is a number here, its contents stay in the owning
+/// module. The Phase D media section additionally names each tenant
+/// (tenant id + store name + byte counts, for the platform usage
+/// table) — never raw paths or private file names.
 /// Mapped inside the host-restricted PlatformBearer group and gated on
 /// platform.support.read like the rest of the D-127 support surface.
 /// </summary>
@@ -30,7 +34,8 @@ public static class PlatformOperationsComposition
         platform.MapGet("/operations/health", async (
             IdentityDbContext identity, TenantDbContext tenant,
             SubscriptionLifecycleStatus lifecycle, IFileStorage media,
-            IOptions<MediaOptions> mediaOptions, CancellationToken ct) =>
+            IOptions<MediaOptions> mediaOptions,
+            IStoreBrandingMediaReferences storeNames, CancellationToken ct) =>
         {
             // Pending = not yet delivered (includes leased/retrying rows);
             // Failed = dead-lettered (delivery stopped). Both outboxes use
@@ -71,8 +76,9 @@ public static class PlatformOperationsComposition
                 BuildInfo.Current,
                 // MVP-03 disk-alerting hook: media totals + free disk for
                 // the external monitor to poll/alert on (REL-1 wiring is
-                // the owner's; the numbers live here). Counts/bytes only.
-                await MediaHealthAsync(media, mediaOptions.Value)));
+                // the owner's; the numbers live here). Tenant id/store
+                // name/bytes only — no paths or file names.
+                await MediaHealthAsync(media, mediaOptions.Value, storeNames, ct)));
         })
         .WithTags("Platform.Operations")
         .RequirePlatformScopePermission("platform.support.read");
@@ -80,10 +86,12 @@ public static class PlatformOperationsComposition
         return platform;
     }
 
-    private static async Task<MediaHealthDto> MediaHealthAsync(IFileStorage media, MediaOptions options)
+    private static async Task<MediaHealthDto> MediaHealthAsync(
+        IFileStorage media, MediaOptions options,
+        IStoreBrandingMediaReferences storeNames, CancellationToken ct)
     {
         MediaRootUsage? usage = null;
-        try { usage = await media.GetRootUsageAsync(); }
+        try { usage = await media.GetRootUsageAsync(ct); }
         catch (Exception) { /* unknown stays null below */ }
         long? free = null, total = null;
         try
@@ -94,8 +102,74 @@ public static class PlatformOperationsComposition
             total = drive.TotalSize;
         }
         catch (Exception) { /* unknown stays null */ }
-        return new MediaHealthDto(usage?.TotalBytes, usage?.TenantCount,
-            usage?.LargestTenantBytes, options.TenantQuotaBytes, free, total);
+
+        // Phase D: global quota semantics — 0/unset is NOT
+        // CONFIGURED (null quota/remaining/percent/warning on the
+        // dashboard; tenant quotas still enforced). A configured
+        // quota with unknown usage keeps the quota non-null while
+        // remaining/percent/warning are null: that combination is
+        // the dashboard's "could not check" signal, distinct from
+        // not-configured and never a warning level of 0. Warning
+        // levels 80/90/95/100 are percents of the CONFIGURED
+        // capacity, never of disk size.
+        var globalQuota = options.ConfiguredGlobalQuotaBytes;
+        var (remainingBytes, percentUsed, warningLevel) =
+            MediaQuotaCoordinator.GlobalQuotaHealth(
+                usage?.TotalBytes, globalQuota);
+
+        // Per-tenant table: usage from storage scopes joined to
+        // store names. Tenant id + store name + bytes only — never
+        // raw paths or private file names. Null (not an empty
+        // list) when root usage is unknown, so "could not be
+        // read" never masquerades as "no tenants"; an empty list
+        // means the root was read and holds no tenant scopes.
+        List<MediaTenantHealthDto>? tenants = null;
+        if (usage?.Tenants is { } scopes)
+        {
+            tenants = new List<MediaTenantHealthDto>();
+            IReadOnlyList<MediaTenantStore> stores = Array.Empty<MediaTenantStore>();
+            try { stores = await storeNames.ListMediaTenantStoresAsync(ct); }
+            catch (Exception) { /* names unknown; usage still reported */ }
+            var nameByTenant = stores
+                .GroupBy(x => x.TenantId)
+                .ToDictionary(g => g.Key, g => g.First().StoreName);
+            foreach (var scope in scopes.OrderByDescending(x => x.UsedBytes))
+            {
+                if (!Guid.TryParseExact(scope.TenantScope, "N", out var tenantId))
+                    continue;
+                var tenantPercent = MediaQuotaCoordinator.PercentUsed(
+                    scope.UsedBytes, options.TenantQuotaBytes);
+                tenants.Add(new MediaTenantHealthDto(
+                    tenantId,
+                    nameByTenant.GetValueOrDefault(tenantId),
+                    scope.UsedBytes,
+                    options.TenantQuotaBytes,
+                    Math.Max(0, options.TenantQuotaBytes - scope.UsedBytes),
+                    tenantPercent,
+                    tenantPercent >= 100 ? "full"
+                        : tenantPercent >= 90 ? "warning"
+                        : "ok"));
+            }
+        }
+
+        return new MediaHealthDto(
+            usage?.TotalBytes,
+            // TenantCount counts exactly the tenant rows reported
+            // below (parseable tenant scopes), so the headline and
+            // the table can never disagree; null when unknown.
+            tenants?.Count,
+            usage?.LargestTenantBytes, options.TenantQuotaBytes, free, total,
+            Provider: "Local VPS Storage",
+            GlobalQuotaBytes: globalQuota,
+            RemainingBytes: remainingBytes,
+            PercentUsed: percentUsed,
+            WarningLevel: warningLevel,
+            FileCount: usage?.FileCount,
+            PublicBytes: usage?.PublicBytes,
+            PrivateBytes: usage?.PrivateBytes,
+            MaxUploadBytes: options.MaxBytes,
+            SupportedFormats: new[] { "jpg", "png", "webp", "pdf (payment proof only)" },
+            Tenants: tenants);
     }
 }
 
@@ -117,10 +191,40 @@ public sealed record PlatformOperationsHealthDto(
     IReadOnlyList<OutboxHealthDto> Outboxes, LifecycleHealthDto SubscriptionLifecycle,
     BuildInfoDto? Build = null, MediaHealthDto? Media = null);
 
-/// <summary>MVP-03 media/disk snapshot: whole-root bytes, tenant count,
-/// largest tenant against the per-tenant quota, and free/total bytes on
-/// the media volume. Null fields mean "could not be read" — unknown is
-/// never reported as healthy zero.</summary>
+/// <summary>MVP-03 + media lifecycle Phase D media snapshot:
+/// whole-root bytes, tenant count, largest tenant against the
+/// per-tenant quota, free/total bytes on the media volume, and the
+/// Phase D global-quota view (provider, configured global quota,
+/// remaining, percent used, warning level 80/90/95/100 of the
+/// configured capacity, file count, public/private split, upload
+/// ceiling, supported formats, per-tenant usage). Null fields mean
+/// "could not be read" — unknown is never reported as healthy zero
+/// (Tenants null = unknown, empty = read and none; TenantCount
+/// always equals the Tenants row count when known). Global quota
+/// has three distinguishable states: GlobalQuotaBytes null =
+/// NOT CONFIGURED (remaining/percent/warning null too, tenant
+/// quotas still apply); GlobalQuotaBytes non-null with
+/// RemainingBytes/PercentUsed/WarningLevel null = configured but
+/// usage COULD NOT BE CHECKED; all present = known usage with
+/// its 80/90/95/100 warning level. No raw paths or private file
+/// names ever appear here.</summary>
 public sealed record MediaHealthDto(long? TotalBytes, int? TenantCount,
     long? LargestTenantBytes, long QuotaBytesPerTenant,
-    long? DiskFreeBytes, long? DiskTotalBytes);
+    long? DiskFreeBytes, long? DiskTotalBytes,
+    string Provider = "Local VPS Storage",
+    long? GlobalQuotaBytes = null,
+    long? RemainingBytes = null,
+    double? PercentUsed = null,
+    int? WarningLevel = null,
+    int? FileCount = null,
+    long? PublicBytes = null,
+    long? PrivateBytes = null,
+    long? MaxUploadBytes = null,
+    IReadOnlyList<string>? SupportedFormats = null,
+    IReadOnlyList<MediaTenantHealthDto>? Tenants = null);
+
+/// <summary>One tenant's media usage for the platform table.
+/// Status: ok / warning (&gt;=90% of tenant quota) / full.</summary>
+public sealed record MediaTenantHealthDto(
+    Guid TenantId, string? StoreName, long UsedBytes, long QuotaBytes,
+    long RemainingBytes, double? PercentUsed, string Status);

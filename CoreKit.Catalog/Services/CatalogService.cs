@@ -1492,6 +1492,31 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         return references;
     }
 
+    /// <summary>Media lifecycle Phase A: saved product/deal name for
+    /// the media display name. Tenant ownership AND kind are
+    /// verified in the query — another tenant's entity, a missing
+    /// entity, or a kind mismatch all answer null, so a client can
+    /// never borrow another shop's food name for its file label.
+    /// Same trusted-seam RLS discipline as the reference scan.</summary>
+    public async Task<string?> ResolveMediaEntityNameAsync(
+        Guid tenantId, string entityKind, Guid entityId,
+        CancellationToken ct = default)
+    {
+        var isDeal = entityKind switch
+        {
+            "deal" => true,
+            "product" => false,
+            _ => (bool?)null,
+        };
+        if (isDeal is null || entityId == Guid.Empty) return null;
+        using var _ = _rls?.EnterSystem();
+        return await _db.Products.IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Id == entityId
+                && x.IsDeal == isDeal.Value)
+            .Select(x => x.Name)
+            .FirstOrDefaultAsync(ct);
+    }
+
     // A product image is either an absolute http/https URL or one of this
     // API's own media URLs — the /media/upload result is a same-origin path
     // under /media/files/ (the SubmitManualPaymentRequestValidator precedent

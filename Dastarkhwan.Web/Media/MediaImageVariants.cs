@@ -24,8 +24,12 @@ public static class MediaImageVariants
     /// <summary>Variant widths (px) offered to storefront srcSets.</summary>
     public static readonly int[] Widths = { 320, 640, 1200 };
 
-    private const int MaxDimension = 8000;
-    private const long MaxPixels = 40_000_000;
+    /// <summary>Decode caps for stored originals; the ".meta.json"
+    /// sidecar reader applies the same caps to claimed dimensions,
+    /// so a tampered sidecar can never report a size no upload
+    /// could have had.</summary>
+    public const int MaxDimension = 8000;
+    public const long MaxPixels = 40_000_000;
     private const int WebpQuality = 82;
 
     /// <summary>The variant file name for an original file name at a width.</summary>
@@ -73,6 +77,25 @@ public static class MediaImageVariants
         catch (Exception)
         {
             return false;
+        }
+    }
+
+    /// <summary>Pixel dimensions from the image header (for the
+    /// ".meta.json" sidecar), or null when undecodable. Header-only:
+    /// no full decode.</summary>
+    public static (int Width, int Height)? TryGetDimensions(byte[] content)
+    {
+        try
+        {
+            using var codec = SKCodec.Create(new MemoryStream(content));
+            if (codec is null) return null;
+            var info = codec.Info;
+            return info.Width > 0 && info.Height > 0
+                ? (info.Width, info.Height) : null;
+        }
+        catch (Exception)
+        {
+            return null;
         }
     }
 

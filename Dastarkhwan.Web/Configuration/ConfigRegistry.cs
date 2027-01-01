@@ -140,6 +140,7 @@ public static class ConfigRegistry
         P("Media:StoragePath", "optional", "", "Media__StoragePath"),
         P("Media:MaxBytes", "optional", "MEDIA_MAX_BYTES", "Media__MaxBytes"),
         P("Media:TenantQuotaBytes", "optional", "MEDIA_TENANT_QUOTA_BYTES", "Media__TenantQuotaBytes"),
+        P("Media:GlobalQuotaBytes", "optional, 0 = not configured", "MEDIA_GLOBAL_QUOTA_BYTES", "Media__GlobalQuotaBytes"),
         P("Access:Rls:Enabled", "owner activation act", "RLS_ENABLED", "Access__Rls__Enabled"),
         P("Access:Rls:RequireInProduction", "default true", "RLS_REQUIRE_IN_PRODUCTION", "Access__Rls__RequireInProduction"),
         P("Monitoring:IngestUrl", "optional pair with key", "MONITORING_INGEST_URL", "Monitoring__IngestUrl"),

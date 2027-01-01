@@ -161,6 +161,25 @@ public sealed class PushSourceCursor
     public DateTime UpdatedAtUtc { get; set; }
 }
 
+/// <summary>One platform operator's read of one platform Requests
+/// item, keyed by the opaque request key ("payment:{guid}" |
+/// "plan:{guid}", stored canonical lowercase). Read state is per
+/// platform user — syncs across that user's devices, never shared
+/// with other operators, and says nothing about the request's
+/// decision. Scope/TenantId carry the platform sentinel discipline
+/// (F-04) so the tenant query filter and RLS tenant leg can never
+/// admit the row under a tenant context. PK (UserId,
+/// NotificationKey) is the unique key: marking read twice is one
+/// row, by construction.</summary>
+public sealed class PlatformNotificationRead
+{
+    public Guid UserId { get; set; }
+    public string NotificationKey { get; set; } = null!;
+    public string Scope { get; set; } = null!;
+    public Guid TenantId { get; set; }
+    public DateTime ReadAtUtc { get; set; }
+}
+
 public static class DeliveryStatuses
 {
     public const string Pending = "Pending";

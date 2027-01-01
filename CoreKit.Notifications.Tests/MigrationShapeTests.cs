@@ -50,4 +50,37 @@ public sealed class MigrationShapeTests
         // App-role grants ride along when the role exists.
         Assert.Contains("GRANT USAGE ON SCHEMA notifications TO dastarkhwan_app", sql);
     }
+
+    [Fact]
+    public void Platform_reads_table_gets_the_same_rls_shape()
+    {
+        var migration = new AddPlatformNotificationReads();
+        var builder = new MigrationBuilder("Npgsql.EntityFrameworkCore.PostgreSQL");
+        var up = typeof(AddPlatformNotificationReads).GetMethod(
+            "Up", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        up.Invoke(migration, new object[] { builder });
+        var sql = string.Join("\n", builder.Operations.OfType<SqlOperation>()
+            .Select(o => o.Sql));
+
+        // Platform-only rows (sentinel TenantId): the tenant leg can
+        // never match, writes ride the system leg entered after the
+        // platform.subscriptions.manage check.
+        Assert.Contains(
+            "ALTER TABLE notifications.\"NOT_PlatformNotificationReads\" ENABLE ROW LEVEL SECURITY", sql);
+        Assert.Contains(
+            "ALTER TABLE notifications.\"NOT_PlatformNotificationReads\" FORCE ROW LEVEL SECURITY", sql);
+        Assert.Contains(
+            "CREATE POLICY scope_isolation ON notifications.\"NOT_PlatformNotificationReads\"", sql);
+        Assert.Contains(
+            "CREATE POLICY scope_isolation_platform_select ON notifications.\"NOT_PlatformNotificationReads\"", sql);
+        Assert.Contains("GRANT USAGE ON SCHEMA notifications TO dastarkhwan_app", sql);
+
+        // PK is the unique (UserId, NotificationKey) key.
+        var create = builder.Operations
+            .OfType<Microsoft.EntityFrameworkCore.Migrations.Operations.CreateTableOperation>()
+            .Single(o => o.Name == "NOT_PlatformNotificationReads");
+        Assert.Equal(
+            new[] { "UserId", "NotificationKey" },
+            create.PrimaryKey!.Columns);
+    }
 }

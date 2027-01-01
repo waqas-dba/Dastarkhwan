@@ -148,6 +148,28 @@ public sealed record TestDeviceRequest(string Identifier);
 
 public sealed record TestDeviceResponse(string Status, string? Reason = null);
 
+/// <summary>Server-side read state for the platform Requests inbox
+/// (payment / plan-change requests awaiting a platform decision).
+/// A key is an opaque request reference — "payment:{guid}" or
+/// "plan:{guid}" — never a user id: the owning platform user always
+/// comes from the authenticated claims, so one operator's reads can
+/// never mark (or reveal) another's. Read state is per platform
+/// user and syncs across that user's devices; it records only that
+/// this operator has seen the request, never a decision on it.</summary>
+public sealed record PlatformNotificationReadStateResponse(
+    IReadOnlyList<string> ReadKeys);
+
+/// <summary>Mark one platform request key read for the caller.
+/// Idempotent: marking an already-read key answers the same
+/// success with the caller's full read-key set.</summary>
+public sealed record MarkPlatformNotificationReadRequest(string Key);
+
+/// <summary>Mark many platform request keys read for the caller
+/// ("mark all read"). Idempotent and atomic: if any key is invalid
+/// the whole request is refused and nothing is marked.</summary>
+public sealed record MarkAllPlatformNotificationsReadRequest(
+    IReadOnlyList<string> Keys);
+
 public sealed record NotificationFieldError(string Field, string Message);
 
 public sealed record NotificationFailure(string Code, string Message, int HttpStatus,
@@ -253,6 +275,22 @@ public interface INotificationsService
         UpdatePreferenceRequest request, CancellationToken ct = default);
     Task<NotificationResult<TestDeviceResponse>> SendPlatformTestAsync(
         TestDeviceRequest request, CancellationToken ct = default);
+
+    /// <summary>Platform Requests read state, per platform user.
+    /// Platform plane only, and narrower than the device surface:
+    /// the caller must hold platform.subscriptions.manage (the same
+    /// permission that gates the platform Requests/subscriptions
+    /// surface the keys point at) — re-checked in-layer, endpoint
+    /// authorization is never the only leg. The user id comes from
+    /// the authenticated claims only; no request shape carries one.</summary>
+    Task<NotificationResult<PlatformNotificationReadStateResponse>>
+        GetPlatformNotificationReadStateAsync(CancellationToken ct = default);
+    Task<NotificationResult<PlatformNotificationReadStateResponse>>
+        MarkPlatformNotificationReadAsync(
+            MarkPlatformNotificationReadRequest request, CancellationToken ct = default);
+    Task<NotificationResult<PlatformNotificationReadStateResponse>>
+        MarkAllPlatformNotificationsReadAsync(
+            MarkAllPlatformNotificationsReadRequest request, CancellationToken ct = default);
 
     /// <summary>Trusted system callers only (Integration lifecycle
     /// bridges): revoke every active binding of a user, optionally

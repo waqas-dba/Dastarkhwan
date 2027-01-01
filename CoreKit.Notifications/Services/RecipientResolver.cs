@@ -299,6 +299,22 @@ public sealed class RecipientResolver
         return await _members.FindAllowingSuspendedTenantAsync(tenantId, userId, ct) is not null;
     }
 
+    /// <summary>Fresh platform-plane permission verdict for one
+    /// user (member AND holding the named permission in platform
+    /// scope). Fail closed when Access is not composed. Used by
+    /// platform surfaces narrower than mere membership — e.g. the
+    /// Requests read state, which keys on
+    /// platform.subscriptions.manage exactly like the surface the
+    /// keys point at.</summary>
+    public async Task<bool> HasPlatformPermissionAsync(
+        Guid userId, string permission, CancellationToken ct = default)
+    {
+        if (_access is null) return false;
+        var platform = await _access.GetFreshAccessAsync(
+            userId, AccessScope.ForPlatform(AccessScope.PlatformId), ct);
+        return platform.IsMember && platform.Has(permission);
+    }
+
     /// <summary>Kitchen-only NewOrder recipient (kitchen.view without
     /// orders.view in either scope): their deep link is the kitchen
     /// queue, not an order page they cannot open. Resolved fresh at

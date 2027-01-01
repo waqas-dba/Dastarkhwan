@@ -1,3 +1,4 @@
+using CoreKit.Access.Endpoints;
 using CoreKit.Notifications.Contracts;
 using CoreKit.Tenant.Endpoints;
 using Microsoft.AspNetCore.Builder;
@@ -54,7 +55,9 @@ public static class NotificationsEndpointExtensions
     /// (host-restricted, PlatformBearer, platform.write rate limit
     /// already applied by the group). Membership is re-checked
     /// in-layer; entitled=true semantics (no plan) are documented
-    /// on PushStatusResponse.</summary>
+    /// on PushStatusResponse. The Requests read-state routes
+    /// (GET /read-state, POST /read, POST /read-all) additionally
+    /// require platform.subscriptions.manage.</summary>
     public static IEndpointRouteBuilder MapPlatformNotifications(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/notifications").WithTags("Platform.Notifications");
@@ -73,6 +76,30 @@ public static class NotificationsEndpointExtensions
         group.MapPost("/devices/test",
                 async (TestDeviceRequest request, INotificationsService service, CancellationToken ct) =>
                     ToHttp(await service.SendPlatformTestAsync(request, ct)));
+        // Platform Requests read state (per platform user, synced
+        // across devices): narrower than the device surface above —
+        // the same platform.subscriptions.manage permission that
+        // gates the Requests/subscriptions surface the opaque
+        // payment:{guid} / plan:{guid} keys point at. The service
+        // re-checks it fresh in-layer; the user id comes from the
+        // authenticated claims only, never the request body.
+        // Marking read is idempotent and answers the caller's full
+        // read-key set, same shape as the GET.
+        group.MapGet("/read-state",
+                async (INotificationsService service, CancellationToken ct) =>
+                    ToHttp(await service.GetPlatformNotificationReadStateAsync(ct)))
+            .RequirePlatformScopePermission(
+                NotificationPermissionNames.PlatformSubscriptionsManage);
+        group.MapPost("/read",
+                async (MarkPlatformNotificationReadRequest request, INotificationsService service, CancellationToken ct) =>
+                    ToHttp(await service.MarkPlatformNotificationReadAsync(request, ct)))
+            .RequirePlatformScopePermission(
+                NotificationPermissionNames.PlatformSubscriptionsManage);
+        group.MapPost("/read-all",
+                async (MarkAllPlatformNotificationsReadRequest request, INotificationsService service, CancellationToken ct) =>
+                    ToHttp(await service.MarkAllPlatformNotificationsReadAsync(request, ct)))
+            .RequirePlatformScopePermission(
+                NotificationPermissionNames.PlatformSubscriptionsManage);
         return app;
     }
 

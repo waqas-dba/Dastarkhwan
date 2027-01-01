@@ -208,6 +208,33 @@ namespace CoreKit.Notifications.Persistence.Migrations
                     b.ToTable("NOT_NotificationPreferences", "notifications");
                 });
 
+            modelBuilder.Entity("CoreKit.Notifications.Domain.PlatformNotificationRead", b =>
+                {
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("NotificationKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime>("ReadAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Scope")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("UserId", "NotificationKey");
+
+                    b.HasIndex("Scope", "TenantId", "UserId");
+
+                    b.ToTable("NOT_PlatformNotificationReads", "notifications");
+                });
+
             modelBuilder.Entity("CoreKit.Notifications.Domain.PushDelivery", b =>
                 {
                     b.Property<Guid>("Id")

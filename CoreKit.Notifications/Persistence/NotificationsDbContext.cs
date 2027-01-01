@@ -51,6 +51,7 @@ public sealed class NotificationsDbContext : DbContext
     public DbSet<PushDelivery> Deliveries => Set<PushDelivery>();
     public DbSet<NotificationPreference> Preferences => Set<NotificationPreference>();
     public DbSet<PushSourceCursor> Cursors => Set<PushSourceCursor>();
+    public DbSet<PlatformNotificationRead> PlatformReads => Set<PlatformNotificationRead>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -139,6 +140,18 @@ public sealed class NotificationsDbContext : DbContext
             e.HasKey(x => new { x.Scope, x.TenantId, x.UserId, x.Category });
             e.Property(x => x.Scope).HasMaxLength(16).IsRequired();
             e.Property(x => x.Category).HasMaxLength(32).IsRequired();
+        });
+
+        b.Entity<PlatformNotificationRead>(e =>
+        {
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("NOT_PlatformNotificationReads");
+            // PK is the unique (UserId, NotificationKey) key:
+            // marking the same request read twice is one row.
+            e.HasKey(x => new { x.UserId, x.NotificationKey });
+            e.Property(x => x.NotificationKey).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Scope).HasMaxLength(16).IsRequired();
+            e.HasIndex(x => new { x.Scope, x.TenantId, x.UserId });
         });
 
         b.Entity<PushSourceCursor>(e =>

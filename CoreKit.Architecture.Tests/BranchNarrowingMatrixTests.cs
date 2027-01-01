@@ -87,6 +87,17 @@ public sealed class BranchNarrowingMatrixTests
             // OrderService.Amendment.cs). The guard-call
             // evidence lives in the OrderService.cs partial.
             "CoreKit.Orders/Services/OrderService.cs",
+            // Hourly income (2027-01-01, orders.view 23->24 /
+            // tenants.members.read 19->20): basic Today reporting
+            // beside /summary, same gate (orders.view AND
+            // billing.view|tenants.members.read, re-checked in-layer
+            // by GuardAsync + HasCustomersReportsAccessAsync) and
+            // same narrowing — ReportOrdersAsync confines branch-only
+            // holders via AuthorizedBranchesAsync, tenant query
+            // filter on top. Own-branch/other-branch/foreign-filter
+            // proof: OrdersHourlyIncomeTests
+            // The_branch_filter_and_branch_only_scope_narrow_the_buckets.
+            "CoreKit.Orders/Services/OrderService.Reporting.cs",
             "CoreKit.Payments/Services/PaymentsService.cs",
         },
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs"] = new[]
@@ -151,9 +162,9 @@ public sealed class BranchNarrowingMatrixTests
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|kitchen.view"] = 1,
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.create"] = 3,
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.update"] = 17,
-        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.view"] = 23,
+        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.view"] = 24,
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|payments.confirm"] = 2,
-        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|tenants.members.read"] = 19,
+        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|tenants.members.read"] = 20,
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|orders.view"] = 2,
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|payments.confirm"] = 3,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|catalog.view"] = 1,
@@ -235,6 +246,7 @@ public sealed class BranchNarrowingMatrixTests
                 var text = Read(evidenceFile);
                 Assert.True(
                     text.Contains("AuthorizedBranchIdsAsync", StringComparison.Ordinal)
+                    || text.Contains("AuthorizedBranchesAsync", StringComparison.Ordinal)
                     || text.Contains("HasPermissionForBranchAsync", StringComparison.Ordinal)
                     || text.Contains("HasTenantPermissionAsync", StringComparison.Ordinal),
                     $"{evidenceFile} no longer contains a branch-narrowing guard call backing {file} (FA-SEC-07)");

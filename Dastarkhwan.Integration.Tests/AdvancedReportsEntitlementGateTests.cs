@@ -117,9 +117,14 @@ public sealed class AdvancedReportsEntitlementGateTests
     [Fact]
     public void Only_the_five_detailed_reports_carry_the_gate()
     {
-        // Source pin: summary (basic) and export.csv (own data) must
-        // never gain the reports.advanced leg; each detailed report
-        // route must carry it exactly once.
+        // Source pin: summary + hourly-income (basic Today reporting,
+        // owner 2027-01-01 Basic-visible like the summary it
+        // reconciles with) and export.csv (own data) must never gain
+        // the reports.advanced leg; each detailed report route must
+        // carry it exactly once. A route's block is its own MapGet
+        // statement (up to the terminating ';'), not everything up to
+        // the next route — the next route's explanatory comment must
+        // not leak into this route's pin.
         var path = Path.Combine(FindSolutionDirectory(),
             "Dastarkhwan.Integration", "Endpoints", "OrdersEndpointExtensions.cs");
         var source = File.ReadAllText(path);
@@ -132,15 +137,15 @@ public sealed class AdvancedReportsEntitlementGateTests
         {
             var start = source.IndexOf($"group.MapGet(\"{route}\"", StringComparison.Ordinal);
             Assert.True(start >= 0, route);
-            var end = source.IndexOf("group.MapGet(", start + 10, StringComparison.Ordinal);
+            var end = source.IndexOf(";\n", start, StringComparison.Ordinal);
             var block = source[start..(end < 0 ? source.Length : end)];
             Assert.Contains(".RequireAdvancedReportsEntitlement()", block);
         }
-        foreach (var route in new[] { "/summary", "/export.csv" })
+        foreach (var route in new[] { "/summary", "/hourly-income", "/export.csv" })
         {
             var start = source.IndexOf($"group.MapGet(\"{route}\"", StringComparison.Ordinal);
             Assert.True(start >= 0, route);
-            var end = source.IndexOf("group.MapGet(", start + 10, StringComparison.Ordinal);
+            var end = source.IndexOf(";\n", start, StringComparison.Ordinal);
             var block = source[start..(end < 0 ? source.Length : end)];
             Assert.DoesNotContain("RequireAdvancedReportsEntitlement", block);
         }

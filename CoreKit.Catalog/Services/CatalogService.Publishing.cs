@@ -21,8 +21,24 @@ public sealed partial class CatalogService
     public async Task<CatalogResult<CatalogMenuDto>> PublishMenuAsync(
         Guid menuId, Guid? concurrencyStamp = null, CancellationToken ct = default)
     {
+        // Branch-manager auto-live (owner 2027-01-01): a caller whose
+        // catalog.manage is branch-scoped (no tenant-scope manage) may
+        // republish an already-live menu only when the draft differs
+        // from the live snapshot solely in their own branches' exception
+        // legs — checked below against the composed draft. Everyone
+        // else keeps the tenant-only publish path unchanged.
+        IReadOnlyList<Guid>? branchScoped = null;
+        if (_branchGuard is not null && !IsSystemCall && ActorId is not null
+            && !await _branchGuard.HasTenantPermissionAsync(
+                CatalogPermissionNames.Manage, fresh: true, ct))
+        {
+            var authorized = await _branchGuard.AuthorizedBranchIdsAsync(
+                CatalogPermissionNames.Manage, ct);
+            if (authorized is { Count: > 0 })
+                branchScoped = authorized.Distinct().ToArray();
+        }
         var (failure, scope) = await ResolveScopeAsync<CatalogMenuDto>(
-            CatalogPermissionNames.Manage, fresh: true, ct);
+            CatalogPermissionNames.Manage, fresh: true, ct, branchIds: branchScoped);
         if (failure is not null) return failure;
         // Assign/delete race lock: publishing freezes the draft's
         // picture URLs into the live snapshot, so compose + snapshot
@@ -44,11 +60,12 @@ public sealed partial class CatalogService
         // for byte-identical content. Answer the current state instead: no
         // snapshot row, no version bump, no audit. The serving warning is
         // still computed — shadowing honesty does not depend on new content.
+        CatalogPublishedContent? liveContent = null;
         if (menu.PublishedSnapshotId is { } liveSnapshotId)
         {
             var live = await _db.PublishedMenus.AsNoTracking()
                 .FirstOrDefaultAsync(x => x.Id == liveSnapshotId, ct);
-            var liveContent = live is null ? null
+            liveContent = live is null ? null
                 : CatalogPublishedContentSerializer.Deserialize(live.Content);
             if (live is not null && liveContent is not null
                 && live.MenuId == menu.Id && live.StoreId == scope!.Store.StoreId
@@ -64,7 +81,17 @@ public sealed partial class CatalogService
             }
         }
 
+        if (branchScoped is not null
+            && (liveContent is null
+                || (liveContent.BranchIds.Count > 0
+                    && !liveContent.BranchIds.Intersect(branchScoped).Any())))
+            return Fail<CatalogMenuDto>(ForbiddenCode, ForbiddenMessage, 403);
+
         var composed = await ComposeForPublishAsync(scope!, menu, ct);
+        if (branchScoped is not null
+            && (composed.Content is null
+                || !OnlyOwnBranchExceptionsChanged(liveContent!, composed.Content, branchScoped)))
+            return Fail<CatalogMenuDto>(ForbiddenCode, ForbiddenMessage, 403);
         // A product placed in several sections reports each of its problems
         // once per placement; the merchant reads distinct problems.
         var problems = composed.Problems
@@ -166,6 +193,49 @@ public sealed partial class CatalogService
                 ServingWarning = servingWarning
             },
             resultWarnings);
+    }
+
+    /// <summary>Branch-manager publish guard: true only when the composed
+    /// draft equals the live snapshot once the caller's own branches'
+    /// exception legs (item override, size price, choice price) are
+    /// stripped from both. Any structure change, another branch's
+    /// pending exception, or an assignment change survives the strip
+    /// and answers false. SourceDraftVersion is the one ignored field —
+    /// the manager's own exception saves bumped it.</summary>
+    private static bool OnlyOwnBranchExceptionsChanged(
+        CatalogPublishedContent live, CatalogPublishedContent draft,
+        IReadOnlyCollection<Guid> ownBranchIds)
+    {
+        CatalogPublishedItem Strip(CatalogPublishedItem item) => item with
+        {
+            BranchOverrides = item.BranchOverrides
+                .Where(x => !ownBranchIds.Contains(x.BranchId)).ToArray(),
+            Variants = item.Variants.Select(v => v with
+            {
+                BranchPrices = (v.BranchPrices ?? Array.Empty<CatalogPublishedBranchPrice>())
+                    .Where(x => !ownBranchIds.Contains(x.BranchId)).ToArray()
+            }).ToArray(),
+            ModifierGroups = item.ModifierGroups.Select(g => g with
+            {
+                Modifiers = g.Modifiers.Select(m => m with
+                {
+                    BranchPriceDeltas = (m.BranchPriceDeltas
+                            ?? Array.Empty<CatalogPublishedBranchPriceDelta>())
+                        .Where(x => !ownBranchIds.Contains(x.BranchId)).ToArray()
+                }).ToArray()
+            }).ToArray()
+        };
+        string Normalized(CatalogPublishedContent content)
+            => CatalogPublishedContentSerializer.Serialize(content with
+            {
+                SourceDraftVersion = 0,
+                Sections = content.Sections.Select(s => s with
+                {
+                    Items = s.Items.Select(Strip).ToArray()
+                }).ToArray(),
+                UnsectionedItems = content.UnsectionedItems.Select(Strip).ToArray()
+            });
+        return Normalized(live) == Normalized(draft);
     }
 
     /// <summary>

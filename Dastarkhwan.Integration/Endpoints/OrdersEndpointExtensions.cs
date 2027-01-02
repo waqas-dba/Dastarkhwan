@@ -106,6 +106,30 @@ public static class OrdersEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("orders.view")
             .RequireAccessPermissionAny("billing.view", "tenants.members.read")
             .RequireAdvancedReportsEntitlement();
+        // Reports & customers prototype (2026-12-31): paged detailed
+        // reports with server-side search/sort — same gate and same
+        // reports.advanced entitlement as the unpaged reads above.
+        group.MapGet("/reports/top-products-page", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
+                string? search, string? sort, int? page, int? pageSize,
+                IReportsCustomersService service, CancellationToken ct) =>
+            ToHttp(await service.GetTopProductsPageAsync(fromUtc, toUtc, branchId, search, sort, page ?? 1, pageSize ?? 5, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read")
+            .RequireAdvancedReportsEntitlement();
+        group.MapGet("/reports/branches-page", async (DateTime fromUtc, DateTime toUtc,
+                string? search, int? page, int? pageSize,
+                IReportsCustomersService service, CancellationToken ct) =>
+            ToHttp(await service.GetBranchComparisonPageAsync(fromUtc, toUtc, search, page ?? 1, pageSize ?? 5, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read")
+            .RequireAdvancedReportsEntitlement();
+        group.MapGet("/reports/staff-activity-page", async (DateTime fromUtc, DateTime toUtc, Guid? branchId,
+                int? page, int? pageSize,
+                IReportsCustomersService service, CancellationToken ct) =>
+            ToHttp(await service.GetStaffActivityPageAsync(fromUtc, toUtc, branchId, page ?? 1, pageSize ?? 5, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read")
+            .RequireAdvancedReportsEntitlement();
         // Orders CSV export (D-127, B-19; gate closed by MVP-06): the list
         // query's own filters, exported under the REPORTS gate —
         // orders.view AND (billing.view OR tenants.members.read) — because
@@ -218,6 +242,26 @@ public static class OrdersEndpointExtensions
                 IOrderCustomerService service, CancellationToken ct) =>
             Results.Ok(await service.ListCustomersAsync(
                 new CustomerListQuery(Search: search, Page: page ?? 1, PageSize: pageSize ?? 20, BranchId: branchId), ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+        // Reports & customers prototype (2026-12-31): the customer
+        // book with server-side filter/sort/pagination + chip counts.
+        // Literal segments beside /customers/{id:guid} (no collision).
+        group.MapGet("/customers/book", async (string? search, string? filter, string? sort,
+                int? page, int? pageSize, Guid? branchId,
+                IReportsCustomersService service, CancellationToken ct) =>
+            Results.Ok(await service.ListCustomerBookAsync(
+                search, filter, sort, page ?? 1, pageSize ?? 10, branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+        group.MapGet("/customers/book-summary", async (Guid? branchId,
+                IReportsCustomersService service, CancellationToken ct) =>
+            Results.Ok(await service.GetCustomerBookSummaryAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+        group.MapGet("/customers/{customerId:guid}/spend", async (Guid customerId,
+                IReportsCustomersService service, CancellationToken ct) =>
+            ToHttp(await service.GetCustomerSpendAsync(customerId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
             .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         group.MapGet("/customers/{customerId:guid}", async (Guid customerId, IOrderCustomerService service, CancellationToken ct) =>

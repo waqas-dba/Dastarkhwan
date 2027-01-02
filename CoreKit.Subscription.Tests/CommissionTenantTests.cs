@@ -146,13 +146,14 @@ public sealed class CommissionTenantTests : IDisposable
     private Guid SeedAccrual(Guid tenantId, Guid branchId, string orderNumber,
         DateTime completedAt, decimal orderTotal, decimal commission,
         decimal rate = 3m, string source = "Tenant", bool shadow = false,
-        Guid? statementId = null)
+        Guid? statementId = null, string channel = "Storefront",
+        string orderType = "Delivery")
     {
         var accrual = new CommissionAccrual
         {
             Id = Guid.NewGuid(), TenantId = tenantId, BranchId = branchId,
             OrderId = Guid.NewGuid(), OrderNumber = orderNumber,
-            Channel = "Storefront", OrderType = "Delivery",
+            Channel = channel, OrderType = orderType,
             OrderTotal = orderTotal, Currency = "PKR", RatePercent = rate,
             RateSource = source,
             RateId = source is "PlanVersion" or "RecoveryOverride"
@@ -1287,6 +1288,149 @@ public sealed class CommissionTenantTests : IDisposable
         Assert.Equal(403,
             (await neither.GetCommissionQueueCountsAsync())
                 .Failure!.HttpStatus);
+    }
+
+
+    // ------------------------------------------------------------------
+    // Commission billing tab: server pagination/filters/subtotals
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task AccrualsPage_FiltersSortSubtotalsAndFacets()
+    {
+        var branch2 = Guid.NewGuid();
+        _scope.Branches.Add((_tenantId, branch2));
+        SeedAccrual(_tenantId, _branchId, "DK-101", T0.AddDays(-1),
+            1000m, 30m);
+        SeedAccrual(_tenantId, _branchId, "DK-102", T0.AddDays(-2),
+            2000m, 60m, orderType: "Pickup");
+        SeedAccrual(_tenantId, branch2, "DK-103", T0.AddDays(-3),
+            3000m, 45m, rate: 1.5m, channel: "WhatsApp");
+        SeedAccrual(_tenantId, branch2, "DK-104", T0.AddDays(-20),
+            4000m, 120m, orderType: "DineIn");
+        // Shadow + other tenant never counted.
+        SeedAccrual(_tenantId, _branchId, "DK-S", T0.AddDays(-1),
+            9999m, 999m, shadow: true);
+        SeedAccrual(_otherTenantId, _otherBranchId, "DK-999",
+            T0.AddDays(-1), 9999m, 999m);
+
+        var all = (await Viewer().ListAccrualsPageAsync(
+            new TenantCommissionAccrualQuery(Page: 1, PageSize: 2))).Value!;
+        Assert.Equal(4, all.TotalCount);
+        Assert.Equal(2, all.Items.Count);
+        Assert.Equal(10000m, all.FilteredOrderTotal);
+        Assert.Equal(255m, all.FilteredCommission);
+        Assert.Equal("DK-101", all.Items[0].OrderNumber);
+        Assert.Equal(1, all.OrderTypeCounts.Single(x => x.Key == "Delivery").Count);
+        Assert.Equal(1, all.OrderTypeCounts.Single(x => x.Key == "WhatsApp").Count);
+        Assert.Equal(2, all.BranchCounts.Single(x => x.BranchId == branch2).Count);
+
+        var page2 = (await Viewer().ListAccrualsPageAsync(
+            new TenantCommissionAccrualQuery(Page: 2, PageSize: 2))).Value!;
+        Assert.Equal(new[] { "DK-103", "DK-104" },
+            page2.Items.Select(x => x.OrderNumber).ToArray());
+
+        // Type filter: WhatsApp bucket wins over fulfilment type;
+        // facet counts ignore the type filter itself.
+        var whatsApp = (await Viewer().ListAccrualsPageAsync(
+            new TenantCommissionAccrualQuery(OrderType: "WhatsApp"))).Value!;
+        Assert.Equal(1, whatsApp.TotalCount);
+        Assert.Equal(3000m, whatsApp.FilteredOrderTotal);
+        Assert.Equal(1, whatsApp.OrderTypeCounts
+            .Single(x => x.Key == "Delivery").Count);
+
+        // Branch + time + search + sort compose server-side.
+        var branchPage = (await Viewer().ListAccrualsPageAsync(
+            new TenantCommissionAccrualQuery(BranchId: branch2,
+                FromUtc: T0.AddDays(-7), Sort: "commission-desc"))).Value!;
+        Assert.Equal(1, branchPage.TotalCount);
+        Assert.Equal("DK-103", branchPage.Items[0].OrderNumber);
+        var searched = (await Viewer().ListAccrualsPageAsync(
+            new TenantCommissionAccrualQuery(Search: "#dk-102"))).Value!;
+        Assert.Equal(1, searched.TotalCount);
+        var sorted = (await Viewer().ListAccrualsPageAsync(
+            new TenantCommissionAccrualQuery(Sort: "total-desc"))).Value!;
+        Assert.Equal("DK-104", sorted.Items[0].OrderNumber);
+        // Unknown type matches nothing, never widens.
+        var unknown = (await Viewer().ListAccrualsPageAsync(
+            new TenantCommissionAccrualQuery(OrderType: "CarrierPigeon"))).Value!;
+        Assert.Equal(0, unknown.TotalCount);
+        // No subscription.view: 403, no amounts.
+        var manager = TenantService("orders.view");
+        Assert.Equal(403, (await manager.ListAccrualsPageAsync(
+            new TenantCommissionAccrualQuery())).Failure!.HttpStatus);
+    }
+
+    [Fact]
+    public async Task StatementsPage_SearchStatusYearSubtotalAndFacets()
+    {
+        var episode = SeedEpisode(_tenantId);
+        // Pending issuance (Dec 2026 period), nothing-to-pay credit
+        // (Nov), to-pay + settled via SeedStatement invoice leg is
+        // covered elsewhere; here bare states + year/search.
+        SeedBareStatement(episode, "PendingIssuance",
+            new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 31, 0, 0, 0, DateTimeKind.Utc), 420m);
+        SeedBareStatement(episode, "NotRequired",
+            new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc), -50m);
+        SeedBareStatement(episode, "NotRequired",
+            new DateTime(2025, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+            new DateTime(2025, 12, 31, 0, 0, 0, DateTimeKind.Utc), 0m);
+
+        var all = (await Viewer().ListStatementsPageAsync(
+            new TenantCommissionStatementQuery(Page: 1, PageSize: 2))).Value!;
+        Assert.Equal(3, all.TotalCount);
+        Assert.Equal(2, all.Items.Count);
+        Assert.Equal(370m, all.FilteredNetCommission);
+        Assert.Equal(1, all.StatusCounts
+            .Single(x => x.Key == "pending-issuance").Count);
+        Assert.Equal(2, all.YearCounts.Single(x => x.Key == "2026").Count);
+        Assert.Equal(1, all.YearCounts.Single(x => x.Key == "2025").Count);
+
+        var byMonth = (await Viewer().ListStatementsPageAsync(
+            new TenantCommissionStatementQuery(Search: "Dec 2026"))).Value!;
+        Assert.Equal(1, byMonth.TotalCount);
+        Assert.Equal(420m, byMonth.FilteredNetCommission);
+
+        var credit = (await Viewer().ListStatementsPageAsync(
+            new TenantCommissionStatementQuery(Status: "credit"))).Value!;
+        Assert.Equal(1, credit.TotalCount);
+        Assert.Equal(-50m, credit.FilteredNetCommission);
+        // Status facet ignores the status filter itself.
+        Assert.Equal(1, credit.StatusCounts
+            .Single(x => x.Key == "pending-issuance").Count);
+
+        var year = (await Viewer().ListStatementsPageAsync(
+            new TenantCommissionStatementQuery(Year: 2025))).Value!;
+        Assert.Equal(1, year.TotalCount);
+        var unknown = (await Viewer().ListStatementsPageAsync(
+            new TenantCommissionStatementQuery(Status: "bogus"))).Value!;
+        Assert.Equal(0, unknown.TotalCount);
+        var manager = TenantService("orders.view");
+        Assert.Equal(403, (await manager.ListStatementsPageAsync(
+            new TenantCommissionStatementQuery())).Failure!.HttpStatus);
+    }
+
+    [Fact]
+    public async Task Summary_BreakdownsFootToCurrentPeriod_ShadowHasNone()
+    {
+        SeedLiveScene();
+        var s = (await Viewer().GetSummaryAsync()).Value!;
+        Assert.NotNull(s.CurrentPeriod);
+        // Current period DK-3 (10000/300) + DK-4 (2000/100), one
+        // branch at two rates -> rate null, never blended.
+        var branch = Assert.Single(s.BranchBreakdown!);
+        Assert.Equal(_branchId, branch.BranchId);
+        Assert.Null(branch.RatePercent);
+        Assert.Equal(2, branch.OrderCount);
+        Assert.Equal(s.CurrentPeriod!.EligibleOrderTotal,
+            branch.EligibleOrderTotal);
+        Assert.Equal(s.CurrentPeriod.AccruedCommission,
+            branch.CommissionAmount);
+        var type = Assert.Single(s.OrderTypeBreakdown!);
+        Assert.Equal("Delivery", type.OrderType);
+        Assert.Equal(s.CurrentPeriod.OrderCount, type.OrderCount);
     }
 
     // ------------------------------------------------------------------

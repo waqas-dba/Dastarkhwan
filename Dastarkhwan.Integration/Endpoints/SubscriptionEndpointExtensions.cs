@@ -118,23 +118,37 @@ public static class SubscriptionEndpointExtensions
         // service re-checks. Branch names are composed here from
         // Store facts (the TenantNameEnricher precedent); the
         // Subscription DTOs carry ids only.
-        group.MapGet("/commission/summary", async (ICommissionTenantService service, CancellationToken ct) =>
-            ToHttp(await service.GetSummaryAsync(ct)))
+        group.MapGet("/commission/summary", async (ICommissionTenantService service, IStoreBranchFactsReader branchFacts, ICurrentTenant tenant, CancellationToken ct) =>
+            ToHttp(await CommissionBranchNameEnricher.EnrichTenantSummaryAsync(
+                await service.GetSummaryAsync(ct), branchFacts, tenant, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
         group.MapGet("/commission/effective-rate", async (Guid? branchId, ICommissionTenantService service, CancellationToken ct) =>
             ToHttp(await service.GetEffectiveRateAsync(branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
-        group.MapGet("/commission/statements", async (int? page, int? pageSize, ICommissionTenantService service, CancellationToken ct) =>
-            ToHttp(await service.ListStatementsAsync(page ?? 1, pageSize ?? 20, ct)))
+        // Commission billing tab: server pagination + search /
+        // status / year filters; the response is a superset of
+        // the old page shape (items/page/pageSize/totalCount)
+        // plus filtered net + facet counts.
+        group.MapGet("/commission/statements", async (int? page, int? pageSize, string? search, string? status, int? year, ICommissionTenantService service, CancellationToken ct) =>
+            ToHttp(await service.ListStatementsPageAsync(
+                new TenantCommissionStatementQuery(
+                    search, status, year, page ?? 1, pageSize ?? 20), ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
         group.MapGet("/commission/statements/{statementId:guid}", async (Guid statementId, ICommissionTenantService service, IStoreBranchFactsReader branchFacts, ICurrentTenant tenant, CancellationToken ct) =>
             ToHttp(await CommissionBranchNameEnricher.EnrichTenantStatementDetailAsync(
                 await service.GetStatementAsync(statementId, ct),
                 branchFacts, tenant, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
-        group.MapGet("/commission/accruals", async (Guid? statementId, Guid? branchId, int? page, int? pageSize, ICommissionTenantService service, IStoreBranchFactsReader branchFacts, ICurrentTenant tenant, CancellationToken ct) =>
+        // Commission billing tab: server pagination + search /
+        // order-type / branch / time filters + sort; superset
+        // page shape plus filtered subtotals + facet counts.
+        group.MapGet("/commission/accruals", async (Guid? statementId, Guid? branchId, int? page, int? pageSize, string? search, string? orderType, DateTime? fromUtc, DateTime? toUtc, string? sort, ICommissionTenantService service, IStoreBranchFactsReader branchFacts, ICurrentTenant tenant, CancellationToken ct) =>
             ToHttp(await CommissionBranchNameEnricher.EnrichTenantAccrualPageAsync(
-                await service.ListAccrualsAsync(statementId, branchId, page ?? 1, pageSize ?? 20, ct),
+                await service.ListAccrualsPageAsync(
+                    new TenantCommissionAccrualQuery(
+                        statementId, branchId, search, orderType,
+                        fromUtc, toUtc, sort, page ?? 1, pageSize ?? 20),
+                    ct),
                 branchFacts, tenant, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
         // CT-03 (D-176): effective-rate disclosure + consent record.

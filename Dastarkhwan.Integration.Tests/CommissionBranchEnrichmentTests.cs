@@ -69,15 +69,21 @@ public sealed class CommissionBranchEnrichmentTests
         var page = await CommissionBranchNameEnricher
             .EnrichTenantAccrualPageAsync(
                 SubscriptionResult<
-                    SubscriptionPage<TenantCommissionAccrualDto>>.Success(
-                    new SubscriptionPage<TenantCommissionAccrualDto>(
+                    TenantCommissionAccrualPageDto>.Success(
+                    new TenantCommissionAccrualPageDto(
                         new[]
                         {
                             new TenantCommissionAccrualDto(
                                 Guid.NewGuid(), Guid.NewGuid(), "DK-1",
                                 BranchId, null, "Storefront", T0,
                                 1000m, 3m, "Plan", 30m, null),
-                        }, 1, 20, 1)),
+                        }, 1, 20, 1, 1000m, 30m,
+                        Array.Empty<TenantCommissionFilterCountDto>(),
+                        new[]
+                        {
+                            new TenantCommissionFilterCountDto(
+                                BranchId.ToString(), 1, BranchId),
+                        })),
                 throwing, tenant);
         Assert.True(page.IsSuccess);
         Assert.Null(page.Value!.Items[0].BranchName);

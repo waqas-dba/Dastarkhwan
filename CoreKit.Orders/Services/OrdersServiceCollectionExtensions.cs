@@ -97,6 +97,8 @@ public static class OrdersServiceCollectionExtensions
         // scoped OrderService (its operations share the guards, the
         // tenant context and the placement upsert).
         services.AddScoped<IOrderCustomerService>(sp => sp.GetRequiredService<OrderService>());
+        // Reports & customers prototype reads — same scoped service.
+        services.AddScoped<IReportsCustomersService>(sp => sp.GetRequiredService<OrderService>());
         // MVP-04: suspicious-order review queue, same scoped service.
         services.AddScoped<ISuspiciousOrderReviewService>(sp => sp.GetRequiredService<OrderService>());
         // MVP-15: cross-module inbox raise seam. Narrow raiser, NOT

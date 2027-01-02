@@ -502,6 +502,13 @@ public sealed partial class OrderService
                 kv.Value.SessionsServed,
                 contacts.TryGetValue(kv.Key, out var contact) ? contact.DisplayName : null))
             .ToArray();
+        // Reports & customers prototype (2026-12-31): the cashier leg of
+        // the gate (billing.view without tenants.members.read) sees only
+        // their own work — never colleagues' money. Owner/managers hold
+        // members.read and keep the whole team.
+        if (!IsSystemCall && ActorId is { } actorId
+            && !await HasMembersReadAnyAsync(ct))
+            rows = rows.Where(r => r.UserId == actorId).ToArray();
         return OrdersResult<IReadOnlyList<StaffActivityDto>>.Success(rows);
     }
 

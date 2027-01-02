@@ -80,7 +80,35 @@ public sealed record TenantCommissionSummaryDto(
     // reachable (Plan & bills overview) even while the Commission
     // tab is absent dark. IsTrialing scopes that recovery card.
     bool ConsentNeedsReacknowledgement = false,
-    bool IsTrialing = false);
+    bool IsTrialing = false,
+    // Commission billing tab (prototype round): current-period
+    // breakdowns over exactly the CurrentPeriod predicate
+    // (live unstatemented accruals in the period), so they foot
+    // to the hero figures. Null/empty whenever CurrentPeriod is
+    // null — in particular shadow/none never carry a breakdown.
+    // BranchName is Integration-composed.
+    IReadOnlyList<TenantCommissionBranchBreakdownDto>?
+        BranchBreakdown = null,
+    IReadOnlyList<TenantCommissionOrderTypeBreakdownDto>?
+        OrderTypeBreakdown = null);
+
+/// <summary>Current-period commission by branch. RatePercent is
+/// the single rate every counted order at the branch paid, or
+/// null when orders paid more than one rate in the period
+/// (never an invented/blended rate).</summary>
+public sealed record TenantCommissionBranchBreakdownDto(
+    Guid BranchId, string? BranchName, decimal? RatePercent,
+    int OrderCount, decimal EligibleOrderTotal,
+    decimal CommissionAmount);
+
+/// <summary>Current-period commission by order type bucket.
+/// OrderType is Delivery | Pickup | DineIn | WhatsApp | Other:
+/// WhatsApp-channel orders bucket as WhatsApp whatever their
+/// fulfilment type, so buckets are disjoint and foot to the
+/// period total.</summary>
+public sealed record TenantCommissionOrderTypeBreakdownDto(
+    string OrderType, int OrderCount, decimal EligibleOrderTotal,
+    decimal CommissionAmount);
 
 /// <summary>Tenant effective rate (§9.2, field-complete): the one
 /// rate that governs this tenant (or the named own branch) at
@@ -166,7 +194,66 @@ public sealed record TenantCommissionAccrualDto(
     Guid BranchId, string? BranchName, string Channel,
     DateTime CompletedAtUtc, decimal OrderTotal,
     decimal RatePercent, string RateSource, decimal CommissionAmount,
-    Guid? StatementId, bool IsTrialAtCompletion = false);
+    Guid? StatementId, bool IsTrialAtCompletion = false,
+    string? OrderType = null);
+
+/// <summary>One filter facet count, computed server-side over
+/// every other active filter (the facet's own filter excluded,
+/// so chip counts stay honest while a chip is selected).
+/// Key is the facet value (order-type bucket, statement status
+/// or year); BranchId/BranchName are set for branch facets
+/// (BranchName Integration-composed).</summary>
+public sealed record TenantCommissionFilterCountDto(
+    string Key, int Count, Guid? BranchId = null,
+    string? BranchName = null);
+
+/// <summary>Orders-counted query (commission billing tab):
+/// server pagination + filters. Search matches order number
+/// (a leading # is ignored), order type and channel. OrderType
+/// is a bucket (Delivery | Pickup | DineIn | WhatsApp | Other,
+/// WhatsApp = WhatsApp channel, disjoint — see the breakdown
+/// DTO); unknown values match nothing rather than widening.
+/// FromUtc/ToUtc bound CompletedAtUtc [from, to). Sort is
+/// newest (default) | commission-desc | total-desc; unknown
+/// values fall back to newest. StatementId scopes to one
+/// statement's claimed orders (statement detail proof).</summary>
+public sealed record TenantCommissionAccrualQuery(
+    Guid? StatementId = null, Guid? BranchId = null,
+    string? Search = null, string? OrderType = null,
+    DateTime? FromUtc = null, DateTime? ToUtc = null,
+    string? Sort = null, int Page = 1, int PageSize = 10);
+
+/// <summary>One server page of counted orders plus the filtered
+/// subtotals and facet counts for the whole filtered set —
+/// the client never sums a bounded page or fetches all rows.</summary>
+public sealed record TenantCommissionAccrualPageDto(
+    IReadOnlyList<TenantCommissionAccrualDto> Items,
+    int Page, int PageSize, int TotalCount,
+    decimal FilteredOrderTotal, decimal FilteredCommission,
+    IReadOnlyList<TenantCommissionFilterCountDto> OrderTypeCounts,
+    IReadOnlyList<TenantCommissionFilterCountDto> BranchCounts);
+
+/// <summary>Past-statements query: server pagination + filters.
+/// Search matches statement number, bill (invoice) number,
+/// kind, and a month+year phrase (e.g. "Dec 2026") against the
+/// statement period. Status is to-pay | settled (paid) |
+/// pending-issuance | nothing-to-pay (no-bill) | credit,
+/// derived exactly as the tenant UI derives it; unknown values
+/// match nothing. Year filters the period-start year.</summary>
+public sealed record TenantCommissionStatementQuery(
+    string? Search = null, string? Status = null, int? Year = null,
+    int Page = 1, int PageSize = 10);
+
+/// <summary>One server page of past statements plus filtered
+/// net (sum of PreCreditNet over the whole filtered set —
+/// gross minus refunds plus corrections, before saved credit
+/// is applied) and status/year facet counts.</summary>
+public sealed record TenantCommissionStatementPageDto(
+    IReadOnlyList<TenantCommissionStatementDto> Items,
+    int Page, int PageSize, int TotalCount,
+    decimal FilteredNetCommission,
+    IReadOnlyList<TenantCommissionFilterCountDto> StatusCounts,
+    IReadOnlyList<TenantCommissionFilterCountDto> YearCounts);
 
 /// <summary>
 /// Tenant commission reads (BILL-08, §9.2 five endpoints).
@@ -188,12 +275,22 @@ public interface ICommissionTenantService
     Task<SubscriptionResult<SubscriptionPage<TenantCommissionStatementDto>>>
         ListStatementsAsync(int page, int pageSize,
             CancellationToken ct = default);
+    /// <summary>Filtered/paginated past statements with server
+    /// subtotal + facet counts (commission billing tab).</summary>
+    Task<SubscriptionResult<TenantCommissionStatementPageDto>>
+        ListStatementsPageAsync(TenantCommissionStatementQuery query,
+            CancellationToken ct = default);
     Task<SubscriptionResult<TenantCommissionStatementDetailDto>>
         GetStatementAsync(Guid statementId,
             CancellationToken ct = default);
     Task<SubscriptionResult<SubscriptionPage<TenantCommissionAccrualDto>>>
         ListAccrualsAsync(Guid? statementId, Guid? branchId,
             int page, int pageSize, CancellationToken ct = default);
+    /// <summary>Filtered/paginated counted orders with server
+    /// subtotals + facet counts (commission billing tab).</summary>
+    Task<SubscriptionResult<TenantCommissionAccrualPageDto>>
+        ListAccrualsPageAsync(TenantCommissionAccrualQuery query,
+            CancellationToken ct = default);
     /// <summary>CT-03 (D-176): the effective-rate disclosure as the
     /// merchant must see it now + consent state.</summary>
     Task<SubscriptionResult<TenantCommissionDisclosureDto>>

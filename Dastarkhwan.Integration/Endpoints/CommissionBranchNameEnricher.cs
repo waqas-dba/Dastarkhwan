@@ -44,22 +44,55 @@ public static class CommissionBranchNameEnricher
     }
 
     public static async Task<SubscriptionResult<
-        SubscriptionPage<TenantCommissionAccrualDto>>> EnrichTenantAccrualPageAsync(
-        SubscriptionResult<SubscriptionPage<TenantCommissionAccrualDto>> result,
+        TenantCommissionAccrualPageDto>> EnrichTenantAccrualPageAsync(
+        SubscriptionResult<TenantCommissionAccrualPageDto> result,
         IStoreBranchFactsReader branchFacts, ICurrentTenant tenant,
         CancellationToken ct = default)
     {
         if (!result.IsSuccess || result.Value is null
-            || result.Value.Items.Count == 0
             || !tenant.IsResolved || tenant.Id is not { } tenantId)
             return result;
         var names = await BranchNamesAsync(branchFacts, tenantId,
-            result.Value.Items.Select(x => x.BranchId), ct);
+            result.Value.Items.Select(x => x.BranchId)
+                .Concat(result.Value.BranchCounts
+                    .Where(x => x.BranchId is not null)
+                    .Select(x => x.BranchId!.Value)), ct);
         return SubscriptionResult<
-            SubscriptionPage<TenantCommissionAccrualDto>>.Success(
+            TenantCommissionAccrualPageDto>.Success(
             result.Value with
             {
                 Items = result.Value.Items.Select(row => row with
+                {
+                    BranchName = names.GetValueOrDefault(row.BranchId)
+                }).ToList(),
+                BranchCounts = result.Value.BranchCounts.Select(row =>
+                    row.BranchId is { } branchId
+                        ? row with
+                        {
+                            BranchName = names.GetValueOrDefault(branchId)
+                        }
+                        : row).ToList()
+            });
+    }
+
+    /// <summary>Branch names on the summary's current-period
+    /// by-branch breakdown, same decoration rule.</summary>
+    public static async Task<SubscriptionResult<
+        TenantCommissionSummaryDto>> EnrichTenantSummaryAsync(
+        SubscriptionResult<TenantCommissionSummaryDto> result,
+        IStoreBranchFactsReader branchFacts, ICurrentTenant tenant,
+        CancellationToken ct = default)
+    {
+        if (!result.IsSuccess || result.Value?.BranchBreakdown
+                is not { Count: > 0 } breakdown
+            || !tenant.IsResolved || tenant.Id is not { } tenantId)
+            return result;
+        var names = await BranchNamesAsync(branchFacts, tenantId,
+            breakdown.Select(x => x.BranchId), ct);
+        return SubscriptionResult<TenantCommissionSummaryDto>.Success(
+            result.Value with
+            {
+                BranchBreakdown = breakdown.Select(row => row with
                 {
                     BranchName = names.GetValueOrDefault(row.BranchId)
                 }).ToList()

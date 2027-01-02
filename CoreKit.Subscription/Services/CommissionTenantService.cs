@@ -111,9 +111,11 @@ public sealed class CommissionTenantService : ICommissionTenantService
         var rate = await ResolveRateAsync(tenantId, branchId: null, now, ct);
 
         TenantCommissionCurrentPeriodDto? currentPeriod = null;
+        IReadOnlyList<TenantCommissionBranchBreakdownDto>? branchBreakdown = null;
+        IReadOnlyList<TenantCommissionOrderTypeBreakdownDto>? typeBreakdown = null;
         if (liveOpen && openInterval is not null)
-            currentPeriod = await CurrentPeriodAsync(
-                tenantId, openInterval, now, ct);
+            (currentPeriod, branchBreakdown, typeBreakdown) =
+                await CurrentPeriodAsync(tenantId, openInterval, now, ct);
 
         // Accrued unbilled (§8.5 global): live unstatemented
         // accruals − unstatemented refund reversals + unstatemented
@@ -219,7 +221,9 @@ public sealed class CommissionTenantService : ICommissionTenantService
                 HasCommissionHistory: hasHistory,
                 ConsentRecorded: consentRecorded,
                 ConsentNeedsReacknowledgement: consentNeedsReack,
-                IsTrialing: isTrialing));
+                IsTrialing: isTrialing,
+                BranchBreakdown: branchBreakdown,
+                OrderTypeBreakdown: typeBreakdown));
     }
 
     /// <summary>Current period per the §9.2 pinned definition,
@@ -241,7 +245,10 @@ public sealed class CommissionTenantService : ICommissionTenantService
     /// the first episode starts, derivation advances to its
     /// start exactly as the generator does, so the displayed
     /// period is the generator's first slice.</summary>
-    private async Task<TenantCommissionCurrentPeriodDto?> CurrentPeriodAsync(
+    private async Task<(TenantCommissionCurrentPeriodDto? Period,
+        IReadOnlyList<TenantCommissionBranchBreakdownDto>? Branches,
+        IReadOnlyList<TenantCommissionOrderTypeBreakdownDto>? Types)>
+        CurrentPeriodAsync(
         Guid tenantId, CommissionEnablement openLive, DateTime now,
         CancellationToken ct)
     {
@@ -288,7 +295,7 @@ public sealed class CommissionTenantService : ICommissionTenantService
                     .FirstEpisodeStartAfter(episodes, start);
                 if (firstStart is not { } episodeStart
                     || episodeStart > now)
-                    return null;
+                    return (null, null, null);
                 start = episodeStart;
                 continue;
             }
@@ -313,13 +320,102 @@ public sealed class CommissionTenantService : ICommissionTenantService
                 && x.CompletedAtUtc >= periodStart
                 && x.CompletedAtUtc < periodEnd);
         var serverSide = CommissionMoneyAggregates.ServerSide(_db);
-        return new TenantCommissionCurrentPeriodDto(
+        var period = new TenantCommissionCurrentPeriodDto(
             periodStart, periodEnd,
             await CommissionMoneyAggregates.SumAsync(
                 periodQuery, x => x.OrderTotal, serverSide, ct),
             await periodQuery.CountAsync(ct),
             await CommissionMoneyAggregates.SumAsync(
                 periodQuery, x => x.CommissionAmount, serverSide, ct));
+        var (branches, types) = await PeriodBreakdownsAsync(
+            periodQuery, serverSide, ct);
+        return (period, branches, types);
+    }
+
+    /// <summary>Order-type bucket: WhatsApp-channel orders bucket
+    /// as WhatsApp whatever their fulfilment type; the rest by
+    /// OrderType. Disjoint, so buckets foot to the total.</summary>
+    internal static string OrderTypeBucket(string? channel, string? orderType)
+        => string.Equals(channel, "WhatsApp", StringComparison.OrdinalIgnoreCase)
+            ? "WhatsApp"
+            : orderType switch
+            {
+                "Delivery" => "Delivery",
+                "Pickup" => "Pickup",
+                "DineIn" => "DineIn",
+                _ => "Other",
+            };
+
+    private sealed record BreakdownRow(Guid BranchId, string Channel,
+        string OrderType, decimal RatePercent, int OrderCount,
+        decimal OrderTotal, decimal CommissionAmount);
+
+    /// <summary>By-branch / by-order-type over the exact
+    /// current-period predicate. PostgreSQL aggregates grouped
+    /// server-side (branch × channel × type × rate — a handful
+    /// of rows); the SQLite test store cannot sum decimal, so
+    /// it projects the bounded period columns and aggregates
+    /// in memory over the identical predicate (the
+    /// CommissionMoneyAggregates precedent).</summary>
+    private async Task<(
+        IReadOnlyList<TenantCommissionBranchBreakdownDto> Branches,
+        IReadOnlyList<TenantCommissionOrderTypeBreakdownDto> Types)>
+        PeriodBreakdownsAsync(
+            IQueryable<CommissionAccrual> periodQuery, bool serverSide,
+            CancellationToken ct)
+    {
+        List<BreakdownRow> rows;
+        if (serverSide)
+        {
+            rows = (await periodQuery
+                .GroupBy(x => new
+                    { x.BranchId, x.Channel, x.OrderType, x.RatePercent })
+                .Select(g => new
+                {
+                    g.Key.BranchId, g.Key.Channel, g.Key.OrderType,
+                    g.Key.RatePercent, OrderCount = g.Count(),
+                    OrderTotal = g.Sum(x => x.OrderTotal),
+                    CommissionAmount = g.Sum(x => x.CommissionAmount),
+                }).ToListAsync(ct))
+                .Select(x => new BreakdownRow(x.BranchId, x.Channel,
+                    x.OrderType, x.RatePercent, x.OrderCount,
+                    x.OrderTotal, x.CommissionAmount)).ToList();
+        }
+        else
+        {
+            rows = (await periodQuery
+                .Select(x => new
+                {
+                    x.BranchId, x.Channel, x.OrderType, x.RatePercent,
+                    x.OrderTotal, x.CommissionAmount,
+                }).ToListAsync(ct))
+                .GroupBy(x => (x.BranchId, x.Channel, x.OrderType,
+                    x.RatePercent))
+                .Select(g => new BreakdownRow(g.Key.BranchId,
+                    g.Key.Channel, g.Key.OrderType, g.Key.RatePercent,
+                    g.Count(), g.Sum(x => x.OrderTotal),
+                    g.Sum(x => x.CommissionAmount))).ToList();
+        }
+        var branches = rows.GroupBy(x => x.BranchId)
+            .Select(g =>
+            {
+                var rates = g.Select(x => x.RatePercent).Distinct().ToList();
+                return new TenantCommissionBranchBreakdownDto(
+                    g.Key, null,
+                    rates.Count == 1 ? rates[0] : null,
+                    g.Sum(x => x.OrderCount), g.Sum(x => x.OrderTotal),
+                    g.Sum(x => x.CommissionAmount));
+            })
+            .OrderByDescending(x => x.CommissionAmount)
+            .ThenBy(x => x.BranchId).ToList();
+        var types = rows
+            .GroupBy(x => OrderTypeBucket(x.Channel, x.OrderType))
+            .Select(g => new TenantCommissionOrderTypeBreakdownDto(
+                g.Key, g.Sum(x => x.OrderCount),
+                g.Sum(x => x.OrderTotal), g.Sum(x => x.CommissionAmount)))
+            .OrderByDescending(x => x.EligibleOrderTotal)
+            .ThenBy(x => x.OrderType).ToList();
+        return (branches, types);
     }
 
     // ------------------------------------------------------------------
@@ -432,15 +528,127 @@ public sealed class CommissionTenantService : ICommissionTenantService
         SubscriptionPage<TenantCommissionStatementDto>>> ListStatementsAsync(
         int page, int pageSize, CancellationToken ct = default)
     {
+        var result = await ListStatementsPageAsync(
+            new TenantCommissionStatementQuery(Page: page, PageSize: pageSize),
+            ct);
+        if (!result.IsSuccess || result.Value is null)
+            return SubscriptionResult<
+                SubscriptionPage<TenantCommissionStatementDto>>.Fail(
+                result.Failure!.Code, result.Failure.Message,
+                result.Failure.HttpStatus);
+        var value = result.Value;
+        return SubscriptionResult<
+            SubscriptionPage<TenantCommissionStatementDto>>.Success(
+            new SubscriptionPage<TenantCommissionStatementDto>(
+                value.Items, value.Page, value.PageSize, value.TotalCount));
+    }
+
+    /// <summary>Statement status predicate, mirroring the tenant
+    /// UI derivation exactly (pending-issuance first, then
+    /// no-invoice, then invoice outstanding). Joined to the
+    /// invoice leg so to-pay/settled use live outstanding.</summary>
+    private IQueryable<CommissionStatement> StatementStatusFilter(
+        IQueryable<CommissionStatement> query, Guid tenantId, string status)
+        => status switch
+        {
+            "pending-issuance" => query.Where(x =>
+                x.IssuanceState == "PendingIssuance"
+                || (x.InvoiceId == null
+                    && (x.AmountDueAtIssue > 0 || x.PreCreditNetAmount > 0))),
+            "nothing-to-pay" or "no-bill" => query.Where(x =>
+                x.IssuanceState != "PendingIssuance" && x.InvoiceId == null
+                && x.AmountDueAtIssue <= 0 && x.PreCreditNetAmount <= 0),
+            "credit" => query.Where(x =>
+                x.IssuanceState != "PendingIssuance" && x.InvoiceId == null
+                && x.AmountDueAtIssue <= 0 && x.PreCreditNetAmount <= 0
+                && (x.CreditEarned > 0 || x.PreCreditNetAmount < 0)),
+            "to-pay" => query.Where(x => x.InvoiceId != null
+                && _db.Invoices.Any(i => i.TenantId == tenantId
+                    && i.Id == x.InvoiceId && i.Total > i.Paid)),
+            "settled" or "paid" => query.Where(x => x.InvoiceId != null
+                && !_db.Invoices.Any(i => i.TenantId == tenantId
+                    && i.Id == x.InvoiceId && i.Total > i.Paid)),
+            // Unknown status matches nothing — never widens.
+            _ => query.Where(x => false),
+        };
+
+    private static (int Month, int Year)? ParseMonthYear(string search)
+    {
+        var parts = search.Split(
+            new[] { ' ', '-', '/', ',' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length != 2) return null;
+        var months = new[]
+        {
+            "january", "february", "march", "april", "may", "june",
+            "july", "august", "september", "october", "november",
+            "december",
+        };
+        int? month = null, year = null;
+        foreach (var part in parts)
+        {
+            var lower = part.ToLowerInvariant();
+            var index = Array.FindIndex(months,
+                m => m == lower || m[..3] == lower);
+            if (index >= 0) month = index + 1;
+            else if (int.TryParse(part, out var y) && y is >= 2000 and <= 2100)
+                year = y;
+        }
+        return month is { } m && year is { } yr ? (m, yr) : null;
+    }
+
+    public async Task<SubscriptionResult<
+        TenantCommissionStatementPageDto>> ListStatementsPageAsync(
+        TenantCommissionStatementQuery query, CancellationToken ct = default)
+    {
         var (tenantId, denied) = await GuardAsync<
-            SubscriptionPage<TenantCommissionStatementDto>>(ct);
+            TenantCommissionStatementPageDto>(ct);
         if (denied is not null) return denied;
-        page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, 100);
-        var query = _db.CommissionStatements.AsNoTracking()
-            .Where(x => x.TenantId == tenantId);
-        var total = await query.CountAsync(ct);
-        var rows = await query
+        var page = Math.Max(1, query.Page);
+        var pageSize = Math.Clamp(query.PageSize, 1, 100);
+
+        IQueryable<CommissionStatement> Base(bool withStatus, bool withYear)
+        {
+            var q = _db.CommissionStatements.AsNoTracking()
+                .Where(x => x.TenantId == tenantId);
+            var search = query.Search?.Trim();
+            if (!string.IsNullOrEmpty(search))
+            {
+                if (ParseMonthYear(search) is { } my)
+                {
+                    var monthStart = new DateTime(my.Year, my.Month, 1,
+                        0, 0, 0, DateTimeKind.Utc);
+                    var monthEnd = monthStart.AddMonths(1);
+                    q = q.Where(x => x.PeriodStartUtc < monthEnd
+                        && x.PeriodEndUtc > monthStart);
+                }
+                else
+                {
+                    var needle = search.ToLowerInvariant();
+                    q = q.Where(x =>
+                        (x.StatementNumber != null
+                            && x.StatementNumber.ToLower().Contains(needle))
+                        || x.Kind.ToLower().Contains(needle)
+                        || (x.InvoiceId != null && _db.Invoices.Any(i =>
+                            i.TenantId == tenantId && i.Id == x.InvoiceId
+                            && i.Number.ToLower().Contains(needle))));
+                }
+            }
+            if (withStatus && !string.IsNullOrWhiteSpace(query.Status)
+                && !string.Equals(query.Status, "all",
+                    StringComparison.OrdinalIgnoreCase))
+                q = StatementStatusFilter(q, tenantId,
+                    query.Status.Trim().ToLowerInvariant());
+            if (withYear && query.Year is { } year)
+                q = q.Where(x => x.PeriodStartUtc.Year == year);
+            return q;
+        }
+
+        var filtered = Base(withStatus: true, withYear: true);
+        var total = await filtered.CountAsync(ct);
+        var serverSide = CommissionMoneyAggregates.ServerSide(_db);
+        var filteredNet = await CommissionMoneyAggregates.SumAsync(
+            filtered, x => x.PreCreditNetAmount, serverSide, ct);
+        var rows = await filtered
             .OrderByDescending(x => x.PeriodEndUtc)
             .ThenByDescending(x => x.IssuedAtUtc)
             .ThenByDescending(x => x.Id)
@@ -448,11 +656,34 @@ public sealed class CommissionTenantService : ICommissionTenantService
         var invoices = await InvoicesByIdAsync(
             tenantId, rows.Where(x => x.InvoiceId is not null)
                 .Select(x => x.InvoiceId!.Value), ct);
+
+        // Facets: status counts ignore the status filter, year
+        // counts ignore the year filter; both keep search.
+        var statusBase = Base(withStatus: false, withYear: true);
+        var statusCounts = new List<TenantCommissionFilterCountDto>();
+        foreach (var status in new[]
+                 { "to-pay", "settled", "pending-issuance",
+                   "nothing-to-pay", "credit" })
+            statusCounts.Add(new TenantCommissionFilterCountDto(status,
+                await StatementStatusFilter(statusBase, tenantId, status)
+                    .CountAsync(ct)));
+        var yearBase = Base(withStatus: true, withYear: false);
+        var years = await yearBase
+            .Select(x => x.PeriodStartUtc.Year).Distinct()
+            .OrderByDescending(y => y).ToListAsync(ct);
+        var yearCounts = new List<TenantCommissionFilterCountDto>();
+        foreach (var year in years)
+            yearCounts.Add(new TenantCommissionFilterCountDto(
+                year.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                await yearBase.CountAsync(
+                    x => x.PeriodStartUtc.Year == year, ct)));
+
         return SubscriptionResult<
-            SubscriptionPage<TenantCommissionStatementDto>>.Success(
-            new SubscriptionPage<TenantCommissionStatementDto>(
+            TenantCommissionStatementPageDto>.Success(
+            new TenantCommissionStatementPageDto(
                 rows.Select(x => ToStatementDto(x, invoices)).ToList(),
-                page, pageSize, total));
+                page, pageSize, total, filteredNet,
+                statusCounts, yearCounts));
     }
 
     public async Task<SubscriptionResult<
@@ -586,43 +817,162 @@ public sealed class CommissionTenantService : ICommissionTenantService
         Guid? statementId, Guid? branchId, int page, int pageSize,
         CancellationToken ct = default)
     {
-        var (tenantId, denied) = await GuardAsync<
-            SubscriptionPage<TenantCommissionAccrualDto>>(ct);
-        if (denied is not null) return denied;
-        if (branchId is { } branch
-            && await ValidateBranchAsync<
-                SubscriptionPage<TenantCommissionAccrualDto>>(
-                tenantId, branch, ct) is { } invalidBranch)
-            return invalidBranch;
-        if (statementId is { } statement
-            && !await _db.CommissionStatements.AsNoTracking().AnyAsync(
-                x => x.Id == statement && x.TenantId == tenantId, ct))
+        var result = await ListAccrualsPageAsync(
+            new TenantCommissionAccrualQuery(
+                StatementId: statementId, BranchId: branchId,
+                Page: page, PageSize: pageSize), ct);
+        if (!result.IsSuccess || result.Value is null)
             return SubscriptionResult<
                 SubscriptionPage<TenantCommissionAccrualDto>>.Fail(
-                "subscription.commission_statement_not_found",
-                "That commission statement was not found.", 404);
-
-        page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, 100);
-        var query = _db.CommissionAccruals.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && !x.IsShadow
-                && (statementId == null || x.StatementId == statementId)
-                && (branchId == null || x.BranchId == branchId));
-        var total = await query.CountAsync(ct);
-        var rows = await query
-            .OrderByDescending(x => x.CompletedAtUtc)
-            .ThenByDescending(x => x.Id)
-            .Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+                result.Failure!.Code, result.Failure.Message,
+                result.Failure.HttpStatus);
+        var value = result.Value;
         return SubscriptionResult<
             SubscriptionPage<TenantCommissionAccrualDto>>.Success(
             new SubscriptionPage<TenantCommissionAccrualDto>(
+                value.Items, value.Page, value.PageSize, value.TotalCount));
+    }
+
+    /// <summary>Order-type bucket predicate (disjoint buckets —
+    /// see OrderTypeBucket). Unknown bucket matches nothing.</summary>
+    private static IQueryable<CommissionAccrual> OrderTypeFilter(
+        IQueryable<CommissionAccrual> query, string bucket)
+        => bucket switch
+        {
+            "WhatsApp" => query.Where(x => x.Channel == "WhatsApp"),
+            "Delivery" or "Pickup" or "DineIn" => query.Where(x =>
+                x.Channel != "WhatsApp" && x.OrderType == bucket),
+            "Other" => query.Where(x => x.Channel != "WhatsApp"
+                && x.OrderType != "Delivery" && x.OrderType != "Pickup"
+                && x.OrderType != "DineIn"),
+            _ => query.Where(x => false),
+        };
+
+    private static string? NormalizeBucket(string? orderType)
+    {
+        if (string.IsNullOrWhiteSpace(orderType)) return null;
+        var value = orderType.Trim();
+        if (string.Equals(value, "all", StringComparison.OrdinalIgnoreCase))
+            return null;
+        foreach (var bucket in new[]
+                 { "Delivery", "Pickup", "DineIn", "WhatsApp", "Other" })
+            if (string.Equals(value, bucket,
+                    StringComparison.OrdinalIgnoreCase)
+                || (bucket == "DineIn" && string.Equals(value, "dine-in",
+                    StringComparison.OrdinalIgnoreCase)))
+                return bucket;
+        return value; // unknown: OrderTypeFilter matches nothing
+    }
+
+    public async Task<SubscriptionResult<
+        TenantCommissionAccrualPageDto>> ListAccrualsPageAsync(
+        TenantCommissionAccrualQuery query, CancellationToken ct = default)
+    {
+        var (tenantId, denied) = await GuardAsync<
+            TenantCommissionAccrualPageDto>(ct);
+        if (denied is not null) return denied;
+        if (query.BranchId is { } branch
+            && await ValidateBranchAsync<
+                TenantCommissionAccrualPageDto>(
+                tenantId, branch, ct) is { } invalidBranch)
+            return invalidBranch;
+        if (query.StatementId is { } statement
+            && !await _db.CommissionStatements.AsNoTracking().AnyAsync(
+                x => x.Id == statement && x.TenantId == tenantId, ct))
+            return SubscriptionResult<
+                TenantCommissionAccrualPageDto>.Fail(
+                "subscription.commission_statement_not_found",
+                "That commission statement was not found.", 404);
+
+        var page = Math.Max(1, query.Page);
+        var pageSize = Math.Clamp(query.PageSize, 1, 100);
+        var bucket = NormalizeBucket(query.OrderType);
+
+        IQueryable<CommissionAccrual> Base(bool withType, bool withBranch)
+        {
+            var q = _db.CommissionAccruals.AsNoTracking()
+                .Where(x => x.TenantId == tenantId && !x.IsShadow
+                    && (query.StatementId == null
+                        || x.StatementId == query.StatementId)
+                    && (query.FromUtc == null
+                        || x.CompletedAtUtc >= query.FromUtc)
+                    && (query.ToUtc == null
+                        || x.CompletedAtUtc < query.ToUtc));
+            if (withBranch && query.BranchId is { } branchId)
+                q = q.Where(x => x.BranchId == branchId);
+            if (withType && bucket is not null)
+                q = OrderTypeFilter(q, bucket);
+            var search = query.Search?.Trim().TrimStart('#').Trim();
+            if (!string.IsNullOrEmpty(search))
+            {
+                var needle = search.ToLowerInvariant();
+                q = q.Where(x =>
+                    x.OrderNumber.ToLower().Contains(needle)
+                    || x.OrderType.ToLower().Contains(needle)
+                    || x.Channel.ToLower().Contains(needle));
+            }
+            return q;
+        }
+
+        var filtered = Base(withType: true, withBranch: true);
+        var total = await filtered.CountAsync(ct);
+        var serverSide = CommissionMoneyAggregates.ServerSide(_db);
+        var filteredOrderTotal = await CommissionMoneyAggregates.SumAsync(
+            filtered, x => x.OrderTotal, serverSide, ct);
+        var filteredCommission = await CommissionMoneyAggregates.SumAsync(
+            filtered, x => x.CommissionAmount, serverSide, ct);
+
+        var sorted = query.Sort?.Trim().ToLowerInvariant() switch
+        {
+            "commission-desc" => filtered
+                .OrderByDescending(x => x.CommissionAmount)
+                .ThenByDescending(x => x.CompletedAtUtc)
+                .ThenByDescending(x => x.Id),
+            "total-desc" => filtered
+                .OrderByDescending(x => x.OrderTotal)
+                .ThenByDescending(x => x.CompletedAtUtc)
+                .ThenByDescending(x => x.Id),
+            _ => filtered
+                .OrderByDescending(x => x.CompletedAtUtc)
+                .ThenByDescending(x => x.Id),
+        };
+        var rows = await sorted
+            .Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+
+        // Facets: type counts ignore the type filter, branch
+        // counts ignore the branch filter; both keep search,
+        // time and statement scope.
+        var typeBase = Base(withType: false, withBranch: true);
+        var typeCounts = new List<TenantCommissionFilterCountDto>();
+        foreach (var name in new[]
+                 { "Delivery", "Pickup", "DineIn", "WhatsApp", "Other" })
+            typeCounts.Add(new TenantCommissionFilterCountDto(name,
+                await OrderTypeFilter(typeBase, name).CountAsync(ct)));
+        var branchBase = Base(withType: true, withBranch: false);
+        var branchIds = await branchBase.Select(x => x.BranchId)
+            .Distinct().ToListAsync(ct);
+        var branchCounts = new List<TenantCommissionFilterCountDto>();
+        foreach (var branchId in branchIds)
+            branchCounts.Add(new TenantCommissionFilterCountDto(
+                branchId.ToString(),
+                await branchBase.CountAsync(
+                    x => x.BranchId == branchId, ct),
+                BranchId: branchId));
+        branchCounts = branchCounts
+            .OrderByDescending(x => x.Count).ThenBy(x => x.Key).ToList();
+
+        return SubscriptionResult<
+            TenantCommissionAccrualPageDto>.Success(
+            new TenantCommissionAccrualPageDto(
                 rows.Select(x => new TenantCommissionAccrualDto(
                     x.Id, x.OrderId, x.OrderNumber, x.BranchId, null,
                     x.Channel, x.CompletedAtUtc, x.OrderTotal,
                     x.RatePercent, TenantSource(x.RateSource),
                     x.CommissionAmount, x.StatementId,
-                    x.IsTrialAtCompletion)).ToList(),
-                page, pageSize, total));
+                    x.IsTrialAtCompletion, x.OrderType)).ToList(),
+                page, pageSize, total,
+                filteredOrderTotal, filteredCommission,
+                typeCounts, branchCounts));
     }
 
     private static string TenantSource(string rateSource)

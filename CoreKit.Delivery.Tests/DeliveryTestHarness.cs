@@ -73,10 +73,10 @@ internal sealed class FakeBranches : IDeliveryBranchPort
         decimal? lat = 31.5204m, decimal? lng = 74.3587m,
         bool storeClosed = false, bool branchClosed = false,
         bool branchActive = false, bool hasOtherChannel = false,
-        bool cashOnDeliveryEnabled = true)
+        bool cashOnDeliveryEnabled = true, bool deliveryPaused = false)
     {
         var facts = new DeliveryBranchFactsDto(branchId, "Main Branch", lat, lng, storeClosed, branchClosed,
-            branchActive, hasOtherChannel, cashOnDeliveryEnabled);
+            branchActive, hasOtherChannel, cashOnDeliveryEnabled, deliveryPaused);
         _branches[(tenantId, branchId)] = facts;
         return facts;
     }

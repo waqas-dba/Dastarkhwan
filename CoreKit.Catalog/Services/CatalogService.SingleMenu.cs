@@ -214,6 +214,12 @@ public sealed partial class CatalogService
                         StageAudit(scope.Store.StoreId, "catalog.menu_published", "menu", menu.Id,
                             $"published version {snapshot.PublishedVersion} (publish-all-serving)");
                     }
+                    await StageActivityAsync(scope, "menu", "Menu put live",
+                        toPublish.Length == 1 ? toPublish[0].Menu.Name : $"{toPublish.Length} menus put live together",
+                        "Draft", "Live menu", isLive: true, risk: false,
+                        branchId: null, branchName: null,
+                        targetKind: "menu", targetQuery: null, ct,
+                        batchCount: toPublish.Length);
                     await _db.SaveChangesAsync(ct);
                     await tx.CommitAsync(ct);
                 });

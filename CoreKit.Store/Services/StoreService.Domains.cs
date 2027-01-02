@@ -9,10 +9,18 @@ namespace CoreKit.Store.Services;
 /// Custom domains (completion program, A5b): the store's own public
 /// hostnames, registered and proven by DNS TXT, promoted to primary by
 /// an explicit act. Domain is a Store CAPABILITY, not a module: the
-/// rows live beside the store, and the /s/{slug} URL stays the store's
-/// canonical address unless an Active primary domain exists (the
-/// canonical rule the frontend/host applies — the backend only exposes
-/// the data).
+/// rows live beside the store. Clean-address rule (2027-01-02): ONE
+/// address for the whole business — the free canonical address is
+/// /{slug} (pages /{slug}/menu|checkout|contact|order/{number}|…),
+/// the custom-domain canonical is the host root (/, /menu, … — the
+/// slug/business name is never repeated in the path), old /s/{slug}/…
+/// page links 301 to the same clean page, branch links 301 to the
+/// tenant address (branch is chosen inside), and a former main
+/// address 301-redirects to the current main address. The serving
+/// layer (SharePreviewMiddleware) applies those redirects; this
+/// service owns the domain state they read. Writes are OWNER-only
+/// (fresh owner check on top of fresh store.manage); reads stay
+/// store.view tenant-only.
 ///
 /// Discipline, mirroring the module's standing rules:
 ///  - Every operation resolves strictly inside the caller's own store:
@@ -94,6 +102,34 @@ public sealed partial class StoreService
     }
     private async Task<bool> HasCustomDomainEntitlementAsync(Guid tenantId, CancellationToken ct)
         => await _entitlements.HasFeatureAsync(tenantId, StoreFeatureKeys.CustomDomain, ct);
+
+    /// <summary>Owner-only domain writes (2027-01-02): the web address
+    /// is the whole business's address, so only the owner changes it —
+    /// a tenant manager holding store.manage is refused, a branch role
+    /// never reaches here (store.manage is tenant-only). Fresh check:
+    /// a revoked owner loses the write at once. System calls and a
+    /// hand-built service without the access port keep the
+    /// store.manage guard alone (the branchGuard precedent).</summary>
+    private async Task<StoreResult<T>?> GuardDomainOwnerAsync<T>(Guid tenantId, CancellationToken ct)
+    {
+        if (IsSystemCall || _access is null) return null;
+        if (ActorId is not { } actorId)
+            return Fail<T>(ForbiddenCode, "The web address is owner-only. Ask the owner.", 403);
+        CoreKit.Access.Contracts.EffectiveAccess access;
+        try
+        {
+            access = await _access.GetFreshAccessAsync(
+                actorId, CoreKit.Access.Contracts.AccessScope.ForTenant(tenantId), ct);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // Fail closed: an unreadable membership never writes domains.
+            return Fail<T>(ForbiddenCode, "The web address is owner-only. Ask the owner.", 403);
+        }
+        return access.IsMember && access.IsOwner
+            ? null
+            : Fail<T>(ForbiddenCode, "The web address is owner-only. Ask the owner.", 403);
+    }
     private static bool IsPlatformHost(string host)
     {
         // Static denylist; deployment platform hosts are additionally refused
@@ -136,6 +172,7 @@ public sealed partial class StoreService
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<CreateStoreDomainResult>(StorePermissionNames.Manage, fresh: true, ct);
         if (preambleFailure is not null) return preambleFailure;
+        if (await GuardDomainOwnerAsync<CreateStoreDomainResult>(tenantId, ct) is { } notOwner) return notOwner;
         if (request is null) return Fail<CreateStoreDomainResult>("store.validation", "Domain details are required.");
         var (store, storeFailure) = await StoreStoreAsync<CreateStoreDomainResult>(tenantId, ct);
         if (storeFailure is not null) return storeFailure;
@@ -208,6 +245,7 @@ public sealed partial class StoreService
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreDomainDto>(StorePermissionNames.Manage, fresh: true, ct);
         if (preambleFailure is not null) return preambleFailure;
+        if (await GuardDomainOwnerAsync<StoreDomainDto>(tenantId, ct) is { } notOwner) return notOwner;
         var (store, storeFailure) = await StoreStoreAsync<StoreDomainDto>(tenantId, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await DomainRowAsync(store!, domainId, ct);
@@ -326,6 +364,7 @@ public sealed partial class StoreService
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreDomainDto>(StorePermissionNames.Manage, fresh: true, ct);
         if (preambleFailure is not null) return preambleFailure;
+        if (await GuardDomainOwnerAsync<StoreDomainDto>(tenantId, ct) is { } notOwner) return notOwner;
         var (store, storeFailure) = await StoreStoreAsync<StoreDomainDto>(tenantId, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await DomainRowAsync(store!, domainId, ct);
@@ -377,11 +416,18 @@ public sealed partial class StoreService
                 {
                     current.IsPrimary = false;
                     current.Status = StoreDomainStatus.Verified;
+                    // Old address (2027-01-02): the outgoing main
+                    // address keeps sending customers to the new main
+                    // address (301) instead of going dark — the stamp
+                    // is what tells it apart from a proved-but-never-
+                    // main address, which does not open at all.
+                    current.FormerPrimaryAtUtc = UtcNow;
                     Touch(current);
                     await _db.SaveChangesAsync(ct);
                 }
                 row.IsPrimary = true;
                 row.Status = StoreDomainStatus.Active;
+                row.FormerPrimaryAtUtc = null; // main again, not an old address
                 Touch(row);
                 StageAudit(store!, "store.domain_primary_set", $"Domain '{row.Host}' set as primary.");
                 await _db.SaveChangesAsync(ct);
@@ -401,6 +447,7 @@ public sealed partial class StoreService
     {
         var (tenantId, preambleFailure) = await BranchPreambleAsync<StoreDomainDto>(StorePermissionNames.Manage, fresh: true, ct);
         if (preambleFailure is not null) return preambleFailure;
+        if (await GuardDomainOwnerAsync<StoreDomainDto>(tenantId, ct) is { } notOwner) return notOwner;
         var (store, storeFailure) = await StoreStoreAsync<StoreDomainDto>(tenantId, ct);
         if (storeFailure is not null) return storeFailure;
         var row = await DomainRowAsync(store!, domainId, ct);
@@ -485,6 +532,7 @@ public sealed partial class StoreService
             row.Status == StoreDomainStatus.Pending ? row.CreatedAtUtc + PendingDomainTtl : null,
             IsServing: reason is null, NotServingReason: reason,
             LastOwnershipCheckAtUtc: row.LastOwnershipCheckAtUtc,
-            OwnershipCheckFailedSinceUtc: row.OwnershipCheckFailedSinceUtc);
+            OwnershipCheckFailedSinceUtc: row.OwnershipCheckFailedSinceUtc,
+            FormerPrimaryAtUtc: row.FormerPrimaryAtUtc);
     }
 }

@@ -87,4 +87,56 @@ public sealed partial class StoreService
         _logger?.LogInformation("Branch {BranchId} of tenant {TenantId} resumed.", row.Id, tenantId);
         return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
     }
+
+    // -------------------------------------------------------------------
+    // Delivery-channel pause (2027-01-02): one channel, one branch.
+    // Unlike the whole-branch pause above (store.manage only), the
+    // branch manager who runs the branch may pause its delivery:
+    // fresh store.manage (tenant) OR branches.manage on that exact
+    // branch (GuardBranchWriteAsync). Plan truth: pausing records the
+    // state whether or not delivery is currently entitled/configured
+    // — eligibility already reads false then, and the pause simply
+    // also holds when the plan/config later turns delivery on. No
+    // entitlement is invented or required to STOP a channel.
+    // -------------------------------------------------------------------
+
+    public Task<StoreResult<StoreBranchDto>> PauseDeliveryAsync(
+        Guid branchId, CancellationToken ct = default)
+        => SetDeliveryPausedAsync(branchId, paused: true, ct);
+
+    public Task<StoreResult<StoreBranchDto>> ResumeDeliveryAsync(
+        Guid branchId, CancellationToken ct = default)
+        => SetDeliveryPausedAsync(branchId, paused: false, ct);
+
+    private async Task<StoreResult<StoreBranchDto>> SetDeliveryPausedAsync(
+        Guid branchId, bool paused, CancellationToken ct)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<StoreBranchDto>(
+            fresh: true, ct, StorePermissionNames.Manage, StorePermissionNames.BranchManage);
+        if (preambleFailure is not null) return preambleFailure;
+        if (await GuardBranchWriteAsync<StoreBranchDto>(branchId, ct) is { } branchWriteGuard)
+            return branchWriteGuard;
+        var (store, storeFailure) = await BranchStoreAsync<StoreBranchDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var row = await BranchRowAsync(store!, branchId, ct);
+        if (row is null) return BranchNotFound<StoreBranchDto>();
+
+        if (paused && row.Status != StoreBranchStatus.Active)
+            return Fail<StoreBranchDto>("store.invalid_transition",
+                "Only an open branch can pause delivery. Open the branch first.", 409);
+        // Idempotent: already in the asked state = success, no save,
+        // no audit row (the resume no-change discipline above).
+        if (row.DeliveryPaused == paused)
+            return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+
+        row.DeliveryPaused = paused;
+        Touch(row);
+        StageBranchAudit(store!, row,
+            paused ? "branch.delivery_paused" : "branch.delivery_resumed", null);
+        if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
+        _logger?.LogInformation(
+            "Delivery at branch {BranchId} of tenant {TenantId} {State}.",
+            row.Id, tenantId, paused ? "paused" : "resumed");
+        return StoreResult<StoreBranchDto>.Success(ToBranchDto(row, store!));
+    }
 }

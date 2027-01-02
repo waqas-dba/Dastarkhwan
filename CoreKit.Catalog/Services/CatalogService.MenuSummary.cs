@@ -79,7 +79,7 @@ public sealed partial class CatalogService
                 .Where(s => !string.IsNullOrWhiteSpace(s.Name)
                     && CatalogSeasonalWindow.ShowsOn(s, shopToday))
                 .SelectMany(s => s.Items)
-                .Where(i => i.IsAvailable
+                .Where(i => CatalogSoldOut.Effective(i, UtcNow)
                     && (i.DineIn || i.Takeaway || i.WhatsAppOrdering || i.Delivery))
                 .ToArray();
             if (sectionItems.Length > 0)

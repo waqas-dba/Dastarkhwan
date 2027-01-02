@@ -327,6 +327,7 @@ public sealed class OrdersDbContext : DbContext
             e.Property(x => x.CustomerName).HasMaxLength(160);
             e.Property(x => x.CustomerPhone).HasMaxLength(20);
             e.Property(x => x.TableNameSnapshot).HasMaxLength(160);
+            e.Property(x => x.LastMovedFromTableName).HasMaxLength(160);
             e.Property(x => x.CancelReason).HasMaxLength(500);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             e.HasIndex(x => new { x.TenantId, x.BranchId, x.Status });

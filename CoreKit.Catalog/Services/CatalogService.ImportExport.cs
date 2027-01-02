@@ -935,6 +935,13 @@ if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                 StageAudit(scope!.Store.StoreId, "catalog.import_confirmed", "import_session", session.Id,
                     $"applied {applied}, skipped {skipped}"
                     + (details.Count > 0 ? $", {details.Count} detail(s) not applied" : string.Empty));
+                if (applied > 0)
+                    await StageActivityAsync(scope!, "menu",
+                        $"{applied} menu changes imported",
+                        skipped > 0 ? $"{skipped} rows skipped" : "Import confirmed",
+                        null, null, isLive: false, risk: applied >= LargeBulkRiskCount,
+                        branchId: null, branchName: null,
+                        targetKind: "menu", targetQuery: null, ct, batchCount: applied);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
                 return CatalogResult<CatalogImportConfirmResultDto>.Success(

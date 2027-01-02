@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CoreKit.Access.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
@@ -68,10 +69,36 @@ public sealed class StoreDomainTests : IDisposable
     private TestHttpContextAccessor? _accessor;
     private IHttpContextAccessor Accessor() => _accessor ??= new TestHttpContextAccessor(_actor);
 
-    private StoreService Service() => new(
+    private StoreService Service(IAccessService? access = null) => new(
         _db, _tenant, Accessor(), _time, new FakeTenantIdLookup(_knownTenants),
         new FakeStorePermissionChecker(allowAll: true),
-        new StoreEntitlementGate(_entitlements), _tenantStatus, txtResolver: _dns);
+        new StoreEntitlementGate(_entitlements), _tenantStatus, txtResolver: _dns,
+        access: access);
+
+    /// <summary>Scripted owner leg for the owner-only domain writes:
+    /// IsOwner answers as scripted, everything else is inert.</summary>
+    private sealed class FakeAccess(bool isOwner) : IAccessService
+    {
+        private EffectiveAccess Access() => new(
+            IsMember: true, IsOwner: isOwner,
+            new HashSet<string>(), Array.Empty<string>());
+        public Task<EffectiveAccess> GetAccessAsync(Guid userId, AccessScope scope, CancellationToken ct = default)
+            => Task.FromResult(Access());
+        public Task<EffectiveAccess> GetFreshAccessAsync(Guid userId, AccessScope scope, CancellationToken ct = default)
+            => Task.FromResult(Access());
+        public Task<bool> HasPermissionAsync(Guid userId, AccessScope scope, string permission, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<bool> HasPermissionAsync(string permission, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<AccessResult<EffectiveAccess>> GetMyAccessAsync(CancellationToken ct = default)
+            => Task.FromResult(AccessResult<EffectiveAccess>.Success(Access()));
+        public Task<IReadOnlyList<Guid>> ListUserIdsWithRoleAsync(AccessScope scope, string roleName, long? membershipGeneration, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<Guid>>(Array.Empty<Guid>());
+        public Task<bool> UserHasRoleAsync(AccessScope scope, Guid userId, string roleName, long? membershipGeneration, CancellationToken ct = default)
+            => Task.FromResult(false);
+        public Task<IReadOnlyList<AccessRoleDto>> ListRolesAsync(AccessScope scope, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<AccessRoleDto>>(Array.Empty<AccessRoleDto>());
+    }
 
     private StoreResolver Resolver() => new(_db, _tenantStatus, new StoreEntitlementGate(_entitlements), time: _time);
 
@@ -459,5 +486,174 @@ public sealed class StoreDomainTests : IDisposable
         var row = await _db.StoreDomains.IgnoreQueryFilters().AsNoTracking().SingleAsync();
         Assert.Null(row.OwnershipCheckFailedSinceUtc);
         Assert.Equal(StoreDomainStatus.Active, row.Status);
+    }
+
+    // ---- Clean-address rule (2027-01-02) ----
+
+    [Fact]
+    public async Task Primary_switch_makes_the_old_address_redirect_not_open()
+    {
+        var slug = await SetupAsync();
+        var first = await RegisterVerifiedAsync("shop.example.com");
+        var second = await RegisterVerifiedAsync("www.example.com");
+        var provedOnly = await RegisterVerifiedAsync("proved.example.com");
+        Assert.True((await Service().SetPrimaryDomainAsync(first.Domain.Id)).IsSuccess);
+        Assert.True((await Service().SetPrimaryDomainAsync(second.Domain.Id)).IsSuccess);
+
+        // Old main address: no longer resolves as the shop, but the
+        // redirect lookup names the current main address.
+        Assert.Null(await Resolver().ResolveSlugByHostAsync("shop.example.com"));
+        var redirect = await Resolver().ResolveHostRedirectAsync("shop.example.com");
+        Assert.NotNull(redirect);
+        Assert.Equal(slug, redirect!.Slug);
+        Assert.Equal("www.example.com", redirect.PrimaryHost);
+        // DTO truth: former stamp on the old address only.
+        var list = await Service().ListDomainsAsync();
+        var byHost = list.Value!.ToDictionary(d => d.Host);
+        Assert.NotNull(byHost["shop.example.com"].FormerPrimaryAtUtc);
+        Assert.Null(byHost["www.example.com"].FormerPrimaryAtUtc);
+        Assert.Null(byHost["proved.example.com"].FormerPrimaryAtUtc);
+
+        // Proved-but-never-main: does not open, does not redirect.
+        Assert.Null(await Resolver().ResolveSlugByHostAsync("proved.example.com"));
+        Assert.Null(await Resolver().ResolveHostRedirectAsync("proved.example.com"));
+        // Current main is not a redirect source; unknown/lookalike neither.
+        Assert.Null(await Resolver().ResolveHostRedirectAsync("www.example.com"));
+        Assert.Null(await Resolver().ResolveHostRedirectAsync("shop.example.com.evil.test"));
+        _ = provedOnly;
+
+        // Switching back clears the stamp on the re-promoted address
+        // and stamps the outgoing one.
+        Assert.True((await Service().SetPrimaryDomainAsync(first.Domain.Id)).IsSuccess);
+        var back = await Resolver().ResolveHostRedirectAsync("www.example.com");
+        Assert.Equal("shop.example.com", back!.PrimaryHost);
+        Assert.Null(await Resolver().ResolveHostRedirectAsync("shop.example.com"));
+        Assert.Equal(slug, await Resolver().ResolveSlugByHostAsync("shop.example.com"));
+    }
+
+    [Fact]
+    public async Task Former_main_redirect_stops_without_plan_or_after_proof_lapse()
+    {
+        await SetupAsync();
+        var first = await RegisterVerifiedAsync("shop.example.com");
+        var second = await RegisterVerifiedAsync("www.example.com");
+        Assert.True((await Service().SetPrimaryDomainAsync(first.Domain.Id)).IsSuccess);
+        Assert.True((await Service().SetPrimaryDomainAsync(second.Domain.Id)).IsSuccess);
+        Assert.NotNull(await Resolver().ResolveHostRedirectAsync("shop.example.com"));
+
+        // Plan without store.custom_domain: neither address opens.
+        _entitlements.ScriptBoolean(StoreFeatureKeys.CustomDomain, false);
+        Assert.Null(await Resolver().ResolveSlugByHostAsync("www.example.com"));
+        Assert.Null(await Resolver().ResolveHostRedirectAsync("shop.example.com"));
+        _entitlements.ScriptBoolean(StoreFeatureKeys.CustomDomain, true);
+
+        // Proof absent past grace on the OLD address: no redirect —
+        // a transferred domain must not keep sending customers.
+        var row = await _db.StoreDomains.IgnoreQueryFilters()
+            .SingleAsync(x => x.Host == "shop.example.com");
+        row.OwnershipCheckFailedSinceUtc = _time.Now.UtcDateTime.AddDays(-8);
+        await _db.SaveChangesAsync(); _db.ChangeTracker.Clear();
+        Assert.Null(await Resolver().ResolveHostRedirectAsync("shop.example.com"));
+    }
+
+    [Fact]
+    public async Task Host_resolution_is_exact_and_cross_tenant_safe()
+    {
+        var slugA = await SetupAsync();
+        var a = await RegisterVerifiedAsync("a.example.com");
+        Assert.True((await Service().SetPrimaryDomainAsync(a.Domain.Id)).IsSuccess);
+        var slugB = await SetupAsync(); // second tenant/store
+        var b = await RegisterVerifiedAsync("b.example.com");
+        Assert.True((await Service().SetPrimaryDomainAsync(b.Domain.Id)).IsSuccess);
+
+        // Each host names exactly its own tenant's slug — never the other's.
+        Assert.Equal(slugA, await Resolver().ResolveSlugByHostAsync("a.example.com"));
+        Assert.Equal(slugB, await Resolver().ResolveSlugByHostAsync("b.example.com"));
+        Assert.NotEqual(slugA, slugB);
+    }
+
+    [Theory]
+    [InlineData("app")]
+    [InlineData("platform")]
+    [InlineData("login")]
+    [InlineData("pricing")]
+    [InlineData("features")]
+    [InlineData("contact")]
+    [InlineData("privacy")]
+    [InlineData("terms")]
+    // Storefront sub-pages + auth routes at the root (review fix):
+    // each is refused at create/rename and a legacy row carrying it
+    // never resolves publicly (assertions in the body below).
+    [InlineData("menu")]
+    [InlineData("checkout")]
+    [InlineData("order")]
+    [InlineData("branches")]
+    [InlineData("hours")]
+    [InlineData("about")]
+    [InlineData("ordering-terms")]
+    [InlineData("faq")]
+    [InlineData("how-it-works")]
+    [InlineData("design-system")]
+    [InlineData("verify-email")]
+    [InlineData("forgot-password")]
+    [InlineData("reset-password")]
+    [InlineData("activate-employee")]
+    [InlineData("change-password")]
+    [InlineData("google")]
+    public async Task Reserved_names_refused_at_slug_create_and_rename(string reserved)
+    {
+        // Create: explicit reserved slug refused with the dedicated code.
+        var tenantId = Guid.NewGuid();
+        _knownTenants.Add(tenantId);
+        _tenant.Id = tenantId;
+        var created = await Service().CreateStoreAsync(
+            new CreateStoreRequest("Reserved Shop", reserved));
+        Assert.False(created.IsSuccess);
+        Assert.Equal("store.slug_reserved", created.Failure!.Code);
+
+        // Rename: same refusal, slug unchanged.
+        await SetupAsync();
+        var renamed = await Service().ChangeSlugAsync(new ChangeStoreSlugRequest(reserved));
+        Assert.False(renamed.IsSuccess);
+        Assert.Equal("store.slug_reserved", renamed.Failure!.Code);
+
+        // Resolution never clashes: even a legacy row carrying the
+        // reserved slug does not resolve as a shop.
+        var row = await _db.Stores.IgnoreQueryFilters()
+            .OrderByDescending(x => x.CreatedAtUtc).FirstAsync();
+        row.Slug = reserved;
+        await _db.SaveChangesAsync(); _db.ChangeTracker.Clear();
+        Assert.Null(await Resolver().GetPublicProfileAsync(
+            reserved, _time.Now.UtcDateTime));
+    }
+
+    [Fact]
+    public async Task Domain_writes_are_owner_only()
+    {
+        await SetupAsync();
+        var manager = Service(new FakeAccess(isOwner: false));
+        var refused = await manager.CreateDomainAsync(
+            new CreateStoreDomainRequest("shop.example.com"));
+        Assert.False(refused.IsSuccess);
+        Assert.Equal("store.forbidden", refused.Failure!.Code);
+        Assert.Equal(403, refused.Failure.HttpStatus);
+
+        var owner = Service(new FakeAccess(isOwner: true));
+        var created = await owner.CreateDomainAsync(
+            new CreateStoreDomainRequest("shop.example.com"));
+        Assert.True(created.IsSuccess, created.Failure?.Message);
+        _dns.Records[created.Value!.Verification.RecordName] =
+            new[] { created.Value.Verification.RecordValue };
+
+        // Verify / primary / delete are owner-only too.
+        Assert.Equal("store.forbidden",
+            (await manager.VerifyDomainAsync(created.Value.Domain.Id)).Failure!.Code);
+        Assert.True((await owner.VerifyDomainAsync(created.Value.Domain.Id)).IsSuccess);
+        Assert.Equal("store.forbidden",
+            (await manager.SetPrimaryDomainAsync(created.Value.Domain.Id)).Failure!.Code);
+        Assert.True((await owner.SetPrimaryDomainAsync(created.Value.Domain.Id)).IsSuccess);
+        Assert.Equal("store.forbidden",
+            (await manager.DeleteDomainAsync(created.Value.Domain.Id)).Failure!.Code);
+        Assert.True((await owner.DeleteDomainAsync(created.Value.Domain.Id)).IsSuccess);
     }
 }

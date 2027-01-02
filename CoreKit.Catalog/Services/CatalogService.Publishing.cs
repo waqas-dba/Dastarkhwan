@@ -149,6 +149,10 @@ public sealed partial class CatalogService
                 menu.ConcurrencyStamp = Guid.NewGuid();
                 StageAudit(scope.Store.StoreId, "catalog.menu_published", "menu", menu.Id,
                     $"published version {snapshot.PublishedVersion}");
+                await StageActivityAsync(scope, "menu", "Menu put live",
+                    menu.Name, "Draft", "Live menu", isLive: true, risk: false,
+                    branchId: null, branchName: null,
+                    targetKind: "menu", targetQuery: null, ct);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
             });
@@ -279,6 +283,10 @@ public sealed partial class CatalogService
         menu.ConcurrencyStamp = Guid.NewGuid();
         StageAudit(scope!.Store.StoreId, "catalog.menu_unpublished", "menu", menu.Id,
             $"was published version {menu.PublishedVersion}");
+        await StageActivityAsync(scope!, "menu", "Menu taken offline",
+            menu.Name, "Live menu", "Offline", isLive: false, risk: true,
+            branchId: null, branchName: null,
+            targetKind: "menu", targetQuery: null, ct);
         if (await TrySaveAsync<CatalogMenuDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Catalog menu {MenuId} unpublished in store {StoreId}.",
             menu.Id, scope.Store.StoreId);
@@ -857,7 +865,7 @@ public sealed partial class CatalogService
                     ? Array.Empty<CatalogPublishedModifierGroup>()
                     : frozenGroups,
                 (overridesByItem.GetValueOrDefault(item.Id) ?? Array.Empty<CatalogBranchItemOverride>())
-                    .Select(o => new CatalogPublishedBranchOverride(o.BranchId, o.Price, o.IsAvailable)).ToArray(),
+                    .Select(o => new CatalogPublishedBranchOverride(o.BranchId, o.Price, o.IsAvailable, o.SoldOutUntilUtc)).ToArray(),
                 // B-24: the product's prep notes freeze with the snapshot so
                 // the kitchen projection of a placed order never reads live
                 // draft state.
@@ -872,7 +880,8 @@ public sealed partial class CatalogService
                 // marker and their savings claim stays suppressed until
                 // republish (see CatalogPublishedItem).
                 product.IsDeal, frozenComponents,
-                DealComponentPricesPayable: product.IsDeal);
+                DealComponentPricesPayable: product.IsDeal,
+                SoldOutUntilUtc: item.SoldOutUntilUtc);
         }
 
         var frozenSections = new List<CatalogPublishedSection>();

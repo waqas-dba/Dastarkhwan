@@ -211,13 +211,15 @@ public static class PipelineComposition
         // CORS must come BEFORE UseHttpsRedirection so OPTIONS preflights get CORS headers, not 307 redirects.
         app.UseCors("Default");
         app.UseHttpsRedirection();
-        // Link previews (D-144) sit BEFORE authentication/authorization: a
-        // crawler or browser navigation on a shareable page path
-        // (/s/{slug}, /s/{slug}/b/{code}, /t/{token}) is answered with the
-        // preview-tagged SPA shell built from public data only — the branch
-        // and table page paths have no API endpoint, so the fallback
-        // authorization policy would otherwise 401 them. API calls (the
-        // SPA's X-Requested-With fetch, non-crawler clients) pass through.
+        // Link previews + clean-address serving (D-144, 2027-01-02) sit
+        // BEFORE authentication/authorization: a crawler or browser
+        // navigation on a shop page path (/{slug}/…, custom-domain /…,
+        // /t/{token}) is answered with the preview-tagged SPA shell built
+        // from public data only, and old /s/{slug}/… / branch / alias
+        // page links 301 to the clean tenant address — those page paths
+        // have no API endpoint, so the fallback authorization policy
+        // would otherwise 401 them. API calls (the SPA's
+        // X-Requested-With fetch, non-crawler clients) pass through.
         app.UseMiddleware<SharePreviewMiddleware>();
         // Authenticate first, log platform traffic, then authorize each route. Rate limiting stays explicit below.
         app.UseAuthentication();

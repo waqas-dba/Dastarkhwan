@@ -103,7 +103,12 @@ public sealed class CatalogMigrationSnapshotTests
             "CoreKit.Catalog.Domain.CatalogAuditLog",
             // Reusable add-on groups (2026-12-16): the group is a
             // store-level tenant row now, filter included.
-            "CoreKit.Catalog.Domain.CatalogModifierGroup"
+            "CoreKit.Catalog.Domain.CatalogModifierGroup",
+            // Prices smart batch idempotency record (2027-01-02).
+            "CoreKit.Catalog.Domain.CatalogBranchDifferenceBatch",
+            // Menu activity feed + seen state (2027-01-02).
+            "CoreKit.Catalog.Domain.CatalogMenuActivityEvent",
+            "CoreKit.Catalog.Domain.CatalogMenuActivitySeen"
         })
         {
             var type = model.FindEntityType(entity);

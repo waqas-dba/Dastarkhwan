@@ -247,7 +247,10 @@ public sealed record DeliveryBranchFactsDto(Guid BranchId, string Name,
     // may not be switched off when it is the only way to order);
     // CashOnDeliveryEnabled = the COD leg delivery orders need.
     bool IsBranchActive = false, bool HasOtherChannel = false,
-    bool CashOnDeliveryEnabled = true);
+    bool CashOnDeliveryEnabled = true,
+    // Delivery-channel pause (2027-01-02), appended: quote answers
+    // delivery_paused while set, matching placement.
+    bool DeliveryPaused = false);
 
 public interface IDeliveryBranchPort
 {

@@ -89,9 +89,14 @@ public sealed partial class CatalogService
         if (item is null)
             return Fail<CatalogBranchItemOverrideDto>(
                 "catalog.not_found", "Menu item was not found.", 404);
-        if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+        var branch = await ResolveOwnBranchAsync(scope!, branchId, ct);
+        if (branch is null)
             return Fail<CatalogBranchItemOverrideDto>(
                 "catalog.not_found", "Branch was not found.", 404);
+        if (ValidateSoldOutMode(request.SoldOutMode) is { } modeError)
+            return Fail<CatalogBranchItemOverrideDto>("catalog.validation", modeError);
+        var soldOutUntil = await SoldOutExpiryAsync(
+            scope!, request.IsAvailable, request.SoldOutMode, branchId, ct);
         // B6/Q-09: a branch override carries ONE price, but a sized item
         // charges the chosen size's price — the store size price, or that
         // size's branch price (CatalogBranchVariantOverride) where set. An
@@ -114,10 +119,20 @@ public sealed partial class CatalogService
             && (row is null || suppliedStamp != row.ConcurrencyStamp))
             return ConcurrencyConflict<CatalogBranchItemOverrideDto>();
         // BE-15: identical replace — no revision bump, no audit.
-        if (row is not null && row.Price == request.Price && row.IsAvailable == request.IsAvailable)
+        if (row is not null && row.Price == request.Price && row.IsAvailable == request.IsAvailable
+            && row.SoldOutUntilUtc == soldOutUntil)
             return CatalogResult<CatalogBranchItemOverrideDto>.Success(ToOverrideDto(row));
-        var priceChanged = row is not null && row.Price != request.Price;
+        var priceChanged = row is null ? request.Price is not null : row.Price != request.Price;
+        // Audit vocabulary predates activity: a first set is
+        // branch_override_set even when it carries a price; only a
+        // replace that moves an existing override price is
+        // branch_override_price_changed.
+        var auditPriceChanged = row is not null && row.Price != request.Price;
+        var soldChanged = row is null
+            ? !request.IsAvailable
+            : row.IsAvailable != request.IsAvailable || row.SoldOutUntilUtc != soldOutUntil;
         var oldOverridePrice = row?.Price;
+        var wasAvailable = row?.IsAvailable ?? true;
         var isNew = row is null;
         if (isNew)
         {
@@ -130,16 +145,53 @@ public sealed partial class CatalogService
         }
         row!.Price = request.Price;
         row.IsAvailable = request.IsAvailable;
+        row.SoldOutUntilUtc = soldOutUntil;
         // A freshly created row has never been updated: UpdatedAtUtc stays null
         // until the first replace (the variant/group/modifier creation posture).
         if (!isNew) Touch(row);
         TouchMenu(menu!);
         StageAudit(scope!.Store.StoreId,
-            priceChanged ? "catalog.branch_override_price_changed" : "catalog.branch_override_set",
+            auditPriceChanged ? "catalog.branch_override_price_changed" : "catalog.branch_override_set",
             "branch_item_override", row.Id,
-            priceChanged
+            auditPriceChanged
                 ? $"price {FormatNullableMoney(oldOverridePrice)} -> {FormatNullableMoney(request.Price)}"
                 : null);
+        if (priceChanged || soldChanged)
+        {
+            var product = await ProductRowAsync(scope!, item.ProductId, ct);
+            var productName = product?.Name ?? "Food";
+            if (priceChanged)
+                await StageActivityAsync(scope!, "prices",
+                    $"{productName} price at {branch!.Name} changed",
+                    request.Price is null
+                        ? "Back to the menu price at this branch"
+                        : "Different price at this branch",
+                    Rs(oldOverridePrice ?? item.Price ?? product?.BasePrice),
+                    Rs(request.Price), isLive: true,
+                    // Risk is judged against the price customers paid
+                    // at this branch before: the old override, else
+                    // the menu price it replaces.
+                    risk: PriceRisk(
+                        oldOverridePrice ?? item.Price ?? product?.BasePrice,
+                        request.Price),
+                    branchId: branchId, branchName: branch.Name,
+                    targetKind: "prices", targetQuery: productName, ct);
+            if (soldChanged)
+                await StageActivityAsync(scope!, "sold",
+                    request.IsAvailable
+                        ? $"{productName} sold here again at {branch!.Name}"
+                        : soldOutUntil is not null
+                            ? $"{productName} sold out today at {branch!.Name}"
+                            : $"{productName} not sold here at {branch!.Name}",
+                    soldOutUntil is not null && !request.IsAvailable
+                        ? "Back tomorrow morning by itself" : "Other branches unchanged",
+                    wasAvailable ? "Sold here" : "Not sold here",
+                    request.IsAvailable ? "Sold here"
+                        : soldOutUntil is not null ? "Sold out today" : "Not sold here",
+                    isLive: true, risk: false,
+                    branchId: branchId, branchName: branch.Name,
+                    targetKind: "prices", targetQuery: productName, ct);
+        }
         try
         {
             if (await TrySaveAsync<CatalogBranchItemOverrideDto>(ct) is { } conflict) return conflict;
@@ -167,7 +219,8 @@ public sealed partial class CatalogService
         var item = await ItemRowAsync(menu!, itemId, ct);
         if (item is null)
             return Fail<bool>("catalog.not_found", "Menu item was not found.", 404);
-        if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+        var branch = await ResolveOwnBranchAsync(scope!, branchId, ct);
+        if (branch is null)
             return Fail<bool>("catalog.not_found", "Branch was not found.", 404);
 
         var row = await _db.BranchItemOverrides.FirstOrDefaultAsync(
@@ -177,10 +230,22 @@ public sealed partial class CatalogService
         // Clearing an override that does not exist is an idempotent no-op: the
         // branch already falls through to the item and product prices.
         if (row is null) return CatalogResult<bool>.Success(false);
+        var clearedPrice = row.Price;
+        var clearedAvailable = row.IsAvailable;
         _db.BranchItemOverrides.Remove(row);
         TouchMenu(menu!);
         StageAudit(scope!.Store.StoreId, "catalog.branch_override_cleared",
             "branch_item_override", row.Id, null);
+        {
+            var productName = (await ProductRowAsync(scope!, item.ProductId, ct))?.Name ?? "Food";
+            await StageActivityAsync(scope!,
+                clearedPrice is not null ? "prices" : "sold",
+                $"{productName} back to menu price at {branch.Name}",
+                clearedAvailable ? "Branch difference removed" : "Branch difference removed — sold here again",
+                Rs(clearedPrice), "Menu price", isLive: true, risk: false,
+                branchId: branchId, branchName: branch.Name,
+                targetKind: "prices", targetQuery: productName, ct);
+        }
         if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
         return CatalogResult<bool>.Success(true);
     }
@@ -290,7 +355,8 @@ public sealed partial class CatalogService
                 "catalog.validation", "Branch size price details are required.");
         if (ValidateMoney(request.Price, "price") is { } moneyError)
             return Fail<CatalogBranchVariantOverrideDto>("catalog.validation", moneyError);
-        if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+        var branch = await ResolveOwnBranchAsync(scope!, branchId, ct);
+        if (branch is null)
             return Fail<CatalogBranchVariantOverrideDto>(
                 "catalog.not_found", "Branch was not found.", 404);
         var variant = await _db.ProductVariants
@@ -331,6 +397,13 @@ public sealed partial class CatalogService
             priceChanged
                 ? $"price {FormatNullableMoney(oldPrice)} -> {FormatMoney(request.Price)}"
                 : null);
+        await StageActivityAsync(scope!, "prices",
+            $"{variant.Product.Name} ({variant.Name}) price at {branch!.Name} changed",
+            "Different size price at this branch",
+            Rs(oldPrice ?? variant.Price), Rs(request.Price), isLive: true,
+            risk: PriceRisk(oldPrice ?? variant.Price, request.Price),
+            branchId: branchId, branchName: branch.Name,
+            targetKind: "prices", targetQuery: variant.Product.Name, ct);
         try
         {
             if (await TrySaveAsync<CatalogBranchVariantOverrideDto>(ct) is { } conflict)
@@ -358,7 +431,8 @@ public sealed partial class CatalogService
         var (failure, scope) = await ResolveScopeAsync<bool>(
             CatalogPermissionNames.Manage, fresh: true, ct, branchIds: new[] { branchId });
         if (failure is not null) return failure;
-        if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+        var branch = await ResolveOwnBranchAsync(scope!, branchId, ct);
+        if (branch is null)
             return Fail<bool>("catalog.not_found", "Branch was not found.", 404);
         var variant = await _db.ProductVariants
             .Include(x => x.Product)
@@ -374,10 +448,17 @@ public sealed partial class CatalogService
         // Clearing a price that does not exist is an idempotent no-op: the
         // size already charges the one store price at this branch.
         if (row is null) return CatalogResult<bool>.Success(false);
+        var clearedVariantPrice = row.Price;
         _db.BranchVariantOverrides.Remove(row);
         await BumpMenusContainingProductsAsync(new[] { variant.ProductId }, ct);
         StageAudit(scope!.Store.StoreId, "catalog.branch_variant_price_cleared",
             "branch_variant_override", row.Id, null);
+        await StageActivityAsync(scope!, "prices",
+            $"{variant.Product.Name} ({variant.Name}) back to menu price at {branch!.Name}",
+            "Branch size difference removed",
+            Rs(clearedVariantPrice), Rs(variant.Price), isLive: true, risk: false,
+            branchId: branchId, branchName: branch.Name,
+            targetKind: "prices", targetQuery: variant.Product.Name, ct);
         if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
         return CatalogResult<bool>.Success(true);
     }
@@ -417,5 +498,5 @@ public sealed partial class CatalogService
 
     private static CatalogBranchItemOverrideDto ToOverrideDto(CatalogBranchItemOverride row) => new(
         row.Id, row.MenuItemId, row.BranchId, row.Price, row.IsAvailable,
-        row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
+        row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp, row.SoldOutUntilUtc);
 }

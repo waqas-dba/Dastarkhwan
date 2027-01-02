@@ -100,7 +100,13 @@ public sealed record CatalogPublishedItem(
     // savings surface suppresses the claim until the owner republishes
     // — a stale snapshot must not keep lying. Appended optional; the
     // default MUST stay false or the heal is defeated.
-    bool DealComponentPricesPayable = false);
+    bool DealComponentPricesPayable = false,
+    // Sold out today only (2027-01-02): the placement leg's expiry,
+    // frozen at publish; readers compose CatalogSoldOut.Effective at
+    // READ time so the food returns tomorrow morning with no
+    // republish and no job. Appended optional: older snapshots
+    // deserialize null (sold out until turned on, as before).
+    DateTime? SoldOutUntilUtc = null);
 
 /// <summary>One frozen deal component: the component product's id (the
 /// live availability check names it — a component deactivated after
@@ -166,7 +172,27 @@ public static class CatalogPublishedModifierPricing
 
 /// <summary>One frozen branch override: the branch's price leg (null = fall
 /// through) and its availability leg, kept separate (decisions 3 and 4).</summary>
-public sealed record CatalogPublishedBranchOverride(Guid BranchId, decimal? Price, bool IsAvailable);
+public sealed record CatalogPublishedBranchOverride(Guid BranchId, decimal? Price, bool IsAvailable,
+    // Branch sold out today only (2027-01-02): branch leg expiry,
+    // frozen; read-time composition like the placement leg.
+    DateTime? SoldOutUntilUtc = null);
+
+/// <summary>The ONE sold-out-today rule every read composes
+/// (2027-01-02): a leg is effectively available when it is on, or
+/// when its today-only expiry has been reached (back AT the expiry
+/// instant, tomorrow morning shop time). A leg off with no expiry
+/// stays off until staff turn it on.</summary>
+public static class CatalogSoldOut
+{
+    public static bool Effective(bool isAvailable, DateTime? soldOutUntilUtc, DateTime utcNow)
+        => isAvailable || (soldOutUntilUtc is { } until && utcNow >= until);
+
+    public static bool Effective(CatalogPublishedItem item, DateTime utcNow)
+        => Effective(item.IsAvailable, item.SoldOutUntilUtc, utcNow);
+
+    public static bool Effective(CatalogPublishedBranchOverride branchOverride, DateTime utcNow)
+        => Effective(branchOverride.IsAvailable, branchOverride.SoldOutUntilUtc, utcNow);
+}
 
 /// <summary>Snapshot (de)serialization: System.Text.Json, web defaults — the one
 /// serializer for the snapshot document, used by the publisher (Phase 5) and by

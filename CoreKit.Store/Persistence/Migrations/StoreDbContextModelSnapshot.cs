@@ -679,6 +679,9 @@ namespace CoreKit.Store.Persistence.Migrations
                     b.Property<Guid?>("CreatedBy")
                         .HasColumnType("uuid");
 
+                    b.Property<bool>("DeliveryPaused")
+                        .HasColumnType("boolean");
+
                     b.Property<bool>("DineInEnabled")
                         .HasColumnType("boolean");
 
@@ -924,6 +927,9 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.Property<Guid?>("CreatedBy")
                         .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("FormerPrimaryAtUtc")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Host")
                         .IsRequired()

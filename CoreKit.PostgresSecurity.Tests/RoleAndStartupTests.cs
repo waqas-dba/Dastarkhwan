@@ -75,7 +75,12 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
             // CAT_ProductModifierGroups + CAT_BranchModifierOverrides
             // (both child-via-parent) take catalog 14 -> 16. Q-09 branch
             // size prices: CAT_BranchVariantOverrides takes catalog 16 -> 17.
-            Assert.Equal(17, bySchema["catalog"]);
+            // Prices smart batch: CAT_BranchDifferenceBatches
+            // (tenant-direct) takes catalog 17 -> 18; menu activity:
+            // CAT_MenuActivityEvents + CAT_MenuActivitySeen (both
+            // tenant-direct, one tenant_isolation policy each) take
+            // catalog 18 -> 20.
+            Assert.Equal(20, bySchema["catalog"]);
             // D-119: ORD_OrderNotifications (tenant-direct) takes orders 6 → 7.
             // D-121: ORD_TableSessions (tenant-direct) takes orders 7 → 8.
             // D-124 (B-06): ORD_OrderNotificationReads (child-via-parent) takes orders 8 → 9.
@@ -139,7 +144,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // (eleventh schema, flags) = 80; Store customer policies add two = 82.
         // Notifications (twelfth schema): 5 scope tables + scan cursors = 88;
         // Google sign-in external logins + pending registrations = 90.
-        Assert.Equal(106L, (long)(await forced.ExecuteScalarAsync())!); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables,  +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables, +SUB_Agreements (J-09), +SUB_DefaultPlan +SUB_DefaultPlanChanges (DP),  +SUB_CommissionDisclosures (CT-03), +NOT_PlatformNotificationReads (platform read state)
+        Assert.Equal(109L, (long)(await forced.ExecuteScalarAsync())!); // +2 Google sign-in, +SUB_CommissionRates (BILL-03), +4 BILL-04 commission tables,  +SUB_CommissionAdjustments (BILL-05), +5 BILL-06 commission tables, +SUB_Agreements (J-09), +SUB_DefaultPlan +SUB_DefaultPlanChanges (DP),  +SUB_CommissionDisclosures (CT-03), +NOT_PlatformNotificationReads (platform read state), +CAT_BranchDifferenceBatches (Prices smart batch idempotency), +CAT_MenuActivityEvents +CAT_MenuActivitySeen (menu activity)
     }
 
     [Fact]
@@ -246,7 +251,7 @@ public sealed class RoleAndStartupTests : PgSecurityTestBase
         // startup validators, platform posture, CanConnect + zero pending
         // migrations for EACH of the twelve contexts, the TOTP/MFA gates,
         // the RLS activation probe (runtime role not superuser/BYPASSRLS;
-        // 106 policied tables ENABLE+FORCE+policy with GUC-bound legs and
+        // 109 policied tables ENABLE+FORCE+policy with GUC-bound legs and
         // full command coverage; named unpolicied-by-design exclusions;
         // branch legs), and finally feature-flag registry synchronization
         // under system scope. Any shortfall throws and fails this fact.

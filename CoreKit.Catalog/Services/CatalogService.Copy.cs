@@ -164,6 +164,7 @@ public sealed partial class CatalogService
                 Id = Guid.NewGuid(), MenuId = placement.MenuId, SectionId = placement.SectionId,
                 ProductId = copy.Id, DisplayOrder = placement.DisplayOrder, IsAvailable = placement.IsAvailable,
                 Price = placement.Price, Description = placement.Description,
+                SoldOutUntilUtc = placement.SoldOutUntilUtc,
                 DineIn = placement.DineIn, Takeaway = placement.Takeaway,
                 WhatsAppOrdering = placement.WhatsAppOrdering, Delivery = placement.Delivery,
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId
@@ -174,6 +175,7 @@ public sealed partial class CatalogService
                 {
                     Id = Guid.NewGuid(), MenuItemId = itemCopy.Id, BranchId = branchOverride.BranchId,
                     Price = branchOverride.Price, IsAvailable = branchOverride.IsAvailable,
+                    SoldOutUntilUtc = branchOverride.SoldOutUntilUtc,
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 });
             // A new placement changes what the menu's next publish produces.
@@ -181,6 +183,11 @@ public sealed partial class CatalogService
         }
         StageAudit(scope.Store.StoreId, "catalog.product_copied", "product", copy.Id,
             $"copied from {source.Id:N}");
+        await StageActivityAsync(scope, "menu",
+            copy.IsDeal ? $"Deal added: {copy.Name}" : $"Food added: {copy.Name}",
+            $"Copied from {source.Name}", null, Rs(copy.BasePrice), isLive: false,
+            risk: copy.BasePrice is 0m, branchId: null, branchName: null,
+            targetKind: "foods", targetQuery: copy.Name, ct);
         if (await TrySaveAsync<CatalogProductDetailDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Catalog product {ProductId} copied to {CopyId} in store {StoreId}.",
             source.Id, copy.Id, scope.Store.StoreId);
@@ -258,6 +265,7 @@ public sealed partial class CatalogService
                 SectionId = mapped,
                 ProductId = item.ProductId, DisplayOrder = item.DisplayOrder,
                 Price = item.Price, Description = item.Description, IsAvailable = item.IsAvailable,
+                SoldOutUntilUtc = item.SoldOutUntilUtc,
                 DineIn = item.DineIn, Takeaway = item.Takeaway,
                 WhatsAppOrdering = item.WhatsAppOrdering, Delivery = item.Delivery,
                 CreatedAtUtc = UtcNow, CreatedBy = ActorId
@@ -269,6 +277,7 @@ public sealed partial class CatalogService
                 {
                     Id = Guid.NewGuid(), MenuItemId = itemCopy.Id, BranchId = branchOverride.BranchId,
                     Price = branchOverride.Price, IsAvailable = branchOverride.IsAvailable,
+                    SoldOutUntilUtc = branchOverride.SoldOutUntilUtc,
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 });
         }
@@ -283,6 +292,12 @@ public sealed partial class CatalogService
             });
         StageAudit(scope.Store.StoreId, "catalog.menu_copied", "menu", copy.Id,
             $"copied from {source.Id:N}");
+        await StageActivityAsync(scope, "menu",
+            $"Menu copied: {copy.Name}", $"Copied from {source.Name}",
+            null, null, isLive: false, risk: items.Count >= LargeBulkRiskCount,
+            branchId: null, branchName: null,
+            targetKind: "menu", targetQuery: copy.Name, ct,
+            batchCount: Math.Max(1, items.Count));
         if (await TrySaveAsync<CatalogMenuDetailDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Catalog menu {MenuId} copied to {CopyId} in store {StoreId}.",
             source.Id, copy.Id, scope.Store.StoreId);
@@ -426,6 +441,11 @@ public sealed partial class CatalogService
         // same) — after permanent deletion this row is the record of
         // WHAT was removed, not only which id.
         StageAudit(scope.Store.StoreId, "catalog.product_deleted", "product", row.Id, row.Name);
+        await StageActivityAsync(scope, "menu",
+            row.IsDeal ? $"Deal deleted: {row.Name}" : $"Food deleted: {row.Name}",
+            "Deleted for good", Rs(row.BasePrice), "Deleted",
+            isLive: true, risk: true, branchId: null, branchName: null,
+            targetKind: "foods", targetQuery: row.Name, ct, isDeleted: true);
         if (await TrySaveAsync<bool>(ct) is { } conflict)
         {
             // A simultaneous duplicate delete loses the concurrency

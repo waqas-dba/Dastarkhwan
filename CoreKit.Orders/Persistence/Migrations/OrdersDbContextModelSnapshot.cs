@@ -886,6 +886,19 @@ namespace CoreKit.Orders.Persistence.Migrations
                     b.Property<DateTime?>("ExpiresAtUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("LastMovedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LastMovedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("LastMovedFromTableId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("LastMovedFromTableName")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
                     b.Property<DateTime>("OpenedAtUtc")
                         .HasColumnType("timestamp with time zone");
 

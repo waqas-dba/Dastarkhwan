@@ -48,7 +48,10 @@ public sealed class CatalogDbContext : DbContext
     public DbSet<CatalogPublishedMenu> PublishedMenus => Set<CatalogPublishedMenu>();
     public DbSet<CatalogImportSession> ImportSessions => Set<CatalogImportSession>();
     public DbSet<CatalogImportRow> ImportRows => Set<CatalogImportRow>();
+    public DbSet<CatalogBranchDifferenceBatch> BranchDifferenceBatches => Set<CatalogBranchDifferenceBatch>();
     public DbSet<CatalogAuditLog> AuditLogs => Set<CatalogAuditLog>();
+    public DbSet<CatalogMenuActivityEvent> MenuActivityEvents => Set<CatalogMenuActivityEvent>();
+    public DbSet<CatalogMenuActivitySeen> MenuActivitySeen => Set<CatalogMenuActivitySeen>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -373,6 +376,53 @@ public sealed class CatalogDbContext : DbContext
             e.Property(x => x.AppendPartKey).HasMaxLength(64);
             e.HasIndex(x => new { x.SessionId, x.SheetName, x.RowNumber });
             e.HasIndex(x => new { x.SessionId, x.AppendPartKey });
+        });
+        b.Entity<CatalogBranchDifferenceBatch>(e =>
+        {
+            // Prices smart batch idempotency record (2027-01-02):
+            // tenant-owned, fail-closed filter like every tenant
+            // aggregate. (TenantId, IdempotencyKey) unique is the race
+            // backstop behind the service's advisory-locked check.
+            e.HasQueryFilter(x => x.TenantId == CurrentTenantId);
+            e.ToTable("CAT_BranchDifferenceBatches"); e.HasKey(x => x.Id);
+            e.Property(x => x.IdempotencyKey).HasMaxLength(120).IsRequired();
+            e.Property(x => x.RequestFingerprint).HasMaxLength(64).IsRequired();
+            e.Property(x => x.ResultJson).HasColumnType("jsonb").IsRequired();
+            e.HasIndex(x => new { x.TenantId, x.IdempotencyKey }).IsUnique();
+            e.HasIndex(x => new { x.TenantId, x.StoreId });
+        });
+        b.Entity<CatalogMenuActivityEvent>(e =>
+        {
+            // Structured menu activity (2027-01-02): tenant-owned,
+            // fail-closed filter; branch scope is enforced in the
+            // service read (BranchId null = shared change).
+            e.HasQueryFilter(x => CurrentTenantId != null && x.TenantId == CurrentTenantId);
+            e.ToTable("CAT_MenuActivityEvents");
+            // Seq is the identity PK (monotonic cursor); Id stays the
+            // public identity under a unique index. Identity-PK is
+            // also the one shape every provider generates.
+            e.HasKey(x => x.Seq);
+            e.HasIndex(x => x.Id).IsUnique();
+            e.Property(x => x.ActorName).HasMaxLength(160).IsRequired();
+            e.Property(x => x.ActorRole).HasMaxLength(80).IsRequired();
+            e.Property(x => x.BranchName).HasMaxLength(160);
+            e.Property(x => x.Category).HasMaxLength(16).IsRequired();
+            e.Property(x => x.Title).HasMaxLength(300).IsRequired();
+            e.Property(x => x.Detail).HasMaxLength(500);
+            e.Property(x => x.OldValue).HasMaxLength(120);
+            e.Property(x => x.NewValue).HasMaxLength(120);
+            e.Property(x => x.TargetKind).HasMaxLength(16).IsRequired();
+            e.Property(x => x.TargetQuery).HasMaxLength(160);
+            e.Property(x => x.Seq).ValueGeneratedOnAdd();
+            e.HasIndex(x => new { x.TenantId, x.Seq });
+            e.HasIndex(x => new { x.TenantId, x.OccurredAtUtc });
+            e.HasIndex(x => new { x.TenantId, x.BranchId, x.OccurredAtUtc });
+        });
+        b.Entity<CatalogMenuActivitySeen>(e =>
+        {
+            e.HasQueryFilter(x => CurrentTenantId != null && x.TenantId == CurrentTenantId);
+            e.ToTable("CAT_MenuActivitySeen"); e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.TenantId, x.UserId }).IsUnique();
         });
         b.Entity<CatalogAuditLog>(e =>
         {

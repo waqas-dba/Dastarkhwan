@@ -6,9 +6,11 @@ using Xunit;
 namespace Dastarkhwan.WebHttp.Tests;
 
 /// <summary>
-/// D-144 link previews: shared store/branch/table links carry Open Graph +
-/// Twitter tags for WhatsApp/Facebook/X crawlers (which run no JS), while
-/// API calls on the same paths keep receiving JSON untouched.
+/// D-144 link previews + clean-address serving (2027-01-02): shared
+/// shop/table links carry Open Graph + Twitter tags for
+/// WhatsApp/Facebook/X crawlers (which run no JS) at the clean
+/// /{slug} address, old /s/{slug}/… and branch page links 301 to the
+/// tenant address, while API calls keep receiving JSON untouched.
 /// </summary>
 [Collection(WebHttpCollection.Name)]
 public sealed class SharePreviewTests
@@ -37,7 +39,7 @@ public sealed class SharePreviewTests
     public async Task WhatsApp_crawler_gets_store_preview_tags()
     {
         var (status, contentType, body) = await GetAsync(
-            $"/s/{WebHttpSeed.PublicSlug}", userAgent: "WhatsApp/2.23.20.0 A");
+            $"/{WebHttpSeed.PublicSlug}", userAgent: "WhatsApp/2.23.20.0 A");
 
         Assert.Equal(HttpStatusCode.OK, status);
         Assert.Equal("text/html", contentType);
@@ -48,7 +50,8 @@ public sealed class SharePreviewTests
         Assert.Contains("property=\"og:image\" content=\"http://localhost:", body);
         Assert.Contains("/og-default.png\"", body);
         Assert.Contains($"property=\"og:url\" content=\"http://localhost:", body);
-        Assert.Contains($"/s/{WebHttpSeed.PublicSlug}\"", body);
+        Assert.Contains($"/{WebHttpSeed.PublicSlug}\"", body);
+        Assert.DoesNotContain($"/s/{WebHttpSeed.PublicSlug}", body);
         Assert.Contains("property=\"og:type\" content=\"website\"", body);
         Assert.Contains("name=\"twitter:card\" content=\"summary_large_image\"", body);
         Assert.Contains("name=\"twitter:image\"", body);
@@ -58,8 +61,21 @@ public sealed class SharePreviewTests
     public async Task Browser_navigation_gets_preview_html_but_api_call_gets_json()
     {
         var (_, browserType, _) = await GetAsync(
-            $"/s/{WebHttpSeed.PublicSlug}", accept: "text/html,application/xhtml+xml");
+            $"/{WebHttpSeed.PublicSlug}", accept: "text/html,application/xhtml+xml");
         Assert.Equal("text/html", browserType);
+
+        // Old /s/{slug}/… page link: 301 to the same clean page, query kept.
+        using var noRedirect = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            BaseAddress = _fx.Host.Client.BaseAddress
+        };
+        using var oldNav = new HttpRequestMessage(HttpMethod.Get,
+            $"/s/{WebHttpSeed.PublicSlug}/checkout?from=share");
+        oldNav.Headers.Accept.ParseAdd("text/html,application/xhtml+xml");
+        using var oldResponse = await noRedirect.SendAsync(oldNav);
+        Assert.Equal(HttpStatusCode.MovedPermanently, oldResponse.StatusCode);
+        Assert.Equal($"/{WebHttpSeed.PublicSlug}/checkout?from=share",
+            oldResponse.Headers.Location?.OriginalString);
 
         // The SPA's fetch shape: X-Requested-With, no HTML Accept.
         var (apiStatus, apiType, apiBody) = await GetAsync(
@@ -74,11 +90,11 @@ public sealed class SharePreviewTests
     }
 
     [Fact]
-    public async Task Branch_api_path_navigation_redirects_to_the_spa_branch_route_and_api_is_gone()
+    public async Task Branch_link_navigation_redirects_to_the_tenant_address_and_api_is_gone()
     {
-        // D-146B: printed branch QRs (and shared links) land on
-        // /s/{slug}/branches/{code} — the JSON API path. A navigation must
-        // reach the storefront branch page; an API client keeps its JSON.
+        // No branch links (2027-01-02): printed branch QRs (and shared
+        // links) land on /s/{slug}/branches/{code} — a navigation 301s
+        // to the ONE tenant address for branch choice inside.
         using var noRedirect = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
             BaseAddress = _fx.Host.Client.BaseAddress
@@ -87,8 +103,8 @@ public sealed class SharePreviewTests
             $"/s/{WebHttpSeed.PublicSlug}/branches/main");
         nav.Headers.Accept.ParseAdd("text/html,application/xhtml+xml");
         using var navResponse = await noRedirect.SendAsync(nav);
-        Assert.Equal(HttpStatusCode.Found, navResponse.StatusCode);
-        Assert.Equal($"/s/{WebHttpSeed.PublicSlug}/b/main",
+        Assert.Equal(HttpStatusCode.MovedPermanently, navResponse.StatusCode);
+        Assert.Equal($"/{WebHttpSeed.PublicSlug}",
             navResponse.Headers.Location?.OriginalString);
 
         // Q-17 (L12-09): the single-branch JSON endpoint was removed
@@ -105,7 +121,7 @@ public sealed class SharePreviewTests
         foreach (var slug in new[] { WebHttpSeed.UnknownSlug, WebHttpSeed.DraftSlug })
         {
             var (status, contentType, body) = await GetAsync(
-                $"/s/{slug}", userAgent: "facebookexternalhit/1.1");
+                $"/{slug}", userAgent: "facebookexternalhit/1.1");
             Assert.Equal(HttpStatusCode.OK, status);
             Assert.Equal("text/html", contentType);
             Assert.Contains("Dastarkhwan — online ordering for restaurants", body);
@@ -132,7 +148,7 @@ public sealed class SharePreviewTests
         foreach (var page in new[] { "privacy", "ordering-terms" })
         {
             var (status, contentType, body) = await GetAsync(
-                $"/s/{WebHttpSeed.PublicSlug}/{page}", userAgent: "WhatsApp/2.23.20.0 A");
+                $"/{WebHttpSeed.PublicSlug}/{page}", userAgent: "WhatsApp/2.23.20.0 A");
             Assert.Equal(HttpStatusCode.OK, status);
             Assert.Equal("text/html", contentType);
             Assert.Contains("Dastarkhwan — online ordering for restaurants", body);
@@ -149,16 +165,16 @@ public sealed class SharePreviewTests
             "/media/files/logo.png", "/media/files/cover.jpg",
             null, null, null, true, []);
         var tags = SharePreviewTagBuilder.ForStore(
-            profile, null, "https://dastarkhwan.example", "/s/pizza-hut");
+            profile, null, "https://dastarkhwan.example", "/pizza-hut");
         Assert.Equal("Pizza Hut — order online", tags.Title);
         Assert.Equal("Hot and fresh.", tags.Description);
         Assert.Equal("https://dastarkhwan.example/media/files/cover.jpg", tags.ImageUrl);
-        Assert.Equal("https://dastarkhwan.example/s/pizza-hut", tags.PageUrl);
+        Assert.Equal("https://dastarkhwan.example/pizza-hut", tags.PageUrl);
 
         var logoOnly = profile with { CoverUrl = null };
         Assert.Equal(
             "https://dastarkhwan.example/media/files/logo.png",
-            SharePreviewTagBuilder.ForStore(logoOnly, null, "https://dastarkhwan.example", "/s/pizza-hut").ImageUrl);
+            SharePreviewTagBuilder.ForStore(logoOnly, null, "https://dastarkhwan.example", "/pizza-hut").ImageUrl);
     }
 
     [Fact]
@@ -174,7 +190,7 @@ public sealed class SharePreviewTests
             "pizza-hut", "Pizza Hut", null, null, null, null, null,
             null, null, null, true, [branch]);
         var tags = SharePreviewTagBuilder.ForStore(
-            profile, branch, "https://dastarkhwan.example", "/s/pizza-hut/b/city");
+            profile, branch, "https://dastarkhwan.example", "/pizza-hut");
         Assert.Equal("Pizza Hut (City Branch) — order online", tags.Title);
         Assert.Equal("See the menu and order from Pizza Hut in Muzaffarabad.", tags.Description);
         Assert.Equal("https://dastarkhwan.example/og-default.png", tags.ImageUrl);
@@ -194,15 +210,15 @@ public sealed class SharePreviewTests
             "+923009999999", null, null, true, [branch]);
         // Reached via an old alias slug: canonical + og:url name the current slug.
         var tags = SharePreviewTagBuilder.ForStore(
-            profile, null, "https://dastarkhwan.example", "/s/old-pizza-name");
-        Assert.Equal("https://dastarkhwan.example/s/pizza-hut", tags.PageUrl);
+            profile, null, "https://dastarkhwan.example", "/old-pizza-name");
+        Assert.Equal("https://dastarkhwan.example/pizza-hut", tags.PageUrl);
         Assert.NotNull(tags.JsonLd);
         Assert.Contains("\"@type\":\"Restaurant\"", tags.JsonLd);
         Assert.Contains("\"addressLocality\":\"Muzaffarabad\"", tags.JsonLd);
         Assert.Contains("\"telephone\":\"+923001234567\"", tags.JsonLd);
         Assert.DoesNotContain("</script>", tags.JsonLd);
         var block = SharePreviewTagBuilder.RenderMetaBlock(tags);
-        Assert.Contains("<link rel=\"canonical\" href=\"https://dastarkhwan.example/s/pizza-hut\" />", block);
+        Assert.Contains("<link rel=\"canonical\" href=\"https://dastarkhwan.example/pizza-hut\" />", block);
         Assert.Contains("application/ld+json", block);
         // Brand/table previews stay generic: no structured data.
         Assert.Null(SharePreviewTagBuilder.Brand("https://x.example", "/").JsonLd);
@@ -223,7 +239,7 @@ public sealed class SharePreviewTests
             FacebookUrl: "https://www.facebook.com/pizzahut",
             ShowCover: false);
         var tags = SharePreviewTagBuilder.ForStore(
-            profile, null, "https://dastarkhwan.example", "/s/pizza-hut");
+            profile, null, "https://dastarkhwan.example", "/pizza-hut");
         // Favicon is the logo, absolute; the hidden cover is not the
         // share image either.
         Assert.Equal("https://dastarkhwan.example/media/files/logo.png", tags.FaviconUrl);
@@ -243,7 +259,7 @@ public sealed class SharePreviewTests
 
         // No logo: no shop favicon claim; brand/table stay generic.
         var noLogo = SharePreviewTagBuilder.ForStore(
-            profile with { LogoUrl = null }, null, "https://dastarkhwan.example", "/s/pizza-hut");
+            profile with { LogoUrl = null }, null, "https://dastarkhwan.example", "/pizza-hut");
         Assert.Null(noLogo.FaviconUrl);
         Assert.Null(SharePreviewTagBuilder.Brand("https://x.example", "/").FaviconUrl);
         Assert.Null(SharePreviewTagBuilder.Table("https://x.example", "/t/abc").FaviconUrl);
@@ -257,7 +273,7 @@ public sealed class SharePreviewTests
                     "<meta property=\"og:title\" content=\"old\" />" +
                     "</head><body><div id=\"root\"></div></body></html>";
         var tags = new SharePreviewTags(
-            "Pizza \"Hut\" <b>", "Desc & more", "https://x.example/i.png", "https://x.example/s/p");
+            "Pizza \"Hut\" <b>", "Desc & more", "https://x.example/i.png", "https://x.example/p");
         var html = SharePreviewTagBuilder.InjectIntoShell(shell, tags);
 
         Assert.Contains("<title>Pizza &quot;Hut&quot; &lt;b&gt;</title>", html);
@@ -283,12 +299,12 @@ public sealed class SharePreviewPolicyBuilderTests
             profile, CustomerPolicyKind.PrivacyPolicy, "https://dastarkhwan.example");
         Assert.Equal("Privacy Policy — Pizza Hut", privacy.Title);
         Assert.Equal("Read the Privacy Policy for Pizza Hut.", privacy.Description);
-        Assert.Equal("https://dastarkhwan.example/s/pizza-hut/privacy", privacy.PageUrl);
+        Assert.Equal("https://dastarkhwan.example/pizza-hut/privacy", privacy.PageUrl);
         Assert.Null(privacy.JsonLd);
 
         var terms = SharePreviewTagBuilder.ForPolicy(
             profile, CustomerPolicyKind.OrderingTerms, "https://dastarkhwan.example");
         Assert.Equal("Ordering Terms — Pizza Hut", terms.Title);
-        Assert.Equal("https://dastarkhwan.example/s/pizza-hut/ordering-terms", terms.PageUrl);
+        Assert.Equal("https://dastarkhwan.example/pizza-hut/ordering-terms", terms.PageUrl);
     }
 }

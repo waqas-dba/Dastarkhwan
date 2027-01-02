@@ -47,5 +47,14 @@ public sealed partial class CatalogService : ITenantDataPurge
             .Where(x => variantIds.Contains(x.VariantId)).ExecuteDeleteAsync(ct);
         await _db.Products.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
         await _db.ImportSessions.IgnoreQueryFilters().Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        // Prices smart batch idempotency records carry result state
+        // (branch prices) — they purge with the tenant, unlike audit.
+        await _db.BranchDifferenceBatches.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        // Menu activity + seen state carry staff/branch names — purge.
+        await _db.MenuActivityEvents.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
+        await _db.MenuActivitySeen.IgnoreQueryFilters()
+            .Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(ct);
     }
 }

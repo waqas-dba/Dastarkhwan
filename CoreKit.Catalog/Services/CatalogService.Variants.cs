@@ -154,6 +154,14 @@ public sealed partial class CatalogService
             priceChanged ? "catalog.variant_price_changed" : "catalog.variant_updated",
             "variant", row.Id,
             priceChanged ? $"price {FormatMoney(oldVariantPrice)} -> {FormatMoney(request.Price)}" : null);
+        if (priceChanged)
+            await StageActivityAsync(scope!, "prices",
+                $"{product!.Name} ({row.Name}) size price changed",
+                "Shared menu size price changed",
+                Rs(oldVariantPrice), Rs(request.Price), isLive: false,
+                risk: PriceRisk(oldVariantPrice, request.Price),
+                branchId: null, branchName: null,
+                targetKind: "foods", targetQuery: product.Name, ct);
         try
         {
             if (await TrySaveAsync<CatalogProductVariantDto>(ct) is { } conflict) return conflict;
@@ -469,6 +477,14 @@ public sealed partial class CatalogService
             priceChanged ? "catalog.modifier_price_changed" : "catalog.modifier_updated",
             "modifier", row.Id,
             priceChanged ? $"price delta {FormatMoney(oldDelta)} -> {FormatMoney(request.PriceDelta)}" : null);
+        if (priceChanged)
+            await StageActivityAsync(scope, "prices",
+                $"{row.Name} extra price changed",
+                $"Extra choices: {group.Name}",
+                Rs(oldDelta), Rs(request.PriceDelta), isLive: false,
+                risk: PriceRisk(oldDelta, request.PriceDelta),
+                branchId: null, branchName: null,
+                targetKind: "foods", targetQuery: row.Name, ct);
         try
         {
             if (await TrySaveAsync<CatalogModifierDto>(ct) is { } conflict) return conflict;

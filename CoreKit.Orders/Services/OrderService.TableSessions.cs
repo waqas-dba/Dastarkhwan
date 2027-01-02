@@ -97,7 +97,9 @@ public sealed partial class OrderService
         s.ExpiresAtUtc, s.WaiterAssignedAtUtc, s.WaiterAssignedByUserId,
         // Snapshot-first (2026-12-16); the live name only fills
         // pre-snapshot sessions.
-        s.TableNameSnapshot ?? liveTableName);
+        s.TableNameSnapshot ?? liveTableName,
+        s.LastMovedFromTableId, s.LastMovedFromTableName,
+        s.LastMovedAtUtc, s.LastMovedByUserId);
 
     /// <summary>One session DTO with the legacy live-name fallback.</summary>
     private async Task<TableSessionDto> SessionDtoAsync(TableSession s, CancellationToken ct)
@@ -1195,6 +1197,92 @@ public sealed partial class OrderService
         session.UpdatedAtUtc = UtcNow;
         session.ConcurrencyStamp = Guid.NewGuid();
         return await SaveSessionAsync(session, ct);
+    }
+
+    // -----------------------------------------------------------------------
+    // Move bill to another table (2027-01-02)
+    // -----------------------------------------------------------------------
+
+    /// <summary>Moves the whole sitting — bill, guest screen, future
+    /// rounds — to a free table in the same branch. Only the session
+    /// row moves: orders already on the bill keep their as-sold table
+    /// snapshot and are never re-fired to the kitchen. The new
+    /// table's QR then resolves this session and the old table reads
+    /// free (guest resolution is by table). Same guard shape as
+    /// request-bill/close (orders.update fresh, branch-scoped,
+    /// tenant-active, lazy expiry first, serialized transition).</summary>
+    public async Task<OrdersResult<TableSessionDto>> MoveTableSessionAsync(
+        Guid sessionId, MoveTableSessionRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (await GuardAsync<TableSessionDto>(OrdersPermissionNames.Update, fresh: true, ct) is { } guard)
+            return guard;
+        var session = await LoadSessionAsync(sessionId, tracking: true, ct);
+        if (session is null)
+            return Fail<TableSessionDto>(NotFoundCode, SessionNotFoundMessage, 404);
+        if (await GuardBranchAsync<TableSessionDto>(session.BranchId, OrdersPermissionNames.Update, fresh: true, ct) is { } branchGuard)
+            return branchGuard;
+        if (await GuardTenantActiveAsync<TableSessionDto>(session.TenantId, ct) is { } suspended) return suspended;
+        session = await ExpireSessionIfPastAsync(session, ct);
+        if (session.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
+            return Fail<TableSessionDto>("orders.invalid_transition",
+                "Only an open or bill-requested session can move to another table.", 409);
+        // Already there: idempotent success, no audit churn.
+        if (request.TargetTableId == session.TableId)
+            return OrdersResult<TableSessionDto>.Success(await SessionDtoAsync(session, ct));
+        // The target must be an ACTIVE table of THIS branch (the
+        // open-session leg): foreign, missing and deactivated all
+        // answer the same plain not-found; an unwired resolver fails
+        // closed.
+        var targetName = _tableNames is null
+            ? null
+            : await _tableNames.GetActiveTableNameAsync(
+                session.TenantId, session.BranchId, request.TargetTableId, ct);
+        if (targetName is null)
+            return Fail<TableSessionDto>(NotFoundCode, "The table was not found.", 404);
+        // A forgotten sitting on the target table must not block the
+        // move forever (the open-session lazy-expiry touch).
+        await ExpireLiveSessionsAsync(ct, request.TargetTableId);
+        try
+        {
+            return await TransitionSessionAsync(sessionId, async fresh =>
+            {
+                if (request.ExpectedConcurrencyStamp is { } expected && expected != fresh.ConcurrencyStamp)
+                    return Fail<TableSessionDto>("orders.concurrency_conflict",
+                        "The session was changed by someone else; reload and retry.", 409);
+                if (fresh.Status is not (TableSessionStatus.Open or TableSessionStatus.BillRequested))
+                    return Fail<TableSessionDto>("orders.invalid_transition",
+                        "Only an open or bill-requested session can move to another table.", 409);
+                if (fresh.TableId == request.TargetTableId) return null;
+                // Occupied target: another live sitting already holds
+                // it. Checked inside the serialized transaction; the
+                // partial unique live-session index is the race
+                // backstop (mapped below).
+                var occupied = await _db.TableSessions.AsNoTracking().AnyAsync(
+                    x => x.TenantId == fresh.TenantId && x.BranchId == fresh.BranchId
+                        && x.TableId == request.TargetTableId && x.Id != fresh.Id
+                        && (x.Status == TableSessionStatus.Open
+                            || x.Status == TableSessionStatus.BillRequested), ct);
+                if (occupied)
+                    return Fail<TableSessionDto>("orders.table_occupied",
+                        "That table already has guests. Pick a free table.", 409);
+                fresh.LastMovedFromTableId = fresh.TableId;
+                fresh.LastMovedFromTableName = fresh.TableNameSnapshot;
+                fresh.LastMovedAtUtc = UtcNow;
+                fresh.LastMovedByUserId = ActorId;
+                fresh.TableId = request.TargetTableId;
+                fresh.TableNameSnapshot = targetName;
+                return null;
+            }, ct);
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            // A sitting opened/moved onto the target in the same
+            // instant: the unique live-session index arbitrated.
+            _db.ChangeTracker.Clear();
+            return Fail<TableSessionDto>("orders.table_occupied",
+                "That table already has guests. Pick a free table.", 409);
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -1,4 +1,6 @@
+using CoreKit.Delivery.Contracts;
 using CoreKit.Identity.Contracts;
+using CoreKit.Store.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Orders.Domain;
 using Microsoft.EntityFrameworkCore;
@@ -515,5 +517,167 @@ public sealed partial class OrderService
         public decimal RefundsRecordedAmount;
         public int DeliveriesAssigned;
         public int SessionsServed;
+    }
+
+    /// <summary>Today live summary (2027-01-02): see
+    /// TodayLiveSummaryDto for the exact definitions. Same money
+    /// gate as hourly income; a supplied branchId must be one the
+    /// caller is assigned to (403 otherwise — never silently
+    /// narrowed), omitted means every assigned branch. All money
+    /// legs aggregate in the database; the only in-memory step is
+    /// the waiting-age mean over waiting timestamps and the
+    /// delivery-job fold over live delivery orders in scope.</summary>
+    public async Task<OrdersResult<TodayLiveSummaryDto>> GetTodayLiveSummaryAsync(
+        Guid? branchId = null, CancellationToken ct = default)
+    {
+        if (await GuardAsync<TodayLiveSummaryDto>(OrdersPermissionNames.View, fresh: false, ct) is { } guard)
+            return guard;
+        if (!await HasCustomersReportsAccessAsync(fresh: false, tenantOnly: false, ct))
+            return Fail<TodayLiveSummaryDto>(ForbiddenCode, ForbiddenMessage, 403);
+        if (CurrentTenantId is not { } tenantId)
+            return Fail<TodayLiveSummaryDto>("tenant.required", "A resolved tenant is required.", 400);
+
+        var authorized = await AuthorizedBranchesAsync(OrdersPermissionNames.View, ct);
+        if (branchId is { } supplied)
+        {
+            if (authorized is not null && !authorized.Contains(supplied))
+                return Fail<TodayLiveSummaryDto>(ForbiddenCode, ForbiddenMessage, 403);
+            if (await _branches.GetBranchAsync(tenantId, supplied, ct) is null)
+                return Fail<TodayLiveSummaryDto>(NotFoundCode, "The branch was not found.", 404);
+        }
+
+        var (zone, zoneId) = ReportingTimeZone();
+        var now = UtcNow;
+        var today = DateOnly.FromDateTime(zone is null
+            ? now.AddHours(5)
+            : TimeZoneInfo.ConvertTimeFromUtc(now, zone));
+        DateTime LocalMidnightUtc(DateOnly localDay)
+        {
+            var local = DateTime.SpecifyKind(localDay.ToDateTime(TimeOnly.MinValue), DateTimeKind.Unspecified);
+            if (zone is null) return DateTime.SpecifyKind(local.AddHours(-5), DateTimeKind.Utc);
+            try { return TimeZoneInfo.ConvertTimeToUtc(local, zone); }
+            catch (ArgumentException)
+            {
+                var offset = zone.GetUtcOffset(local.AddHours(12));
+                return DateTime.SpecifyKind(local - offset, DateTimeKind.Utc);
+            }
+        }
+        var fromUtc = LocalMidnightUtc(today);
+        var toUtc = LocalMidnightUtc(today.AddDays(1));
+
+        IQueryable<Order> Scope(IQueryable<Order> q)
+        {
+            if (branchId is { } bid) q = q.Where(x => x.BranchId == bid);
+            else if (authorized is not null) q = q.Where(x => authorized.Contains(x.BranchId));
+            return q;
+        }
+
+        var todayOrders = Scope(_db.Orders.AsNoTracking()
+            .Where(x => x.CreatedAtUtc >= fromUtc && x.CreatedAtUtc < toUtc));
+
+        var waiting = todayOrders.Where(x => x.OrderStatus == OrderStatus.PendingConfirmation);
+        var waitingValue = await waiting.SumAsync(x => (decimal?)x.Total, ct) ?? 0m;
+        var waitingSince = await waiting.Select(x => x.CreatedAtUtc).ToListAsync(ct);
+        var averageWait = waitingSince.Count == 0
+            ? 0d
+            : Math.Round(waitingSince.Average(t => Math.Max(0d, (now - t).TotalMinutes)), 1);
+
+        var activeValue = await todayOrders
+            .Where(x => x.OrderStatus == OrderStatus.Confirmed
+                || x.OrderStatus == OrderStatus.Preparing
+                || x.OrderStatus == OrderStatus.Ready)
+            .SumAsync(x => (decimal?)x.Total, ct) ?? 0m;
+
+        var cod = todayOrders.Where(x => x.OrderType == OrderType.Delivery
+            && x.OrderStatus != OrderStatus.Cancelled
+            && x.OrderStatus != OrderStatus.Rejected
+            && x.Total - (x.AmountPaid - x.AmountRefunded) > 0);
+        var codCount = await cod.CountAsync(ct);
+        var oldestCod = await cod.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
+            .Select(x => new { x.Id, x.CreatedAtUtc }).FirstOrDefaultAsync(ct);
+
+        // Cash/bank collected today: payment rows by the day the
+        // money moved, branch-scoped through the parent order.
+        var payments = _db.OrderPayments.AsNoTracking()
+            .Where(p => p.CreatedAtUtc >= fromUtc && p.CreatedAtUtc < toUtc
+                && (p.Status == PaymentStatus.Paid || p.Status == PaymentStatus.Refunded))
+            .Join(Scope(_db.Orders.AsNoTracking()), p => p.OrderId, o => o.Id,
+                (p, o) => new { p.Method, p.Status, p.Amount });
+        var paymentSums = await payments
+            .GroupBy(p => new { p.Method, p.Status })
+            .Select(g => new { g.Key.Method, g.Key.Status, Sum = g.Sum(p => p.Amount) })
+            .ToListAsync(ct);
+        decimal Collected(OrderPaymentMethod method) => paymentSums
+            .Where(x => x.Method == method)
+            .Sum(x => x.Status == PaymentStatus.Paid ? x.Sum : -x.Sum);
+
+        // Entitlement legs: the plan fact is tenant-level, so one
+        // in-scope branch's verdict speaks for the scope. No branch
+        // in scope (or no verdict) fails closed to zero counts.
+        var scopeBranchId = branchId
+            ?? authorized?.FirstOrDefault()
+            ?? (await _branches.GetMainBranchAsync(tenantId, ct))?.BranchId;
+        async Task<bool> ChannelEntitledAsync(BranchChannel channel)
+        {
+            if (scopeBranchId is not { } bid || bid == Guid.Empty) return false;
+            var verdict = await _availability.GetBranchChannelEligibilityAsync(
+                tenantId, bid, channel, now, ct);
+            return verdict?.IsEntitled ?? false;
+        }
+
+        var deliveryToSend = 0;
+        var deliveryOnWay = 0;
+        int? deliveryOldestMinutes = null;
+        if (_delivery is not null && await ChannelEntitledAsync(BranchChannel.Delivery))
+        {
+            var liveDeliveryIds = await Scope(_db.Orders.AsNoTracking())
+                .Where(x => x.OrderType == OrderType.Delivery
+                    && (x.OrderStatus == OrderStatus.Confirmed
+                        || x.OrderStatus == OrderStatus.Preparing
+                        || x.OrderStatus == OrderStatus.Ready))
+                .Select(x => x.Id).ToListAsync(ct);
+            if (liveDeliveryIds.Count > 0)
+            {
+                var jobs = await _delivery.GetJobsAsync(tenantId, liveDeliveryIds, ct);
+                var live = jobs.Values.Where(j => !j.IsVoid).ToArray();
+                deliveryToSend = live.Count(j => j.Status == DeliveryStatus.AwaitingDispatch);
+                deliveryOnWay = live.Count(j => j.Status == DeliveryStatus.Dispatched);
+                var oldest = live
+                    .Where(j => j.Status is DeliveryStatus.AwaitingDispatch or DeliveryStatus.Dispatched)
+                    .Select(j => (DateTime?)j.CreatedAtUtc).Min();
+                if (oldest is { } oldestAt)
+                    deliveryOldestMinutes = Math.Max(0, (int)(now - oldestAt).TotalMinutes);
+            }
+        }
+
+        var tablesEating = 0;
+        var tablesBillAsked = 0;
+        if (await ChannelEntitledAsync(BranchChannel.DineIn))
+        {
+            // Lazy expiry touch (the list-read discipline): a
+            // forgotten sitting does not count as eating forever.
+            await ExpireLiveSessionsAsync(ct);
+            var sessions = _db.TableSessions.AsNoTracking()
+                .Where(x => x.Status == TableSessionStatus.Open
+                    || x.Status == TableSessionStatus.BillRequested);
+            if (branchId is { } bid) sessions = sessions.Where(x => x.BranchId == bid);
+            else if (authorized is not null)
+                sessions = sessions.Where(x => authorized.Contains(x.BranchId));
+            var byStatus = await sessions.GroupBy(x => x.Status)
+                .Select(g => new { Status = g.Key, Count = g.Count() }).ToListAsync(ct);
+            tablesEating = byStatus.FirstOrDefault(x => x.Status == TableSessionStatus.Open)?.Count ?? 0;
+            tablesBillAsked = byStatus.FirstOrDefault(x => x.Status == TableSessionStatus.BillRequested)?.Count ?? 0;
+        }
+
+        return OrdersResult<TodayLiveSummaryDto>.Success(new TodayLiveSummaryDto(
+            waitingValue, averageWait, activeValue,
+            codCount,
+            oldestCod is null ? null : Math.Max(0, (int)(now - oldestCod.CreatedAtUtc).TotalMinutes),
+            oldestCod?.Id,
+            deliveryToSend, deliveryOnWay, deliveryOldestMinutes,
+            tablesEating, tablesBillAsked,
+            Collected(OrderPaymentMethod.Cash),
+            Collected(OrderPaymentMethod.BankTransferManual),
+            branchId, zoneId));
     }
 }

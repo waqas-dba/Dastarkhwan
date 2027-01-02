@@ -54,6 +54,15 @@ public static class OrdersEndpointExtensions
             ToHttp(await service.GetHourlyIncomeAsync(date, branchId, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.view")
             .RequireAccessPermissionAny("billing.view", "tenants.members.read");
+        // Today live summary (2027-01-02): the Today screen's money +
+        // live-work aggregate. Same gate as hourly income; branchId
+        // omitted = all assigned branches, an unassigned branchId
+        // answers 403 in the service.
+        group.MapGet("/today-live-summary", async (Guid? branchId,
+                IOrderService service, CancellationToken ct) =>
+            ToHttp(await service.GetTodayLiveSummaryAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.view")
+            .RequireAccessPermissionAny("billing.view", "tenants.members.read");
         // Reporting (A-04, D-130): the five grouped reads beside the
         // summary — orders.view AND (billing.view OR
         // tenants.members.read), the Customers/Reports gate (02 §4.8):
@@ -187,6 +196,11 @@ public static class OrdersEndpointExtensions
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
         group.MapPost("/table-sessions/{sessionId:guid}/cancel", async (Guid sessionId, CancelTableSessionRequest request, ITableSessionService service, CancellationToken ct) =>
             ToHttp(await service.CancelTableSessionAsync(sessionId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
+        // Move bill (2027-01-02): live session to a free table in the
+        // same branch; same orders.update write gate as request-bill.
+        group.MapPost("/table-sessions/{sessionId:guid}/move", async (Guid sessionId, MoveTableSessionRequest request, ITableSessionService service, CancellationToken ct) =>
+            ToHttp(await service.MoveTableSessionAsync(sessionId, request, ct)))
             .RequireAuthorization().RequireAccessPermission("orders.update").RequireRateLimiting("tenant.write");
         // Customer management (A-01, D-131; PRD §7): the staff-side
         // customer book — reads under orders.view, staff edits under

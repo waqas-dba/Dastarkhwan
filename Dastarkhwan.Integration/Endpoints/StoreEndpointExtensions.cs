@@ -8,6 +8,9 @@ using CoreKit.Delivery.Contracts;
 using CoreKit.Orders.Contracts;
 using CoreKit.Store.Contracts;
 using Dastarkhwan.Integration.Authorization;
+using Dastarkhwan.Integration.Business;
+using CoreKit.Access.Abstractions;
+using CoreKit.Tenant.Abstractions;
 using Dastarkhwan.Integration.Onboarding;
 using Dastarkhwan.Integration.Validation;
 using FluentValidation;
@@ -101,6 +104,27 @@ public static class StoreEndpointExtensions
         group.MapGet("/audit", async (int? page, int? pageSize, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ListAuditAsync(page ?? 1, pageSize ?? 20, ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
+        // Business tab "Who changed what" (2027-01-02): unified
+        // shop+menu activity, owner-only fresh-checked in the
+        // composer; default last 1 month, cursor paging.
+        group.MapGet("/business/activity", async (
+                string? cursor, string? q, string? kind, Guid? branchId,
+                string? range, int? pageSize,
+                BusinessActivityService service, ICurrentTenant tenant,
+                IAccessCurrentUser actor, CancellationToken ct) =>
+            {
+                if (!tenant.IsResolved || tenant.Id is not { } tenantId
+                    || actor.UserId is not { } actorId)
+                    return CanonicalProblem.Create("store", "store.forbidden",
+                        "Business activity is owner-only. Ask the owner.", 403);
+                var result = await service.GetAsync(
+                    tenantId, actorId, cursor, q, kind, branchId, range, pageSize, ct);
+                return result.IsSuccess
+                    ? Results.Ok(result.Page)
+                    : CanonicalProblem.Create("store", result.ErrorCode!,
+                        result.ErrorMessage!, result.HttpStatus);
+            })
+            .RequireAuthorization().RequireAccessPermission("store.view");
         // Storefront theme config (completion program, A5a): draft/publish
         // over the store's one config row. The read is store.view; both
         // writes are store.manage + tenant.write, and the service
@@ -153,9 +177,11 @@ public static class StoreEndpointExtensions
                 : Results.BadRequest(new { code = "store.validation", message = "Choose Privacy Policy or Ordering Terms." }))
             .RequireAuthorization().RequireAccessPermission("store.view");
         // Custom domains (completion program, A5b): the store's own
-        // public hostnames. Same discipline — reads store.view, writes
-        // store.manage fresh + tenant.write; the registration response
-        // is the ONLY response that ever carries a verification token.
+        // public hostnames. Reads store.view; writes store.manage fresh
+        // + tenant.write AND owner-only fresh-checked in the service
+        // (2027-01-02: one address for the whole business — only the
+        // owner changes it); the registration response is the ONLY
+        // response that ever carries a verification token.
         group.MapGet("/domains", async (IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ListDomainsAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("store.view");
@@ -243,6 +269,16 @@ public static class StoreEndpointExtensions
         group.MapPost("/branches/{branchId:guid}/resume", async (Guid branchId, ChangeBranchStatusRequest? request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ResumeBranchAsync(branchId, request ?? new ChangeBranchStatusRequest(), ct)))
             .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        // Delivery-channel pause (2027-01-02): delivery only, one
+        // branch. Branch manager (branches.manage, assigned) or
+        // tenant store.manage; the service narrows to the exact
+        // branch. No body; answers the branch DTO (deliveryPaused).
+        group.MapPost("/branches/{branchId:guid}/delivery/pause", async (Guid branchId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.PauseDeliveryAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/delivery/resume", async (Guid branchId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.ResumeDeliveryAsync(branchId, ct)))
+            .RequireAuthorization().RequireAccessPermissionAny("store.manage", "branches.manage").RequireRateLimiting("tenant.write");
         // Branch hours (ST-06, STR-API-002): the weekly schedule and the
         // special-date override sets, same write discipline as every branch write.
         // The management read (overhaul 2026-12-10): GetBranchHoursAsync was
@@ -1019,10 +1055,10 @@ public static class StoreEndpointExtensions
     /// one identical 404 Problem (store.qr_invalid, "The QR code is not
     /// valid."); success answers 302 Found — never 301/308, because a
     /// permanent redirect would be cached and would defeat revoke/rotate —
-    /// to the RELATIVE canonical storefront path (/s/{slug} or
-    /// /s/{slug}/b/{code} — the SPA branch route, D-146B; the former
-    /// /branches/{code} target is the JSON branch-profile API, so a scanned
-    /// branch QR landed on raw JSON) on whatever host served the request. The
+    /// to the RELATIVE clean tenant address (/{slug}, 2027-01-02: one
+    /// address for the whole business, no branch links — a branch QR
+    /// lands on the same tenant address and the branch is chosen
+    /// inside) on whatever host served the request. The
     /// storefront's own visibility gate then decides what the customer
     /// sees; the resolver deliberately does not check IsPublic (D-134).
     /// Cache-Control: no-store rides success and failure alike.
@@ -1034,10 +1070,8 @@ public static class StoreEndpointExtensions
             NoStore(http);
             var context = await resolver.ResolveStoreQrAsync(token, ct);
             if (context is null) return StoreQrInvalid();
-            var location = context.Scope == StoreQrScope.Branch
-                ? $"/s/{Uri.EscapeDataString(context.StoreSlug)}/b/{Uri.EscapeDataString(context.BranchCode!)}"
-                : $"/s/{context.StoreSlug}";
-            return Results.Redirect(location);
+            // One tenant address for store and branch QRs alike.
+            return Results.Redirect($"/{Uri.EscapeDataString(context.StoreSlug)}");
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         return app;
     }
@@ -1074,11 +1108,12 @@ public static class StoreEndpointExtensions
     /// flow), oracle-free and rate-limited, pinned by contract tests.
     /// Same
     /// store.public rate limit and no-store posture as the rest of the
-    /// anonymous Store surface. Canonical rule (for the frontend/host):
-    /// the /s/{slug} URL stays canonical UNLESS an Active primary custom
-    /// domain exists, in which case the custom domain is canonical and
-    /// the slug URL is the duplicate — this route only exposes the data
-    /// that decision needs.
+    /// anonymous Store surface. Canonical rule (2027-01-02): the free
+    /// address is /{slug} (pages /{slug}/menu|checkout|contact|
+    /// order/{number}); on an Active primary custom domain the host
+    /// root is canonical (/, /menu, … — slug never repeated) and the
+    /// serving layer 301s /{slug}/… there to the same page without
+    /// the slug. This route only exposes the slug that decision needs.
     /// </summary>
     public static IEndpointRouteBuilder MapStoreDomainResolution(this IEndpointRouteBuilder app)
     {
@@ -1419,8 +1454,9 @@ public sealed record TableQrVerificationSummary(string Policy, string AreaMode, 
 public sealed record PublicStorefrontOptions(string? BaseUrl);
 
 /// <summary>The domain-resolve success body (A5b): the store's canonical
-/// slug, and nothing else — no ids, no store data (the caller follows to
-/// /s/{slug} or the custom-domain storefront for everything else).</summary>
+/// slug, and nothing else — no ids, no store data, no business name in
+/// the address field (the caller follows to /{slug} on the free address
+/// or / on the custom domain for everything else).</summary>
 public sealed record DomainResolveResponse(string Slug);
 
 /// <summary>The JSON issue response for a store/branch QR (A-02): the

@@ -65,6 +65,15 @@ public sealed class TableSession
     public DateTime? WaiterAssignedAtUtc { get; set; }
     /// <summary>Which staff member made the current waiter assignment.</summary>
     public Guid? WaiterAssignedByUserId { get; set; }
+    /// <summary>Move-bill audit (2027-01-02): the last table move's
+    /// from-table id/name, instant and actor — the waiter-assignment
+    /// audit pattern. Null when the session never moved. Orders on
+    /// the bill keep their as-sold table snapshot; only the session
+    /// (and therefore the guest screen / future orders) moves.</summary>
+    public Guid? LastMovedFromTableId { get; set; }
+    public string? LastMovedFromTableName { get; set; }
+    public DateTime? LastMovedAtUtc { get; set; }
+    public Guid? LastMovedByUserId { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public DateTime CreatedAtUtc { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }

@@ -19,6 +19,7 @@ using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using Microsoft.Extensions.Configuration;
 using Dastarkhwan.Integration.Authorization;
+using Dastarkhwan.Integration.Business;
 using Dastarkhwan.Integration.Identity;
 using Dastarkhwan.Integration.Membership;
 using Microsoft.Extensions.DependencyInjection;
@@ -141,6 +142,8 @@ public static class IntegrationServiceCollectionExtensions
         // D-153 branch scope: provider + validator over Store/Tenant public readers.
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IScopeMembershipProvider, BranchScopeMembershipProvider>());
         services.TryAddScoped<IBranchScopeValidator, BranchScopeValidator>();
+        // Business tab unified shop+menu activity composer (owner-only).
+        services.TryAddScoped<BusinessActivityService>();
         // D-154 seat limit port for Access assignment core (narrow
         // readers only; optional legs fail closed inside the port).
         services.TryAddScoped<IBranchEmployeeLimitPort, BranchEmployeeLimitPort>();
@@ -593,7 +596,7 @@ public static class IntegrationServiceCollectionExtensions
             return facts is null ? null : new DeliveryBranchFactsDto(
                 facts.BranchId, facts.Name, facts.Latitude, facts.Longitude,
                 facts.IsStoreClosed, facts.IsBranchClosed,
-                facts.IsBranchActive, facts.HasOtherChannel, facts.CashOnDeliveryEnabled);
+                facts.IsBranchActive, facts.HasOtherChannel, facts.CashOnDeliveryEnabled, facts.DeliveryPaused);
         }
         public async Task<IReadOnlyList<DeliveryBranchFactsDto>> GetBranchesAsync(
             Guid tenantId, IReadOnlyList<Guid> branchIds, CancellationToken ct = default)
@@ -601,7 +604,7 @@ public static class IntegrationServiceCollectionExtensions
                 .Select(facts => new DeliveryBranchFactsDto(
                     facts.BranchId, facts.Name, facts.Latitude, facts.Longitude,
                     facts.IsStoreClosed, facts.IsBranchClosed,
-                    facts.IsBranchActive, facts.HasOtherChannel, facts.CashOnDeliveryEnabled)).ToArray();
+                    facts.IsBranchActive, facts.HasOtherChannel, facts.CashOnDeliveryEnabled, facts.DeliveryPaused)).ToArray();
     }
 
     private sealed class DeliveryNotificationBridge : IDeliveryNotificationPort

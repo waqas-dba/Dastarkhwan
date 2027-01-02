@@ -515,6 +515,32 @@ public sealed record HourlyIncomeDto(DateOnly Date, Guid? BranchId, string TimeZ
     decimal SalesTotal, decimal CollectedAmount, decimal OutstandingAmount,
     IReadOnlyList<HourlyIncomeBucketDto> Hours);
 
+/// <summary>Today live summary (2027-01-02): the Today screen's money
+/// and live-work figures in ONE server aggregate — never a first-page
+/// sum. Shop-local today (reporting timezone, Asia/Karachi default)
+/// bounds the order/payment legs; delivery/table legs are live-now.
+/// Definitions: WaitingValue = Total of today's PendingConfirmation
+/// orders; AverageWaitMinutes = their mean age now (1dp, 0 when none);
+/// ActiveValue = Total of today's Confirmed/Preparing/Ready orders;
+/// CodOrderCount = today's delivery orders (not cancelled/rejected)
+/// with outstanding &gt; 0, OldestUnpaid* = the oldest of those;
+/// DeliveryToSend/OnWay = non-void delivery jobs AwaitingDispatch /
+/// Dispatched on live delivery orders in scope (any day — a job still
+/// out is still out), DeliveryOldestMinutes = age of the oldest such
+/// job; TablesEating/BillAsked = live Open / BillRequested sessions
+/// now; Cash/BankCollected = today's payment rows by method,
+/// Paid − Refunded (bank = historical BankTransferManual rows; new
+/// recordings are cash-only). BranchId echoes the filter (null = all
+/// branches the caller is assigned to). Delivery/table counts read 0
+/// when the channel is not in the plan for every branch in scope.</summary>
+public sealed record TodayLiveSummaryDto(
+    decimal WaitingValue, double AverageWaitMinutes, decimal ActiveValue,
+    int CodOrderCount, int? OldestUnpaidMinutes, Guid? OldestUnpaidOrderId,
+    int DeliveryToSend, int DeliveryOnWay, int? DeliveryOldestMinutes,
+    int TablesEating, int TablesBillAsked,
+    decimal CashCollected, decimal BankCollected,
+    Guid? BranchId = null, string TimeZoneId = "Asia/Karachi");
+
 /// <summary>One branch's figures over the range — the summary's measure
 /// set, grouped by branch instead of collapsed. BranchName (D-146C,
 /// additive) is resolved server-side through Store's IBranchResolver
@@ -974,7 +1000,17 @@ public sealed record TableSessionDto(Guid Id, Guid BranchId, Guid TableId, Table
     Guid? WaiterAssignedByUserId = null,
     // Table snapshot (2026-12-16), appended: the table name as it
     // was when the session opened (legacy fallback: live name).
-    string? TableName = null);
+    string? TableName = null,
+    // Move-bill audit (2027-01-02), appended: the last table move's
+    // from-table, instant and actor; null when never moved.
+    Guid? LastMovedFromTableId = null, string? LastMovedFromTableName = null,
+    DateTime? LastMovedAtUtc = null, Guid? LastMovedByUserId = null);
+
+/// <summary>Moves a live session (bill + guest screen) to a free
+/// table in the same branch (2027-01-02). Orders already on the bill
+/// keep their as-sold table snapshot; the kitchen is not re-fired.</summary>
+public sealed record MoveTableSessionRequest(Guid TargetTableId,
+    Guid? ExpectedConcurrencyStamp = null);
 
 /// <summary>
 /// Reassigns the waiter of a table session (D-126, B-13 — PRD §5's
@@ -1286,6 +1322,16 @@ public interface IOrderService
     /// like the summary — never gated by reports.advanced.</summary>
     Task<OrdersResult<HourlyIncomeDto>> GetHourlyIncomeAsync(DateOnly? date = null, Guid? branchId = null, CancellationToken ct = default);
 
+    /// <summary>Today live summary (2027-01-02): one aggregate read
+    /// for the Today screen. Same money gate as hourly income
+    /// (orders.view AND (billing.view OR tenants.members.read));
+    /// branchId omitted = all branches the caller is assigned to, a
+    /// supplied branchId the caller is not assigned to answers 403
+    /// (never a silently narrowed empty summary).</summary>
+    Task<OrdersResult<TodayLiveSummaryDto>> GetTodayLiveSummaryAsync(Guid? branchId = null, CancellationToken ct = default)
+        => Task.FromResult(OrdersResult<TodayLiveSummaryDto>.Fail(
+            "orders.forbidden", "The current user does not have permission to perform this order operation.", 403));
+
     /// <summary>Daily sales series over a range (orders.view; A-04,
     /// D-130): the summary's measures bucketed by UTC day, sparse,
     /// ascending. An inverted range or a span over 366 days answers
@@ -1458,6 +1504,19 @@ public interface ITableSessionService
     /// waiter who is not a tenant member answers orders.waiter_not_member
     /// (400) — the open-time validation and failure shape, reused.</summary>
     Task<OrdersResult<TableSessionDto>> AssignSessionWaiterAsync(Guid sessionId, AssignSessionWaiterRequest request, CancellationToken ct = default);
+
+    /// <summary>Moves a live (Open/BillRequested) session to a free
+    /// table in the same branch (orders.update, fresh — the
+    /// request-bill/close discipline). The bill and the guest screen
+    /// move together (the new table's QR resolves the session; the
+    /// old table becomes free); orders on the bill are untouched, so
+    /// the kitchen never sees them again. An occupied target answers
+    /// orders.table_occupied (409); a foreign/inactive target table
+    /// answers orders.not_found (404); moving to the current table
+    /// is an idempotent success.</summary>
+    Task<OrdersResult<TableSessionDto>> MoveTableSessionAsync(Guid sessionId, MoveTableSessionRequest request, CancellationToken ct = default)
+        => Task.FromResult(OrdersResult<TableSessionDto>.Fail(
+            "orders.not_found", "The table session was not found.", 404));
 }
 
 /// <summary>

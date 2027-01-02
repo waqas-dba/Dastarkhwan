@@ -167,6 +167,11 @@ public sealed partial class CatalogService
             };
             _db.Products.Add(product);
             StageAudit(scope.Store.StoreId, "catalog.product_created", "product", product.Id, null);
+            await StageActivityAsync(scope, "menu", $"Food added: {product.Name}",
+                "Draft — customers see it after Put live",
+                null, Rs(product.BasePrice), isLive: false,
+                risk: product.BasePrice is 0m, branchId: null, branchName: null,
+                targetKind: "foods", targetQuery: product.Name, ct);
             changed = true;
         }
 

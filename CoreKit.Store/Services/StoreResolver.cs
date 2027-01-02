@@ -72,13 +72,13 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     public async Task<StoreBranchSummary?> GetBranchAsync(Guid tenantId, Guid branchId, CancellationToken ct = default)
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
-            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone))
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone, x.DeliveryPaused))
             .FirstOrDefaultAsync(ct);
 
     public async Task<StoreBranchSummary?> GetBranchByIdAsync(Guid branchId, CancellationToken ct = default)
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.Id == branchId)
-            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone))
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone, x.DeliveryPaused))
             .FirstOrDefaultAsync(ct);
 
     // Staff-receipt identity (printer module MVP): the display facts a
@@ -137,7 +137,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     public async Task<StoreBranchSummary?> GetMainBranchAsync(Guid tenantId, CancellationToken ct = default)
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.IsMain && x.Status != StoreBranchStatus.Closed)
-            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone))
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone, x.DeliveryPaused))
             .FirstOrDefaultAsync(ct);
 
     // Branch-table name (public-ordering program): the table row is a
@@ -273,7 +273,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         => await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId)
             .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
-            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone))
+            .Select(x => new StoreBranchSummary(x.Id, x.StoreId, x.TenantId, x.Code, x.Name, x.Status, x.IsMain, x.Timezone, x.DeliveryPaused))
             .ToListAsync(ct);
 
     // Readiness (OB-01): the store + per-branch completeness picture for
@@ -369,7 +369,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     {
         var branch = await _db.Branches.AsPlatformAdmin().AsNoTracking()
             .Where(x => x.TenantId == tenantId && x.Id == branchId)
-            .Select(x => new { x.DineInEnabled, x.TakeawayEnabled, x.WhatsAppOrderingEnabled, x.Timezone })
+            .Select(x => new { x.DineInEnabled, x.TakeawayEnabled, x.WhatsAppOrderingEnabled, x.Timezone, x.DeliveryPaused })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
 
@@ -396,9 +396,10 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         var verdict = await GetBranchAvailabilityAsync(tenantId, branchId, utcInstant, ct);
         var isOpen = verdict?.IsOpen ?? false;
         return new BranchChannelEligibilityDto(branchId, channel, entitled, configured, isOpen,
-            entitled && configured && isOpen,
+            entitled && configured && isOpen
+                && !(channel == BranchChannel.Delivery && branch.DeliveryPaused),
             // E-09: closed-leg refusal data (next opening in branch time).
-            verdict?.NextOpeningUtc, branch.Timezone);
+            verdict?.NextOpeningUtc, branch.Timezone, branch.DeliveryPaused);
     }
 
     // Availability (ST-06, STR-FR-019): the verdict composes LIFECYCLE first and
@@ -988,6 +989,61 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
         return row.Slug;
     }
 
+    // Old-address redirect (2027-01-02): a FORMER main address (proved,
+    // was primary, demoted by a primary switch — FormerPrimaryAtUtc
+    // stamped) sends customers to the current main address, or to the
+    // free /{slug} address when no main address stands. A
+    // proved-but-never-main address answers null here exactly as in
+    // ResolveSlugByHostAsync: it does not open and does not redirect.
+    // Same legs as serving — exact host, store Active+public, tenant
+    // Active, store.custom_domain entitlement, proof not lapsed past
+    // grace (a transferred domain must not keep redirecting) — and
+    // the current primary must itself be serving-shaped (Active +
+    // primary + proof not lapsed) to be named as the destination;
+    // otherwise the destination is the free address. Nothing cached.
+    public async Task<StoreHostRedirect?> ResolveHostRedirectAsync(
+        string? host, CancellationToken ct = default)
+    {
+        using var _ = _rls?.EnterSystem();
+        if (!StoreDomainHostRules.TryNormalize(host, out var normalized)) return null;
+        var row = await (
+            from domain in _db.StoreDomains.AsPlatformAdmin().AsNoTracking()
+            join store in _db.Stores.AsPlatformAdmin().AsNoTracking()
+                on new { domain.StoreId, domain.TenantId } equals new { StoreId = store.Id, store.TenantId }
+            where domain.Host == normalized && !domain.IsPrimary
+                && domain.FormerPrimaryAtUtc != null
+                && domain.Status == StoreDomainStatus.Verified
+                && store.Status == StoreStatus.Active && store.IsPublic
+            select new
+            {
+                store.Id, store.Slug, store.TenantId,
+                domain.OwnershipCheckFailedSinceUtc
+            }).FirstOrDefaultAsync(ct);
+        if (row is null || StoreSlugRules.IsReserved(row.Slug)) return null;
+        if (StoreDomainRevalidation.IsLapsed(
+                row.OwnershipCheckFailedSinceUtc, _time.GetUtcNow().UtcDateTime))
+            return null;
+        if (_tenantStatus is null || _entitlements is null) return null;
+        try
+        {
+            if (!await _tenantStatus.IsActiveAsync(row.TenantId, ct)) return null;
+            if (!await _entitlements.HasFeatureAsync(
+                    row.TenantId, StoreFeatureKeys.CustomDomain, ct)) return null;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+        var primary = await _db.StoreDomains.AsPlatformAdmin().AsNoTracking()
+            .Where(x => x.StoreId == row.Id && x.TenantId == row.TenantId
+                && x.IsPrimary && x.Status == StoreDomainStatus.Active)
+            .Select(x => new { x.Host, x.OwnershipCheckFailedSinceUtc })
+            .FirstOrDefaultAsync(ct);
+        var primaryHost = primary is not null
+            && !StoreDomainRevalidation.IsLapsed(
+                primary.OwnershipCheckFailedSinceUtc, _time.GetUtcNow().UtcDateTime)
+            ? primary.Host
+            : null;
+        return new StoreHostRedirect(row.Slug, primaryHost);
+    }
+
     // Platform oversight (A5b): every registered domain, newest first,
     // with its owning store's slug — trusted platform-plane composition
     // only (the endpoint gates on the platform permission).
@@ -1028,6 +1084,11 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
     {
         var normalized = StoreService.NormalizeSlug(slug);
         if (normalized is null) return null;
+        // Clean-address rule (2027-01-02): a reserved name is a
+        // Dastarkhwan page/route, never a shop — even a legacy row
+        // carrying it (created before the name was reserved) does not
+        // resolve publicly, so /{reserved} can never clash.
+        if (StoreSlugRules.IsReserved(normalized)) return null;
 
         var store = await _db.Stores.AsPlatformAdmin().AsNoTracking()
             .FirstOrDefaultAsync(x => x.Slug == normalized, ct);
@@ -1045,6 +1106,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             if (store is null) return null;
         }
 
+        if (StoreSlugRules.IsReserved(store.Slug)) return null;
         if (store.Status != StoreStatus.Active || !store.IsPublic) return null;
 
         // T-3 at slug resolution (STR-SEC-009): the public surface has no
@@ -1132,6 +1194,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 // legacy area geometry below), so the composed boolean
                 // reveals nothing the payload does not already state.
                 entitled[BranchChannel.Delivery] && (delivery?.Enabled ?? false) && verdict.IsOpen
+                    && !branch.DeliveryPaused
                     && branch.CashOnDeliveryEnabled && HasActiveDeliveryArea(delivery));
             result.Add(new StorePublicBranchDto(branch.Name, branch.Code, branch.IsMain,
                 new StoreBranchAddressDto(branch.Country, branch.Province, branch.District, branch.City,
@@ -1186,7 +1249,8 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 WhatsAppHandoffEnabled: entitled[BranchChannel.WhatsAppOrdering]
                     && branch.WhatsAppOrderingEnabled,
                 // Phase 0: the branch's OWN public email copy.
-                Email: branch.Email));
+                Email: branch.Email,
+                DeliveryPaused: branch.DeliveryPaused));
         }
         return result;
     }

@@ -248,7 +248,12 @@ public sealed record CatalogMenuItemDto(Guid Id, Guid MenuId, Guid? SectionId, G
     string? Description, bool IsAvailable,
     bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
     DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
-    Guid? ConcurrencyStamp = null);
+    Guid? ConcurrencyStamp = null,
+    // Sold out today only (2027-01-02): when IsAvailable is false with
+    // an expiry, the food is back by itself at this instant (tomorrow
+    // morning, shop timezone) — read-time, no job. Null = sold out
+    // until turned back on (or available).
+    DateTime? SoldOutUntilUtc = null);
 
 /// <summary>Places a product on a menu. The placement description override is at
 /// most 100 characters, like the product description it overrides. The product
@@ -266,7 +271,11 @@ public sealed record CreateCatalogMenuItemRequest(Guid ProductId, Guid? SectionI
 public sealed record UpdateCatalogMenuItemRequest(Guid? SectionId, decimal? Price, string? Description,
     int DisplayOrder, bool IsAvailable,
     bool DineIn, bool Takeaway, bool WhatsAppOrdering, bool Delivery,
-    Guid? ConcurrencyStamp = null);
+    Guid? ConcurrencyStamp = null,
+    // Sold-out mode (CatalogSoldOutModes): "today" | "until-turned-on";
+    // null keeps the legacy meaning (until turned on). Only applies
+    // when IsAvailable=false.
+    string? SoldOutMode = null);
 
 /// <summary>
 /// A menu with its full draft content: the sections, the items (with resolved
@@ -714,6 +723,17 @@ public interface ICatalogService
     /// all-or-nothing — see <see cref="BulkPriceRequest"/>.</summary>
     Task<CatalogResult<BulkOperationResultDto>> BulkAdjustPricesAsync(BulkPriceRequest request, CancellationToken ct = default);
 
+    /// <summary>Prices smart batch (2027-01-02): copy / bulk / reset /
+    /// restore one branch's differences from this menu in ONE transaction
+    /// (catalog.manage, fresh re-check, branch-scoped manage on the target
+    /// — and on the copy source — suffices; the plan's digital-menu
+    /// entitlement fails closed like every catalog write). Idempotent by
+    /// the request key; the answer carries the full difference state
+    /// before and after so Undo is Restore(Previous) exactly — see
+    /// <see cref="BranchDifferencesBatchRequest"/>.</summary>
+    Task<CatalogResult<BranchDifferencesBatchResultDto>> ApplyBranchDifferencesBatchAsync(
+        Guid menuId, BranchDifferencesBatchRequest request, CancellationToken ct = default);
+
     // Branch item overrides (Phase 3) -----------------------------------------
 
     Task<CatalogResult<IReadOnlyList<CatalogBranchItemOverrideDto>>> ListBranchOverridesAsync(Guid menuId, Guid itemId, CancellationToken ct = default);
@@ -737,6 +757,18 @@ public interface ICatalogService
     // Audit ----------------------------------------------------------------
 
     Task<CatalogResult<CatalogPage<CatalogAuditDto>>> ListAuditAsync(int page, int pageSize, CancellationToken ct = default);
+
+    // Structured menu activity ("Changes today", 2027-01-02) -----------
+    // Scope is server-enforced: tenant catalog.view/manage holders see
+    // every branch + shared changes; branch-only catalog holders see
+    // their assigned branches + shared changes; everyone else (cashier/
+    // waiter/kitchen templates hold no catalog permission) is refused
+    // 403. Unseen excludes the caller's own changes.
+
+    Task<CatalogResult<CatalogMenuActivityTodayDto>> GetMenuActivityTodayAsync(CancellationToken ct = default);
+    Task<CatalogResult<CatalogMenuActivityPageDto>> ListMenuActivityAsync(
+        string? cursor, string? q, string? kind, CancellationToken ct = default);
+    Task<CatalogResult<bool>> MarkMenuActivitySeenAsync(CancellationToken ct = default);
 }
 
 /// <summary>One modifier on the staff published menu (B7): Guid + delta, as frozen.</summary>
@@ -784,7 +816,10 @@ public sealed record CatalogStaffMenuItemDto(Guid MenuItemId, Guid ProductId, st
     // IsAvailable=false (Finished) here, exactly as customers see it.
     bool IsDeal = false,
     IReadOnlyList<CatalogDealComponentSnapshotDto>? Components = null,
-    decimal? SavingsAmount = null);
+    decimal? SavingsAmount = null,
+    // Sold out today only (2027-01-02): the expiry still in force for
+    // this branch context, or null. IsAvailable already composes it.
+    DateTime? SoldOutUntilUtc = null);
 
 /// <summary>One section of the staff published menu (B7); the leading
 /// unsectioned group has a null name.</summary>
@@ -955,12 +990,19 @@ public sealed record CatalogProductDetailDto(CatalogProductDto Product,
 public sealed record CatalogBranchItemOverrideDto(Guid Id, Guid MenuItemId, Guid BranchId,
     decimal? Price, bool IsAvailable, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc,
     // P7/SEC-05: the row's concurrency stamp, for guarded replace/clear.
-    Guid? ConcurrencyStamp = null);
+    Guid? ConcurrencyStamp = null,
+    // Sold out today only at this branch (2027-01-02): expiry instant
+    // when IsAvailable=false in "today" mode; null otherwise.
+    DateTime? SoldOutUntilUtc = null);
 
 /// <summary>Sets (creates or replaces) a branch's override for one menu item.</summary>
 public sealed record SetCatalogBranchOverrideRequest(decimal? Price, bool IsAvailable = true,
     // P7/SEC-05: stamp of the override being replaced; validated when supplied.
-    Guid? ConcurrencyStamp = null);
+    Guid? ConcurrencyStamp = null,
+    // Sold-out mode (CatalogSoldOutModes), branch leg: "today" |
+    // "until-turned-on"; null = until turned on. Only when
+    // IsAvailable=false.
+    string? SoldOutMode = null);
 
 // ---------------------------------------------------------------------------
 // Bulk menu edits (A-08, D-132 — PRD §3)
@@ -1033,7 +1075,10 @@ public enum BulkPriceMode
 /// operation.
 /// </summary>
 public sealed record BulkAvailabilityRequest(Guid MenuId, IReadOnlyList<Guid> MenuItemIds,
-    BulkAvailabilityTarget Target, bool IsAvailable, Guid? BranchId = null);
+    BulkAvailabilityTarget Target, bool IsAvailable, Guid? BranchId = null,
+    // Sold-out mode (CatalogSoldOutModes) for Overall/BranchOverride
+    // targets turning sold out on; ignored for channel legs.
+    string? SoldOutMode = null);
 
 /// <summary>One bulk price adjustment over placements of ONE menu (A-08,
 /// D-132); the same all-or-nothing batch discipline as
@@ -1560,7 +1605,10 @@ public sealed record CatalogPublicMenuItemDto(string Name, string? Description,
     // never orderable.
     bool IsDeal = false,
     IReadOnlyList<CatalogDealComponentSnapshotDto>? Components = null,
-    decimal? SavingsAmount = null);
+    decimal? SavingsAmount = null,
+    // Sold out today only (2027-01-02): back-by-itself instant while
+    // IsAvailable=false in today mode; null otherwise.
+    DateTime? SoldOutUntilUtc = null);
 
 /// <summary>One section of the public menu with its displayable items
 /// (orderable items plus sold-out ones flagged IsAvailable=false). A section

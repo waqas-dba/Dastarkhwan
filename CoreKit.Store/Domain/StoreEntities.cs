@@ -207,6 +207,12 @@ public sealed class StoreBranch
     /// resumes by hand. Expiry needs no job — every verdict evaluates
     /// the pair at its own instant (BranchPause.IsPausedAt).</summary>
     public DateTime? PausedUntilUtc { get; set; }
+    /// <summary>Delivery-channel pause (2027-01-02): true stops NEW
+    /// delivery orders at this branch only — pickup/dine-in keep
+    /// trading and delivery orders already placed continue. Written
+    /// only through the dedicated delivery pause/resume operations;
+    /// lifecycle transitions clear it with the whole-branch pause.</summary>
+    public bool DeliveryPaused { get; set; }
     public StoreBranchStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
@@ -564,6 +570,15 @@ public sealed class StoreDomain
     /// inside it with an owner warning, stops after it, and a
     /// re-proven check clears it.</summary>
     public DateTime? OwnershipCheckFailedSinceUtc { get; set; }
+    /// <summary>Clean-address rule (2027-01-02): when this domain WAS
+    /// the primary and a primary switch demoted it, the demotion
+    /// moment. Non-null while not primary = an old address that
+    /// 301-redirects to the current primary (or the free /{slug}
+    /// address); null = proved-but-never-main, which does not open.
+    /// Cleared when the domain is promoted to primary again. An
+    /// ownership-lapse demotion does NOT stamp it (proof gone past
+    /// grace must not keep redirecting).</summary>
+    public DateTime? FormerPrimaryAtUtc { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }
     public Guid? UpdatedBy { get; set; }
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();

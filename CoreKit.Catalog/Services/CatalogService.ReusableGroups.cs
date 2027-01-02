@@ -684,7 +684,8 @@ public sealed partial class CatalogService
                 "catalog.validation", "Branch choice price details are required.");
         if (ValidateMoney(request.PriceDelta, "price") is { } moneyError)
             return Fail<CatalogBranchModifierOverrideDto>("catalog.validation", moneyError);
-        if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+        var branch = await ResolveOwnBranchAsync(scope!, branchId, ct);
+        if (branch is null)
             return Fail<CatalogBranchModifierOverrideDto>(
                 "catalog.not_found", "Branch was not found.", 404);
         var modifier = await _db.Modifiers
@@ -725,6 +726,13 @@ public sealed partial class CatalogService
             priceChanged
                 ? $"price delta {FormatNullableMoney(oldDelta)} -> {FormatMoney(request.PriceDelta)}"
                 : null);
+        await StageActivityAsync(scope!, "prices",
+            $"{modifier.Name} extra price at {branch!.Name} changed",
+            $"Extra choices: {modifier.Group.Name}",
+            Rs(oldDelta ?? modifier.PriceDelta), Rs(request.PriceDelta), isLive: true,
+            risk: PriceRisk(oldDelta ?? modifier.PriceDelta, request.PriceDelta),
+            branchId: branchId, branchName: branch.Name,
+            targetKind: "prices", targetQuery: modifier.Name, ct);
         try
         {
             if (await TrySaveAsync<CatalogBranchModifierOverrideDto>(ct) is { } conflict)
@@ -752,7 +760,8 @@ public sealed partial class CatalogService
         var (failure, scope) = await ResolveScopeAsync<bool>(
             CatalogPermissionNames.Manage, fresh: true, ct, branchIds: new[] { branchId });
         if (failure is not null) return failure;
-        if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+        var branch = await ResolveOwnBranchAsync(scope!, branchId, ct);
+        if (branch is null)
             return Fail<bool>("catalog.not_found", "Branch was not found.", 404);
         var modifier = await _db.Modifiers
             .Include(x => x.Group)
@@ -768,10 +777,17 @@ public sealed partial class CatalogService
         // Clearing a price that does not exist is an idempotent no-op: the
         // choice already charges the one store price at this branch.
         if (row is null) return CatalogResult<bool>.Success(false);
+        var clearedDelta = row.PriceDelta;
         _db.BranchModifierOverrides.Remove(row);
         await BumpMenusForGroupAsync(modifier.Group, ct);
         StageAudit(scope!.Store.StoreId, "catalog.branch_modifier_price_cleared",
             "branch_modifier_override", row.Id, null);
+        await StageActivityAsync(scope!, "prices",
+            $"{modifier.Name} extra back to menu price at {branch!.Name}",
+            $"Extra choices: {modifier.Group.Name}",
+            Rs(clearedDelta), Rs(modifier.PriceDelta), isLive: true, risk: false,
+            branchId: branchId, branchName: branch.Name,
+            targetKind: "prices", targetQuery: modifier.Name, ct);
         if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
         return CatalogResult<bool>.Success(true);
     }

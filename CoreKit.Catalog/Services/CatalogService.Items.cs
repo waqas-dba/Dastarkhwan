@@ -101,6 +101,8 @@ public sealed partial class CatalogService
             && row.ShowTo == request.ShowTo)
             return CatalogResult<CatalogMenuSectionDto>.Success(ToDto(row));
 
+        var seasonalChanged = row.ShowFrom != request.ShowFrom || row.ShowTo != request.ShowTo;
+        var oldWindow = SeasonalWords(row.ShowFrom, row.ShowTo);
         row.Name = name;
         row.DisplayOrder = request.DisplayOrder;
         row.ShowFrom = request.ShowFrom;
@@ -108,6 +110,14 @@ public sealed partial class CatalogService
         Touch(row);
         TouchMenu(menu!);
         StageAudit(scope!.Store.StoreId, "catalog.section_updated", "menu_section", row.Id, null);
+        if (seasonalChanged)
+            await StageActivityAsync(scope!, "menu",
+                request.ShowFrom is null && request.ShowTo is null
+                    ? $"{row.Name} group now shows always"
+                    : $"{row.Name} group show dates changed",
+                "Seasonal group", oldWindow, SeasonalWords(request.ShowFrom, request.ShowTo),
+                isLive: false, risk: false, branchId: null, branchName: null,
+                targetKind: "menu", targetQuery: row.Name, ct);
         try
         {
             if (await TrySaveAsync<CatalogMenuSectionDto>(ct) is { } conflict) return conflict;
@@ -256,7 +266,8 @@ public sealed partial class CatalogService
                 Id = Guid.NewGuid(), MenuId = menu.Id, SectionId = copy.Id,
                 ProductId = placement.ProductId, DisplayOrder = placement.DisplayOrder,
                 Price = placement.Price, Description = placement.Description,
-                IsAvailable = placement.IsAvailable, DineIn = placement.DineIn,
+                IsAvailable = placement.IsAvailable, SoldOutUntilUtc = placement.SoldOutUntilUtc,
+                DineIn = placement.DineIn,
                 Takeaway = placement.Takeaway, WhatsAppOrdering = placement.WhatsAppOrdering,
                 Delivery = placement.Delivery, CreatedAtUtc = UtcNow, CreatedBy = ActorId
             };
@@ -267,12 +278,19 @@ public sealed partial class CatalogService
                     Id = Guid.NewGuid(), MenuItemId = itemCopy.Id,
                     BranchId = branchOverride.BranchId, Price = branchOverride.Price,
                     IsAvailable = branchOverride.IsAvailable,
+                    SoldOutUntilUtc = branchOverride.SoldOutUntilUtc,
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 });
         }
         TouchMenu(menu);
         StageAudit(scope!.Store.StoreId, "catalog.section_copied", "menu_section", copy.Id,
             $"copied from {source.Id:N}");
+        await StageActivityAsync(scope!, "menu",
+            $"Group copied: {copyName}", $"Copied from {source.Name}",
+            null, null, isLive: false, risk: placements.Count >= LargeBulkRiskCount,
+            branchId: null, branchName: null,
+            targetKind: "menu", targetQuery: copyName, ct,
+            batchCount: Math.Max(1, placements.Count));
         try
         {
             if (await TrySaveAsync<CatalogMenuSectionDto>(ct) is { } conflict) return conflict;
@@ -352,6 +370,13 @@ public sealed partial class CatalogService
         _db.MenuItems.Add(row);
         TouchMenu(menu);
         StageAudit(scope.Store.StoreId, "catalog.menu_item_added", "menu_item", row.Id, null);
+        await StageActivityAsync(scope, "menu",
+            product.IsDeal ? $"Deal added to menu: {product.Name}" : $"Food added to menu: {product.Name}",
+            section is null ? null : $"Group: {section.Name}",
+            null, Rs(request.Price ?? product.BasePrice), isLive: false,
+            risk: (request.Price ?? product.BasePrice) is 0m,
+            branchId: null, branchName: null,
+            targetKind: "foods", targetQuery: product.Name, ct);
         try
         {
             if (await TrySaveAsync<CatalogMenuItemDto>(ct) is { } conflict) return conflict;
@@ -401,13 +426,18 @@ public sealed partial class CatalogService
             return Fail<CatalogMenuItemDto>("catalog.duplicate_item",
                 "That product is already placed in this section of the menu.", 409);
 
+        if (ValidateSoldOutMode(request.SoldOutMode) is { } modeError)
+            return Fail<CatalogMenuItemDto>("catalog.validation", modeError);
+        var soldOutUntil = await SoldOutExpiryAsync(
+            scope, request.IsAvailable, request.SoldOutMode, branchId: null, ct);
         // BE-15: identical replace — no revision bump, no audit.
         if (row.SectionId == request.SectionId && row.Price == request.Price
             && row.Description == CleanText(request.Description)
             && row.DisplayOrder == request.DisplayOrder
             && row.IsAvailable == request.IsAvailable && row.DineIn == request.DineIn
             && row.Takeaway == request.Takeaway && row.WhatsAppOrdering == request.WhatsAppOrdering
-            && row.Delivery == request.Delivery)
+            && row.Delivery == request.Delivery
+            && row.SoldOutUntilUtc == soldOutUntil)
         {
             var currentProduct = await ProductRowAsync(scope, row.ProductId, ct);
             return CatalogResult<CatalogMenuItemDto>.Success(await ToItemDtoAsync(row, currentProduct, ct));
@@ -416,11 +446,15 @@ public sealed partial class CatalogService
         // A price-bearing change is audited distinctly (spec §16).
         var priceChanged = row.Price != request.Price;
         var oldItemPrice = row.Price;
+        var soldChanged = row.IsAvailable != request.IsAvailable
+            || row.SoldOutUntilUtc != soldOutUntil;
+        var wasAvailable = row.IsAvailable;
         row.SectionId = request.SectionId;
         row.Price = request.Price;
         row.Description = CleanText(request.Description);
         row.DisplayOrder = request.DisplayOrder;
         row.IsAvailable = request.IsAvailable;
+        row.SoldOutUntilUtc = soldOutUntil;
         row.DineIn = request.DineIn;
         row.Takeaway = request.Takeaway;
         row.WhatsAppOrdering = request.WhatsAppOrdering;
@@ -430,6 +464,34 @@ public sealed partial class CatalogService
         StageAudit(scope.Store.StoreId, priceChanged ? "catalog.menu_item_price_changed" : "catalog.menu_item_updated",
             "menu_item", row.Id,
             priceChanged ? $"price {FormatNullableMoney(oldItemPrice)} -> {FormatNullableMoney(request.Price)}" : null);
+        if (priceChanged || soldChanged)
+        {
+            var productName = (await ProductRowAsync(scope, row.ProductId, ct))?.Name ?? "Food";
+            if (priceChanged)
+                await StageActivityAsync(scope, "prices",
+                    $"{productName} menu price changed", "Shared menu price changed",
+                    Rs(oldItemPrice), Rs(request.Price), isLive: false,
+                    risk: PriceRisk(oldItemPrice, request.Price),
+                    branchId: null, branchName: null,
+                    targetKind: "foods", targetQuery: productName, ct);
+            if (soldChanged)
+                await StageActivityAsync(scope, "sold",
+                    request.IsAvailable
+                        ? $"{productName} selling again"
+                        : soldOutUntil is not null
+                            ? $"{productName} sold out today"
+                            : $"{productName} sold out",
+                    soldOutUntil is not null && !request.IsAvailable
+                        ? "Back tomorrow morning by itself" : null,
+                    wasAvailable ? "Selling" : "Sold out",
+                    request.IsAvailable ? "Selling"
+                        : soldOutUntil is not null ? "Sold out today" : "Sold out",
+                    // Draft placement leg: customers see this only
+                    // after the next publish, never live at once
+                    // (the branch sold-here leg is the auto-live one).
+                    isLive: false, risk: false, branchId: null, branchName: null,
+                    targetKind: "foods", targetQuery: productName, ct);
+        }
         try
         {
             if (await TrySaveAsync<CatalogMenuItemDto>(ct) is { } conflict) return conflict;
@@ -455,14 +517,24 @@ public sealed partial class CatalogService
         // A DRAFT placement is removable outright: no history references a draft
         // row — the published snapshot is a denormalized copy (D-076). Branch
         // overrides on the placement cascade with it (Phase 3).
+        var removedName = (await ProductRowAsync(scope!, row.ProductId, ct))?.Name ?? "Food";
         _db.MenuItems.Remove(row);
         TouchMenu(menu!);
         StageAudit(scope!.Store.StoreId, "catalog.menu_item_removed", "menu_item", row.Id, null);
+        await StageActivityAsync(scope!, "menu",
+            $"{removedName} removed from menu", null,
+            "On menu", "Removed", isLive: false, risk: true,
+            branchId: null, branchName: null,
+            targetKind: "menu", targetQuery: removedName, ct, isDeleted: true);
         if (await TrySaveAsync<bool>(ct) is { } conflict) return conflict;
         return CatalogResult<bool>.Success(true);
     }
 
     // ---------------------------------------------------------------------------
+
+    private static string SeasonalWords(DateOnly? from, DateOnly? to)
+        => from is null && to is null ? "Shows always"
+            : $"{from?.ToString("yyyy-MM-dd") ?? "…"} to {to?.ToString("yyyy-MM-dd") ?? "…"}";
 
     private Task<CatalogMenuSection?> SectionRowAsync(CatalogMenu menu, Guid sectionId, CancellationToken ct)
         => _db.MenuSections.FirstOrDefaultAsync(x => x.Id == sectionId && x.MenuId == menu.Id, ct);

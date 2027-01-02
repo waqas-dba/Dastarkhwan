@@ -70,6 +70,24 @@ public sealed class DeliveryQuoteTests
     }
 
     [Fact]
+    public async Task Delivery_paused_quote_names_the_pause()
+    {
+        // Delivery-channel pause (2027-01-02): quote verdict matches
+        // placement — its own plain reason, pickup named as available.
+        using var h = new DeliveryHarness();
+        var branchId = Guid.NewGuid();
+        h.Branches.Add(h.TenantId, branchId, deliveryPaused: true);
+        var saved = await h.Service.UpdateSettingsAsync(branchId,
+            new UpdateDeliverySettingsRequest(true, 150m, 5m));
+        Assert.True(saved.IsSuccess, saved.Failure?.Code);
+        var quote = await h.Service.QuoteAsync(h.TenantId, branchId, 31.52m, 74.36m);
+        Assert.False(quote.IsAvailable);
+        Assert.Equal("delivery_paused", quote.ReasonCode);
+        Assert.Equal("Delivery is paused at this branch. Pickup is available.", quote.Message);
+        Assert.True(quote.PinRequired);
+    }
+
+    [Fact]
     public async Task Malformed_legacy_polygon_fails_closed_never_stale_radius()
     {
         // A legacy row in polygon mode whose ring is malformed (< 3

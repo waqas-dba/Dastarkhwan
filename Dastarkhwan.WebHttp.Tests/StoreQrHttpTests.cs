@@ -54,7 +54,7 @@ public sealed class StoreQrHttpTests
         using var response = await client.GetAsync($"/qr/{rawToken}");
 
         Assert.Equal(HttpStatusCode.Found, response.StatusCode); // 302, never 301/308
-        Assert.Equal($"/s/{WebHttpSeed.PublicSlug}", response.Headers.Location?.OriginalString);
+        Assert.Equal($"/{WebHttpSeed.PublicSlug}", response.Headers.Location?.OriginalString);
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
     }
 

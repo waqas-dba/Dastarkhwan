@@ -13,7 +13,7 @@ namespace Dastarkhwan.Web.SharePreview;
 /// Link-preview (Open Graph / Twitter card) support for shared links (D-144).
 ///
 /// The storefront is an SPA: WhatsApp/Facebook/X crawlers do not run
-/// JavaScript, so a shared /s/{slug} link previewed as a bare URL. The fix
+/// JavaScript, so a shared shop link previewed as a bare URL. The fix
 /// follows the standard SPA prerender pattern, server-side: when a request
 /// for a shareable page path is a browser navigation (Accept: text/html) or
 /// a known link-preview crawler, the host answers with the SPA shell
@@ -25,11 +25,35 @@ namespace Dastarkhwan.Web.SharePreview;
 /// HTML Accept keep receiving the JSON profile exactly as before.
 ///
 /// Privacy/oracle discipline mirrors the public surface (STR-FR-027): an
-/// unknown, draft, suspended or non-public store — or an unknown branch
-/// code — receives the generic brand preview in a 200 shell, indistinguish-
-/// able from any other non-visible state; the SPA then renders its own
-/// not-found state. Table links (/t/{token}) never resolve the token: the
-/// preview is generic, so sharing one leaks nothing about the table.
+/// unknown, draft, suspended or non-public store receives the generic
+/// brand preview in a 200 shell, indistinguishable from any other
+/// non-visible state; the SPA then renders its own not-found state.
+/// Table links (/t/{token}) never resolve the token: the preview is
+/// generic, so sharing one leaks nothing about the table.
+///
+/// Clean-address rule (2027-01-02) — this middleware is also the
+/// serving/redirect layer for shop page navigations (API calls, which
+/// carry X-Requested-With or no HTML Accept, are never touched; the
+/// JSON API keeps its /s/{slug}/… routes):
+///  - Free canonical: /{slug} and /{slug}/menu|checkout|contact|
+///    branches|hours|about|privacy|ordering-terms|order/{number}.
+///  - Old /s/{slug}/… page links 301 to the same clean page, query
+///    kept; an old slug (alias) 301s to the current slug's clean page.
+///  - Custom domain: the host resolves the tenant (Active primary +
+///    plan store.custom_domain + proof in grace, exact host only);
+///    canonical is / and /menu|checkout|… — the slug is never repeated
+///    in the path, and /{slug}/… or /s/{slug}/… on that host 301s to
+///    the same page without the slug segment. A proved-but-never-main
+///    or unentitled host resolves to nothing and does not open.
+///  - No branch links: /{slug}/b/{code}, /s/{slug}/b/{code} and
+///    …/branches/{code} 301 to the tenant address (/{slug}, or / on
+///    the custom domain) for branch choice inside, query kept.
+///  - A former main address 301s to the current main address (same
+///    clean page, query kept), or to the free /{slug} address when no
+///    main address stands.
+///  - Reserved names (StoreSlugRules: app, platform, login, pricing,
+///    features, contact, privacy, terms, t, s, …) are platform pages,
+///    never shops; /t/{token} is unchanged.
 /// </summary>
 public sealed record SharePreviewTags(
     string Title,
@@ -76,7 +100,8 @@ public static class SharePreviewTagBuilder
         StorePublicProfileDto profile,
         StorePublicBranchDto? branch,
         string baseUrl,
-        string pagePath)
+        string pagePath,
+        string? canonicalPath = null)
     {
         var title = branch is null
             ? $"{profile.Name} — order online"
@@ -91,11 +116,12 @@ public static class SharePreviewTagBuilder
         // share card either — the owner's hide applies everywhere.
         var image = FirstNonBlank(
             profile.ShowCover ? profile.CoverUrl : null, profile.LogoUrl, DefaultImagePath)!;
-        // Canonical URL always names the store's CURRENT slug (an alias link
-        // still works, but search engines consolidate on the canonical page).
-        var canonicalPath = branch is null
-            ? $"/s/{Uri.EscapeDataString(profile.Slug)}"
-            : $"/s/{Uri.EscapeDataString(profile.Slug)}/b/{Uri.EscapeDataString(branch.Code)}";
+        // Canonical URL is the clean tenant address (2027-01-02): the
+        // CURRENT slug at the root on the free address — never a branch
+        // link, branch is chosen inside — or the caller-supplied clean
+        // path on the custom domain ("/", "/menu", …: the business
+        // name/slug is not repeated in the path).
+        canonicalPath ??= $"/{Uri.EscapeDataString(profile.Slug)}";
         var pageUrl = Absolute(baseUrl, canonicalPath);
         var imageUrl = Absolute(baseUrl, image);
         return new SharePreviewTags(
@@ -107,21 +133,23 @@ public static class SharePreviewTagBuilder
             FirstNonBlank(profile.LogoUrl) is { } logo ? Absolute(baseUrl, FaviconVariant(logo)) : null);
     }
 
-    /// <summary>Per-shop policy page preview (/s/{slug}/privacy |
-    /// /ordering-terms): shop name + policy title ONLY, and only while
+    /// <summary>Per-shop policy page preview (/{slug}/privacy |
+    /// /{slug}/ordering-terms, or /privacy | /ordering-terms on the
+    /// custom domain): shop name + policy title ONLY, and only while
     /// that policy is currently published (profile flag = publication
     /// pointer). Policy/draft content is never read here; an unpublished
     /// policy answers the generic brand preview via the caller.</summary>
     public static SharePreviewTags ForPolicy(
         StorePublicProfileDto profile,
         CustomerPolicyKind kind,
-        string baseUrl)
+        string baseUrl,
+        string? canonicalPath = null)
     {
         var policyTitle = kind == CustomerPolicyKind.PrivacyPolicy
             ? "Privacy Policy" : "Ordering Terms";
-        var pagePath = kind == CustomerPolicyKind.PrivacyPolicy
-            ? $"/s/{Uri.EscapeDataString(profile.Slug)}/privacy"
-            : $"/s/{Uri.EscapeDataString(profile.Slug)}/ordering-terms";
+        var pagePath = canonicalPath ?? (kind == CustomerPolicyKind.PrivacyPolicy
+            ? $"/{Uri.EscapeDataString(profile.Slug)}/privacy"
+            : $"/{Uri.EscapeDataString(profile.Slug)}/ordering-terms");
         var image = FirstNonBlank(profile.CoverUrl, profile.LogoUrl, DefaultImagePath)!;
         return new SharePreviewTags(
             Truncate($"{policyTitle} — {profile.Name}", 90),
@@ -301,9 +329,11 @@ public static class SharePreviewTagBuilder
 }
 
 /// <summary>
-/// Intercepts shareable page navigations and answers with preview-tagged
-/// HTML. Everything else — every API call, every non-shareable path — flows
-/// to the next middleware untouched.
+/// Intercepts shop page navigations (clean-address rule, 2027-01-02 —
+/// see the file header): serves the preview-tagged shell at the clean
+/// canonical address, 301-redirects old/branch/slug-on-custom-domain
+/// page links to it, and lets everything else — every API call, every
+/// platform page — flow to the next middleware untouched.
 /// </summary>
 public sealed class SharePreviewMiddleware
 {
@@ -314,6 +344,16 @@ public sealed class SharePreviewMiddleware
         "facebookexternalhit", "Facebot", "WhatsApp", "Twitterbot",
         "LinkedInBot", "Slackbot", "Discordbot", "TelegramBot",
         "Pinterest", "SkypeUriPreview", "Googlebot", "bingbot",
+    ];
+
+    // Shop subpages under the tenant address (free /{slug}/… and custom
+    // /…): the prototype link rule (menu|checkout|contact|order/{n})
+    // plus the existing info pages (branches|hours|about|privacy|
+    // ordering-terms). "terms" is the short alias of ordering-terms.
+    private static readonly string[] ShopSubpages =
+    [
+        "menu", "checkout", "contact", "branches", "hours", "about",
+        "privacy", "ordering-terms", "terms",
     ];
 
     private readonly RequestDelegate _next;
@@ -350,149 +390,317 @@ public sealed class SharePreviewMiddleware
             return;
         }
 
-        // D-146B: a browser/crawler NAVIGATION to the JSON branch-profile
-        // path (/s/{slug}/branches/{code} — where branch QRs printed before
-        // the fix land, and where a shared API link may point) redirects to
-        // the canonical SPA branch route /s/{slug}/b/{code}. API clients
-        // are untouched: the SPA fetch carries X-Requested-With and other
-        // clients send no HTML Accept, so both keep receiving JSON.
-        if (TryMatchBranchApiNavigation(http, out var redirectSlug, out var redirectCode))
-        {
-            http.Response.StatusCode = StatusCodes.Status302Found;
-            http.Response.Headers.Location =
-                $"/s/{Uri.EscapeDataString(redirectSlug!)}/b/{Uri.EscapeDataString(redirectCode!)}";
-            http.Response.Headers.CacheControl = "no-store";
-            http.Response.Headers.Vary = "Accept, User-Agent";
-            return;
-        }
-
-        if (!TryMatchShareablePath(http, out var kind, out var slug, out var branchCode, out var policyKind))
+        if (!IsNavigation(http))
         {
             await _next(http);
             return;
         }
-
-        var baseUrl = ResolveBaseUrl(http);
-        var pagePath = http.Request.Path.Value ?? "/";
-        SharePreviewTags tags;
-        if (kind == ShareableKind.Table)
-        {
-            tags = SharePreviewTagBuilder.Table(baseUrl, pagePath);
-        }
-        else if (kind == ShareableKind.Policy)
-        {
-            tags = await ResolvePolicyTagsAsync(http, slug!, policyKind!.Value, baseUrl, pagePath);
-        }
-        else
-        {
-            tags = await ResolveStoreTagsAsync(http, slug!, branchCode, baseUrl, pagePath);
-        }
-
-        var shell = ReadShell();
-        var html = shell is null
-            ? SharePreviewTagBuilder.MinimalDocument(tags)
-            : SharePreviewTagBuilder.InjectIntoShell(shell, tags);
-
-        http.Response.StatusCode = StatusCodes.Status200OK;
-        http.Response.ContentType = "text/html; charset=utf-8";
-        // Same no-store discipline as the public profile surface
-        // (STR-NFR-004): a suspended store must stop previewing at once.
-        // (WhatsApp/Facebook cache previews on their side regardless — see
-        // D-144 for the owner-facing note.)
-        http.Response.Headers.CacheControl = "no-store";
-        http.Response.Headers.Vary = "Accept, User-Agent";
-        if (!HttpMethods.IsHead(http.Request.Method))
-            await http.Response.WriteAsync(html, http.RequestAborted);
-    }
-
-    private enum ShareableKind { Store, Branch, Table, Policy }
-
-    /// <summary>True for a GET/HEAD navigation (HTML Accept or a known
-    /// link-preview crawler, never the SPA's X-Requested-With fetch) aimed
-    /// at /s/{slug}/branches/{code} — the JSON API path a human should
-    /// never land on (D-146B).</summary>
-    private static bool TryMatchBranchApiNavigation(
-        HttpContext http, out string? slug, out string? branchCode)
-    {
-        slug = null;
-        branchCode = null;
-        if (!HttpMethods.IsGet(http.Request.Method) && !HttpMethods.IsHead(http.Request.Method))
-            return false;
-        if (http.Request.Headers.ContainsKey("X-Requested-With"))
-            return false;
-        var accept = http.Request.Headers.Accept.ToString();
-        var userAgent = http.Request.Headers.UserAgent.ToString();
-        var isHtmlNavigation = accept.Contains("text/html", StringComparison.OrdinalIgnoreCase);
-        var isCrawler = CrawlerAgents.Any(a =>
-            userAgent.Contains(a, StringComparison.OrdinalIgnoreCase));
-        if (!isHtmlNavigation && !isCrawler)
-            return false;
         var segments = (http.Request.Path.Value ?? string.Empty)
             .Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length == 4 && segments[0] == "s" && segments[2] == "branches" &&
-            IsPathToken(segments[1]) && IsPathToken(segments[3]))
+        // A dotted last segment is a static asset, never a shop page
+        // (slugs/codes/order numbers carry no dot).
+        if (segments.Length > 0 && segments[^1].Contains('.'))
         {
-            slug = Uri.UnescapeDataString(segments[1]);
-            branchCode = Uri.UnescapeDataString(segments[3]);
-            return true;
+            await _next(http);
+            return;
         }
-        return false;
+        var query = http.Request.QueryString.Value ?? string.Empty;
+
+        // Table QR: unchanged, token never resolved.
+        if (segments.Length == 2 && segments[0] == "t" && IsPathToken(segments[1]))
+        {
+            await WriteShellAsync(http, SharePreviewTagBuilder.Table(
+                ResolveBaseUrl(http), http.Request.Path.Value ?? "/"));
+            return;
+        }
+
+        if (!IsPotentialShopPath(segments))
+        {
+            await _next(http);
+            return;
+        }
+        // The preview/redirect path bypasses the store.public endpoint
+        // rate limit (middleware, not an endpoint), so it carries its
+        // own coarse per-IP throttle: previews are read by crawlers,
+        // not scrapers. Throttled: brand shell for a shop-shaped path,
+        // pass-through for root/reserved-shaped paths.
+        if (!WithinThrottle(http))
+        {
+            if (segments.Length == 0 || StoreSlugRules.IsReserved(segments[0].ToLowerInvariant()))
+                await _next(http);
+            else
+                await WriteShellAsync(http, SharePreviewTagBuilder.Brand(
+                    ResolveBaseUrl(http), http.Request.Path.Value ?? "/"));
+            return;
+        }
+
+        // Host leg first: a custom domain resolves its tenant from the
+        // presented host (exact match, Active primary + plan + proof
+        // legs in the resolver); a former main address redirects. A
+        // platform host skips the lookup entirely.
+        string? customSlug = null;
+        StoreHostRedirect? former = null;
+        if (!IsPlatformHost(http))
+        {
+            var resolver = http.RequestServices.GetService<IStoreDomainResolver>();
+            if (resolver is not null)
+            {
+                try
+                {
+                    customSlug = await resolver.ResolveSlugByHostAsync(
+                        http.Request.Host.Host, http.RequestAborted);
+                    if (customSlug is null)
+                        former = await resolver.ResolveHostRedirectAsync(
+                            http.Request.Host.Host, http.RequestAborted);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Resolution failure must never 500 a page link:
+                    // fall through to the free-address rules, logged.
+                    _logger.LogWarning(ex,
+                        "Custom-domain resolution failed for host {Host}.",
+                        http.Request.Host.Host);
+                }
+            }
+        }
+
+        if (former is not null)
+        {
+            var suffix = await TenantSuffixAsync(http, segments, former.Slug);
+            var target = former.PrimaryHost is { } primaryHost
+                ? $"{http.Request.Scheme}://{primaryHost}{Rooted(suffix)}{query}"
+                : PlatformBaseUrl(http) is { } platformBase
+                    ? $"{platformBase}/{Uri.EscapeDataString(former.Slug)}{suffix}{query}"
+                    : $"/{Uri.EscapeDataString(former.Slug)}{suffix}{query}";
+            Redirect301(http, target);
+            return;
+        }
+
+        if (customSlug is not null)
+        {
+            await ServeCustomHostAsync(http, segments, customSlug, query);
+            return;
+        }
+
+        await ServeFreeHostAsync(http, segments, query);
     }
 
-    private static bool TryMatchShareablePath(
-        HttpContext http, out ShareableKind kind, out string? slug, out string? branchCode,
-        out CustomerPolicyKind? policyKind)
+    /// <summary>Custom-domain serving: canonical /, /menu, … (slug never
+    /// repeated); the tenant's own slug segment (or old /s/{slug}) 301s
+    /// to the same page without it; a branch link 301s to /; another
+    /// tenant's slug never resolves here (brand shell).</summary>
+    private async Task ServeCustomHostAsync(
+        HttpContext http, string[] segments, string slug, string query)
     {
-        kind = ShareableKind.Store;
-        slug = null;
-        branchCode = null;
-        policyKind = null;
+        // The presented host matched the resolver's exact-host lookup,
+        // so it is the canonical base (spoof-safe: an unmatched host
+        // never reaches here).
+        var baseUrl = $"{http.Request.Scheme}://{http.Request.Host.Value}";
+        if (segments.Length == 0 || IsShopSubpagePath(segments))
+        {
+            var canonical = segments.Length == 0 ? "/" : "/" + JoinEscaped(segments);
+            await ServeStorePageAsync(http, slug, baseUrl, canonical);
+            return;
+        }
+        if (IsBranchPath(segments, 0))
+        {
+            Redirect301(http, "/" + query);
+            return;
+        }
+        // /{own-slug}/… and /s/{own-slug}/… (alias spellings included).
+        var slugIndex = segments[0] == "s" && segments.Length >= 2 ? 1 : 0;
+        if (await SlugMatchesStoreAsync(http, segments[slugIndex], slug))
+        {
+            var rest = segments.Skip(slugIndex + 1).ToArray();
+            Redirect301(http, Rooted(CleanSuffix(rest)) + query);
+            return;
+        }
+        if (StoreSlugRules.IsReserved(segments[0].ToLowerInvariant()))
+        {
+            await _next(http); // platform page on this host too
+            return;
+        }
+        await WriteShellAsync(http, SharePreviewTagBuilder.Brand(
+            baseUrl, http.Request.Path.Value ?? "/"));
+    }
+
+    /// <summary>Free-address serving: canonical /{slug}/…; old
+    /// /s/{slug}/… and old-slug (alias) page links 301 to the same
+    /// clean page under the current slug; branch links 301 to
+    /// /{slug}; reserved names are platform pages (pass through).</summary>
+    private async Task ServeFreeHostAsync(HttpContext http, string[] segments, string query)
+    {
+        var baseUrl = ResolveBaseUrl(http);
+        if (segments.Length == 0)
+        {
+            await _next(http); // platform home
+            return;
+        }
+        if (segments[0] == "s")
+        {
+            if (segments.Length < 2 || !IsPathToken(segments[1])
+                || StoreSlugRules.IsReserved(segments[1].ToLowerInvariant()))
+            {
+                await _next(http);
+                return;
+            }
+            var canonical = await CanonicalSlugAsync(http, segments[1]);
+            var rest = segments.Skip(2).ToArray();
+            Redirect301(http,
+                $"/{Uri.EscapeDataString(canonical)}{CleanSuffix(rest)}{query}");
+            return;
+        }
+        if (StoreSlugRules.IsReserved(segments[0].ToLowerInvariant())
+            || !IsPathToken(segments[0]))
+        {
+            await _next(http);
+            return;
+        }
+        var slugSegment = segments[0];
+        if (IsBranchPath(segments, 1))
+        {
+            var canonical = await CanonicalSlugAsync(http, slugSegment);
+            Redirect301(http, $"/{Uri.EscapeDataString(canonical)}{query}");
+            return;
+        }
+        if (segments.Length > 1 && !IsShopSubpagePath(segments.Skip(1).ToArray()))
+        {
+            await _next(http); // unknown subpath: API/FE decides
+            return;
+        }
+        var profile = await ProfileAsync(http, slugSegment);
+        if (profile is null)
+        {
+            await WriteShellAsync(http, SharePreviewTagBuilder.Brand(
+                baseUrl, http.Request.Path.Value ?? "/"));
+            return;
+        }
+        var subpath = segments.Length == 1 ? string.Empty : "/" + JoinEscaped(segments.Skip(1));
+        if (!string.Equals(profile.Slug, slugSegment, StringComparison.Ordinal))
+        {
+            // Old slug (alias) or non-canonical spelling: permanent
+            // redirect to the same clean page under the current slug.
+            Redirect301(http,
+                $"/{Uri.EscapeDataString(profile.Slug)}{CleanSuffix(segments.Skip(1).ToArray())}{query}");
+            return;
+        }
+        await ServeStorePageAsync(http, profile.Slug, baseUrl,
+            $"/{Uri.EscapeDataString(profile.Slug)}{subpath}", profile);
+    }
+
+    /// <summary>Serves the shell for a shop page: policy subpages carry
+    /// policy tags only while published; everything else the store
+    /// preview. Canonical path is the clean address being served.</summary>
+    private async Task ServeStorePageAsync(
+        HttpContext http, string slug, string baseUrl, string canonicalPath,
+        StorePublicProfileDto? knownProfile = null)
+    {
+        var profile = knownProfile ?? await ProfileAsync(http, slug);
+        if (profile is null)
+        {
+            await WriteShellAsync(http, SharePreviewTagBuilder.Brand(
+                baseUrl, http.Request.Path.Value ?? "/"));
+            return;
+        }
+        var last = canonicalPath.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .LastOrDefault();
+        if (last is "privacy" or "ordering-terms" or "terms")
+        {
+            var kind = last == "privacy"
+                ? CustomerPolicyKind.PrivacyPolicy
+                : CustomerPolicyKind.OrderingTerms;
+            var published = kind == CustomerPolicyKind.PrivacyPolicy
+                ? profile.HasPublishedPrivacyPolicy
+                : profile.HasPublishedOrderingTerms;
+            var policyCanonical = canonicalPath.EndsWith("/terms", StringComparison.Ordinal)
+                ? canonicalPath[..^"/terms".Length] + "/ordering-terms"
+                : canonicalPath;
+            await WriteShellAsync(http, published
+                ? SharePreviewTagBuilder.ForPolicy(profile, kind, baseUrl, policyCanonical)
+                : SharePreviewTagBuilder.Brand(baseUrl, http.Request.Path.Value ?? "/"));
+            return;
+        }
+        await WriteShellAsync(http, SharePreviewTagBuilder.ForStore(
+            profile, null, baseUrl, http.Request.Path.Value ?? "/", canonicalPath));
+    }
+
+    /// <summary>The clean suffix ("" or "/menu" …) a tenant-address
+    /// path carries, for former-main redirects: strips an own-slug or
+    /// /s/{own-slug} prefix (alias spellings included), branch links
+    /// collapse to the tenant root, everything else is preserved.</summary>
+    private async Task<string> TenantSuffixAsync(
+        HttpContext http, string[] segments, string slug)
+    {
+        if (segments.Length == 0) return string.Empty;
+        if (IsBranchPath(segments, 0)) return string.Empty;
+        var slugIndex = segments[0] == "s" && segments.Length >= 2 ? 1 : 0;
+        if (await SlugMatchesStoreAsync(http, segments[slugIndex], slug))
+            return CleanSuffix(segments.Skip(slugIndex + 1).ToArray());
+        return CleanSuffix(segments);
+    }
+
+    /// <summary>Clean suffix for the page segments after the tenant
+    /// address: branch links collapse to the tenant root, the legacy
+    /// policies/{kind} API-shaped page maps to the clean policy page,
+    /// "terms" maps to "ordering-terms", everything else preserved.</summary>
+    private static string CleanSuffix(string[] rest)
+    {
+        if (rest.Length == 0) return string.Empty;
+        if (IsBranchPath(rest, 0)) return string.Empty;
+        if (rest.Length == 2 && rest[0] == "policies")
+            return rest[1].ToLowerInvariant() switch
+            {
+                "privacy" => "/privacy",
+                "terms" => "/ordering-terms",
+                _ => "/" + JoinEscaped(rest),
+            };
+        if (rest.Length == 1 && rest[0] == "terms") return "/ordering-terms";
+        return "/" + JoinEscaped(rest);
+    }
+
+    private static string Rooted(string suffix) => suffix.Length == 0 ? "/" : suffix;
+
+    private static string JoinEscaped(IEnumerable<string> segments)
+        => string.Join("/", segments.Select(Uri.EscapeDataString));
+
+    /// <summary>Branch-link shape at an offset: b/{code} or
+    /// branches/{code} (exactly those two segments).</summary>
+    private static bool IsBranchPath(string[] segments, int offset)
+        => segments.Length == offset + 2
+           && segments[offset] is "b" or "branches"
+           && IsPathToken(segments[offset + 1]);
+
+    private static bool IsShopSubpagePath(string[] segments)
+        => (segments.Length == 1 && ShopSubpages.Contains(segments[0]))
+           || (segments.Length == 2 && segments[0] == "order" && IsPathToken(segments[1]));
+
+    /// <summary>Paths that could be a shop page (and so earn the host
+    /// lookup): root, old /s/…, a slug-shaped first segment, or a shop
+    /// subpage name (custom-domain /menu, /contact, …). Reserved
+    /// platform names other than the shop-subpage collisions
+    /// (contact/privacy/terms) never qualify.</summary>
+    private static bool IsPotentialShopPath(string[] segments)
+    {
+        if (segments.Length == 0) return true;
+        var first = segments[0].ToLowerInvariant();
+        if (first == "s") return segments.Length >= 2;
+        if (ShopSubpages.Contains(first)) return true;
+        if (StoreSlugRules.IsReserved(first)) return false;
+        return IsPathToken(segments[0]);
+    }
+
+    private static bool IsNavigation(HttpContext http)
+    {
         if (!HttpMethods.IsGet(http.Request.Method) && !HttpMethods.IsHead(http.Request.Method))
             return false;
         // The SPA's own fetch always carries this header (CSRF guard); an API
-        // call must never be answered with HTML.
+        // call must never be answered with HTML or a page redirect.
         if (http.Request.Headers.ContainsKey("X-Requested-With"))
             return false;
         var accept = http.Request.Headers.Accept.ToString();
         var userAgent = http.Request.Headers.UserAgent.ToString();
-        var isHtmlNavigation = accept.Contains("text/html", StringComparison.OrdinalIgnoreCase);
-        var isCrawler = CrawlerAgents.Any(a =>
-            userAgent.Contains(a, StringComparison.OrdinalIgnoreCase));
-        if (!isHtmlNavigation && !isCrawler)
-            return false;
-
-        var segments = (http.Request.Path.Value ?? string.Empty)
-            .Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length == 2 && segments[0] == "t" && IsPathToken(segments[1]))
-        {
-            kind = ShareableKind.Table;
-            return true;
-        }
-        if (segments.Length == 2 && segments[0] == "s" && IsPathToken(segments[1]))
-        {
-            kind = ShareableKind.Store;
-            slug = Uri.UnescapeDataString(segments[1]);
-            return true;
-        }
-        if (segments.Length == 4 && segments[0] == "s" && segments[2] == "b" &&
-            IsPathToken(segments[1]) && IsPathToken(segments[3]))
-        {
-            kind = ShareableKind.Branch;
-            slug = Uri.UnescapeDataString(segments[1]);
-            branchCode = Uri.UnescapeDataString(segments[3]);
-            return true;
-        }
-        if (segments.Length == 3 && segments[0] == "s" && IsPathToken(segments[1]) &&
-            segments[2] is "privacy" or "ordering-terms")
-        {
-            kind = ShareableKind.Policy;
-            slug = Uri.UnescapeDataString(segments[1]);
-            policyKind = segments[2] == "privacy"
-                ? CustomerPolicyKind.PrivacyPolicy
-                : CustomerPolicyKind.OrderingTerms;
-            return true;
-        }
-        return false;
+        return accept.Contains("text/html", StringComparison.OrdinalIgnoreCase)
+            || CrawlerAgents.Any(a => userAgent.Contains(a, StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>Slugs/codes/tokens never contain a dot; a dotted segment is a
@@ -500,67 +708,62 @@ public sealed class SharePreviewMiddleware
     private static bool IsPathToken(string segment) =>
         segment.Length is > 0 and <= 128 && !segment.Contains('.');
 
-    private async Task<SharePreviewTags> ResolveStoreTagsAsync(
-        HttpContext http, string slug, string? branchCode, string baseUrl, string pagePath)
+    private async Task<StorePublicProfileDto?> ProfileAsync(HttpContext http, string slug)
     {
         try
         {
-            // The preview path bypasses the store.public endpoint rate limit
-            // (middleware, not an endpoint), so it carries its own coarse
-            // per-IP throttle: previews are read by crawlers, not scrapers.
-            if (!WithinThrottle(http))
-                return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
-
-            var profileService = http.RequestServices.GetRequiredService<IStorePublicProfile>();
-            var profile = await profileService.GetPublicProfileAsync(
-                slug, DateTime.UtcNow, http.RequestAborted);
-            if (profile is null)
-                return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
-
-            StorePublicBranchDto? branch = null;
-            if (branchCode is not null)
-            {
-                branch = profile.Branches.FirstOrDefault(b =>
-                    string.Equals(b.Code, branchCode, StringComparison.OrdinalIgnoreCase));
-                if (branch is null)
-                    return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
-            }
-            return SharePreviewTagBuilder.ForStore(profile, branch, baseUrl, pagePath);
+            var profileService = http.RequestServices.GetService<IStorePublicProfile>();
+            return profileService is null
+                ? null
+                : await profileService.GetPublicProfileAsync(
+                    Uri.UnescapeDataString(slug), DateTime.UtcNow, http.RequestAborted);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // A preview must never 500 a shared link: brand fallback, logged.
-            _logger.LogWarning(ex, "Share preview resolution failed for slug {Slug}; serving brand tags.", slug);
-            return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
+            _logger.LogWarning(ex,
+                "Share preview resolution failed for slug {Slug}; serving brand tags.", slug);
+            return null;
         }
     }
 
-    /// <summary>Policy-page tags: shop name + policy title only while the
-    /// policy is currently published (profile flag); unpublished, hidden
-    /// or unknown shops get the generic brand preview — draft content is
-    /// never reachable from here.</summary>
-    private async Task<SharePreviewTags> ResolvePolicyTagsAsync(
-        HttpContext http, string slug, CustomerPolicyKind policyKind, string baseUrl, string pagePath)
+    /// <summary>The store's current slug for a presented slug segment
+    /// (alias → current), or the segment itself when it names no
+    /// visible store — the redirect shape is identical either way, so
+    /// it is no existence oracle.</summary>
+    private async Task<string> CanonicalSlugAsync(HttpContext http, string slugSegment)
+        => (await ProfileAsync(http, slugSegment))?.Slug
+           ?? Uri.UnescapeDataString(slugSegment).ToLowerInvariant();
+
+    private async Task<bool> SlugMatchesStoreAsync(
+        HttpContext http, string slugSegment, string slug)
+        => string.Equals(Uri.UnescapeDataString(slugSegment), slug,
+               StringComparison.OrdinalIgnoreCase)
+           || (await ProfileAsync(http, slugSegment))?.Slug == slug;
+
+    private static void Redirect301(HttpContext http, string location)
     {
-        try
-        {
-            if (!WithinThrottle(http))
-                return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
-            var profileService = http.RequestServices.GetRequiredService<IStorePublicProfile>();
-            var profile = await profileService.GetPublicProfileAsync(
-                slug, DateTime.UtcNow, http.RequestAborted);
-            var published = profile is not null && (policyKind == CustomerPolicyKind.PrivacyPolicy
-                ? profile.HasPublishedPrivacyPolicy
-                : profile.HasPublishedOrderingTerms);
-            return published
-                ? SharePreviewTagBuilder.ForPolicy(profile!, policyKind, baseUrl)
-                : SharePreviewTagBuilder.Brand(baseUrl, pagePath);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(ex, "Share preview resolution failed for slug {Slug}; serving brand tags.", slug);
-            return SharePreviewTagBuilder.Brand(baseUrl, pagePath);
-        }
+        http.Response.StatusCode = StatusCodes.Status301MovedPermanently;
+        http.Response.Headers.Location = location;
+        // The same URL answers JSON to API clients: caches must key on
+        // the navigation shape, never serve the redirect to a fetch.
+        http.Response.Headers.Vary = "Accept, User-Agent";
+    }
+
+    private async Task WriteShellAsync(HttpContext http, SharePreviewTags tags)
+    {
+        var shell = ReadShell();
+        var html = shell is null
+            ? SharePreviewTagBuilder.MinimalDocument(tags)
+            : SharePreviewTagBuilder.InjectIntoShell(shell, tags);
+        http.Response.StatusCode = StatusCodes.Status200OK;
+        http.Response.ContentType = "text/html; charset=utf-8";
+        // Same no-store discipline as the public profile surface
+        // (STR-NFR-004): a suspended store must stop previewing at once.
+        http.Response.Headers.CacheControl = "no-store";
+        http.Response.Headers.Vary = "Accept, User-Agent";
+        if (!HttpMethods.IsHead(http.Request.Method))
+            await http.Response.WriteAsync(html, http.RequestAborted);
     }
 
     private static bool WithinThrottle(HttpContext http)
@@ -579,17 +782,41 @@ public sealed class SharePreviewMiddleware
         return count < 120;
     }
 
-    private string ResolveBaseUrl(HttpContext http)
+    /// <summary>Hosts that are the platform itself (never a tenant
+    /// custom domain): loopback, the platform domain tree, and the
+    /// configured public base host. Skipping the resolver lookup there
+    /// keeps platform page navigations off the database; any other
+    /// host is resolved exact-match by the resolver (spoof-safe).</summary>
+    private bool IsPlatformHost(HttpContext http)
+    {
+        var host = http.Request.Host.Host.TrimEnd('.').ToLowerInvariant();
+        if (host is "localhost" or "127.0.0.1" or "::1"
+            or "dastarkhwan.pk" or "www.dastarkhwan.pk"
+            || host.EndsWith(".dastarkhwan.pk", StringComparison.Ordinal))
+            return true;
+        var baseUrl = PlatformBaseUrl(http);
+        return baseUrl is not null
+            && Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
+            && string.Equals(uri.Host, host, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? PlatformBaseUrl(HttpContext http)
     {
         var options = http.RequestServices.GetService<PublicStorefrontOptions>();
-        if (!string.IsNullOrWhiteSpace(options?.BaseUrl))
-            return options.BaseUrl.TrimEnd('/');
+        return string.IsNullOrWhiteSpace(options?.BaseUrl)
+            ? null
+            : options.BaseUrl.TrimEnd('/');
+    }
+
+    private string ResolveBaseUrl(HttpContext http)
+    {
+        if (PlatformBaseUrl(http) is { } configured)
+            return configured;
         // E-04: without a configured PublicStorefront:BaseUrl the
         // presented host is only trustworthy in Development; in
         // production an unconfigured base must not let a spoofed Host
         // mint canonical/OG URLs for an attacker domain. Fall back to a
-        // relative base (tags stay path-only) and log once per request
-        // shape via the warning below.
+        // relative base (tags stay path-only) and log the warning.
         if (!_environment.IsDevelopment())
         {
             _logger.LogWarning(

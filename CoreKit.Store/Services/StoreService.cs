@@ -63,6 +63,7 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
     private readonly IRlsSystemScope? _rls;
     private readonly IBranchAccessGuard? _branchGuard;
     private readonly IMediaReferenceVerifier? _mediaVerifier;
+    private readonly IAccessService? _access;
     private readonly int _maxBoundaryPolygonPoints;
     private readonly TableQrOptions _tableQrOptions;
 
@@ -104,10 +105,15 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
         IConfiguration? configuration = null,
         IValidator<SaveBranchDineInVerificationRequest>? saveDineInVerificationValidator = null,
         IMediaReferenceVerifier? mediaVerifier = null,
-        IOptions<TableQrOptions>? tableQrOptions = null)
+        IOptions<TableQrOptions>? tableQrOptions = null,
+        // Owner-only domain writes (2027-01-02): optional trailing port,
+        // the CatalogService precedent. Production composition supplies
+        // it and the fresh owner check binds; a hand-built instance
+        // without it keeps the store.manage guard alone (tests/tools).
+        IAccessService? access = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
-        _mediaVerifier = mediaVerifier;
+        _mediaVerifier = mediaVerifier; _access = access;
         // An unwired gate is not an error: the gate with no reader behind it resolves
         // every question fail-closed (limit 0), which is exactly the ST-02 contract.
         _entitlements = entitlements ?? new StoreEntitlementGate(null);
@@ -1203,13 +1209,9 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
             "That slug is already in use by another store.", 409);
     }
 
-    private static readonly HashSet<string> ReservedSlugs = new(StringComparer.Ordinal)
-    {
-        "account", "admin", "api", "app", "assets", "dashboard", "health", "help", "login",
-        "mail", "onboarding", "platform", "public", "qr", "register", "s", "settings",
-        "signup", "static", "store", "stores", "subscription", "subscriptions", "support",
-        "tenants", "users", "www"
-    };
+    // One reserved set for create/rename/derive/branch-code/resolution/
+    // serving (StoreSlugRules, 2027-01-02 clean-address rule).
+    private static readonly IReadOnlySet<string> ReservedSlugs = StoreSlugRules.Reserved;
 
     // Q-16 (L10-10): one supported-currency registry (CoreKit.Shared).
     private static string NormalizeCurrency(string? currency)

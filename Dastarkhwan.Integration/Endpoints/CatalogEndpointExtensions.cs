@@ -62,6 +62,19 @@ public static class CatalogEndpointExtensions
         group.MapGet("/menu", async (ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.GetMergedMenuAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
+        // Changes today (2027-01-02): structured menu activity feed.
+        // catalog.manage only — cashier/waiter/kitchen hold catalog.view
+        // and get no staff-change feed; the service narrows branch-only
+        // managers to their assigned branches plus shared changes.
+        group.MapGet("/activity/today", async (ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.GetMenuActivityTodayAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage");
+        group.MapGet("/activity", async (string? cursor, string? q, string? kind, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ListMenuActivityAsync(cursor, q, kind, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage");
+        group.MapPost("/activity/seen", async (ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.MarkMenuActivitySeenAsync(ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/menu/publish-all", async (ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.PublishAllServingAsync(ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
@@ -149,6 +162,13 @@ public static class CatalogEndpointExtensions
         group.MapGet("/menus/{menuId:guid}/branch-overrides", async (Guid menuId, ICatalogService service, CancellationToken ct) =>
             ToHttp(await service.ListMenuBranchOverridesAsync(menuId, ct)))
             .RequireAuthorization().RequireAccessPermission("catalog.view");
+        // Prices smart batch (2027-01-02): copy / bulk / reset / restore
+        // one branch's differences atomically — catalog.manage +
+        // tenant.write like every Catalog write; the service re-checks
+        // fresh with branch narrowing on target (and copy source).
+        group.MapPost("/menus/{menuId:guid}/branch-differences/batch", async (Guid menuId, BranchDifferencesBatchRequest request, ICatalogService service, CancellationToken ct) =>
+            ToHttp(await service.ApplyBranchDifferencesBatchAsync(menuId, request, ct)))
+            .RequireAuthorization().RequireAccessPermission("catalog.manage").RequireRateLimiting("tenant.write");
 
         // Menu items: placements of products on the menu.
         group.MapPost("/menus/{menuId:guid}/items", async (Guid menuId, CreateCatalogMenuItemRequest request, ICatalogService service, CancellationToken ct) =>

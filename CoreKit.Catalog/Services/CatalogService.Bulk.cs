@@ -52,6 +52,8 @@ public sealed partial class CatalogService
         if (failure is not null) return failure;
         if (request is null)
             return Fail<BulkOperationResultDto>("catalog.validation", "Bulk availability details are required.");
+        if (ValidateSoldOutMode(request.SoldOutMode) is { } modeError)
+            return Fail<BulkOperationResultDto>("catalog.validation", modeError);
         // Shape validation (FluentValidation Stage 4) at the position the former
         // inline checks ran: BulkAvailabilityRequestValidator lifts the target,
         // branch-id and id-list rules (including ValidateBulkIds' empty/cap
@@ -69,13 +71,21 @@ public sealed partial class CatalogService
 
         var changed = 0;
         var alreadyInState = 0;
+        var overallSoldOutUntil = request.Target == BulkAvailabilityTarget.Overall
+            ? await SoldOutExpiryAsync(scope!, request.IsAvailable, request.SoldOutMode, branchId: null, ct)
+            : null;
         if (!branchTarget)
         {
             foreach (var item in items!)
             {
                 var current = GetAvailabilityLeg(item, request.Target);
-                if (current == request.IsAvailable) { alreadyInState++; continue; }
+                if (current == request.IsAvailable
+                    && (request.Target != BulkAvailabilityTarget.Overall
+                        || item.SoldOutUntilUtc == overallSoldOutUntil))
+                { alreadyInState++; continue; }
                 SetAvailabilityLeg(item, request.Target, request.IsAvailable);
+                if (request.Target == BulkAvailabilityTarget.Overall)
+                    item.SoldOutUntilUtc = overallSoldOutUntil;
                 Touch(item);
                 changed++;
                 StageAudit(scope!.Store.StoreId, "catalog.bulk_availability_set", "menu_item", item.Id,
@@ -85,9 +95,12 @@ public sealed partial class CatalogService
         else
         {
             var branchId = request.BranchId!.Value;
-            if (await ResolveOwnBranchAsync(scope!, branchId, ct) is null)
+            var branch = await ResolveOwnBranchAsync(scope!, branchId, ct);
+            if (branch is null)
                 return Fail<BulkOperationResultDto>("catalog.not_found", "Branch was not found.", 404,
                     new[] { branchId });
+            var branchSoldOutUntil = await SoldOutExpiryAsync(
+                scope!, request.IsAvailable, request.SoldOutMode, branchId, ct);
             var itemIds = items!.Select(x => x.Id).ToArray();
             var overrides = await _db.BranchItemOverrides
                 .Where(x => itemIds.Contains(x.MenuItemId) && x.BranchId == branchId)
@@ -96,9 +109,12 @@ public sealed partial class CatalogService
             {
                 if (overrides.TryGetValue(item.Id, out var row))
                 {
-                    if (row.IsAvailable == request.IsAvailable) { alreadyInState++; continue; }
+                    if (row.IsAvailable == request.IsAvailable
+                        && row.SoldOutUntilUtc == branchSoldOutUntil)
+                    { alreadyInState++; continue; }
                     var old = row.IsAvailable;
                     row.IsAvailable = request.IsAvailable;
+                    row.SoldOutUntilUtc = branchSoldOutUntil;
                     Touch(row);
                     changed++;
                     StageAudit(scope!.Store.StoreId, "catalog.bulk_availability_set",
@@ -115,6 +131,7 @@ public sealed partial class CatalogService
                     {
                         Id = Guid.NewGuid(), MenuItemId = item.Id, BranchId = branchId,
                         Price = null, IsAvailable = request.IsAvailable,
+                        SoldOutUntilUtc = branchSoldOutUntil,
                         CreatedAtUtc = UtcNow, CreatedBy = ActorId
                     };
                     _db.BranchItemOverrides.Add(created);
@@ -129,6 +146,26 @@ public sealed partial class CatalogService
         if (changed > 0)
         {
             TouchMenu(menu!);
+            var branchForActivity = branchTarget && request.BranchId is { } activityBranchId
+                ? await ResolveOwnBranchAsync(scope!, activityBranchId, ct)
+                : null;
+            await StageActivityAsync(scope!, "sold",
+                request.IsAvailable
+                    ? $"{changed} foods selling again"
+                    : request.SoldOutMode == CatalogSoldOutModes.Today
+                        && request.Target != BulkAvailabilityTarget.DineIn
+                        && request.Target != BulkAvailabilityTarget.Takeaway
+                        && request.Target != BulkAvailabilityTarget.WhatsAppOrdering
+                        && request.Target != BulkAvailabilityTarget.Delivery
+                        ? $"{changed} foods sold out today"
+                        : $"{changed} foods sold out",
+                branchForActivity is null ? "Changed together" : $"At {branchForActivity.Name}, changed together",
+                // Truthful live leg: only the branch-override target is
+                // auto-live; overall/channel legs are draft placements
+                // customers see only after the next publish.
+                null, null, isLive: branchTarget, risk: changed >= LargeBulkRiskCount,
+                branchId: branchForActivity?.BranchId, branchName: branchForActivity?.Name,
+                targetKind: "foods", targetQuery: null, ct, batchCount: changed);
             if (await TrySaveAsync<BulkOperationResultDto>(ct) is { } conflict) return conflict;
         }
         return CatalogResult<BulkOperationResultDto>.Success(new BulkOperationResultDto(
@@ -347,7 +384,24 @@ public sealed partial class CatalogService
                 return Fail<BulkOperationResultDto>("catalog.validation", "The bulk price target is not recognized.");
         }
 
-        if (changed > 0 && await TrySaveAsync<BulkOperationResultDto>(ct) is { } conflict) return conflict;
+        if (changed > 0)
+        {
+            var branchForActivity = request.Target == BulkPriceTarget.BranchOverridePrice
+                && request.BranchId is { } activityBranchId
+                    ? await ResolveOwnBranchAsync(scope!, activityBranchId, ct)
+                    : null;
+            await StageActivityAsync(scope!, "prices",
+                $"{changed} prices changed together",
+                branchForActivity is null
+                    ? "Shared menu prices, changed together"
+                    : $"At {branchForActivity.Name}, changed together",
+                null, null, isLive: branchForActivity is not null,
+                risk: changed >= LargeBulkRiskCount
+                    || changes.Any(c => PriceRisk(c.OldPrice, c.NewPrice)),
+                branchId: branchForActivity?.BranchId, branchName: branchForActivity?.Name,
+                targetKind: "prices", targetQuery: null, ct, batchCount: changed);
+            if (await TrySaveAsync<BulkOperationResultDto>(ct) is { } conflict) return conflict;
+        }
         return CatalogResult<BulkOperationResultDto>.Success(new BulkOperationResultDto(
             requested, changed, alreadyInState, changes));
     }

@@ -287,7 +287,7 @@ public sealed partial class StoreService
         var rows = await _db.Branches.AsNoTracking()
             .Where(x => x.StoreId == store!.Id)
             .OrderByDescending(x => x.IsMain).ThenBy(x => x.CreatedAtUtc).ThenBy(x => x.Id)
-            .Select(x => new StoreBranchSummaryDto(x.Id, x.Name, x.Code, x.IsMain, x.Status))
+            .Select(x => new StoreBranchSummaryDto(x.Id, x.Name, x.Code, x.IsMain, x.Status, x.DeliveryPaused))
             .ToListAsync(ct);
         // D-153: summaries intersect with branches the caller may view
         // (tenant store.view/catalog.view = all; branch grants = theirs).
@@ -582,6 +582,7 @@ public sealed partial class StoreService
                         row.Status = target;
                         row.PausedAtUtc = null;
                         row.PausedUntilUtc = null;
+                        row.DeliveryPaused = false;
                         Touch(row);
                         StageBranchAudit(store!, row, operation, request?.Reason);
                         await _db.SaveChangesAsync(ct);
@@ -613,6 +614,7 @@ public sealed partial class StoreService
             // Active-branch lever only).
             row.PausedAtUtc = null;
             row.PausedUntilUtc = null;
+            row.DeliveryPaused = false;
             Touch(row);
             StageBranchAudit(store!, row, operation, request?.Reason);
             if (await TrySaveAsync<StoreBranchDto>(ct) is { } conflict) return conflict;
@@ -642,6 +644,7 @@ public sealed partial class StoreService
                 // OB-14: suspend/close clear any manual pause.
                 row.PausedAtUtc = null;
                 row.PausedUntilUtc = null;
+                row.DeliveryPaused = false;
                 if (target == StoreBranchStatus.Closed) row.IsMain = false;
                 Touch(row);
                 // A-02 lifecycle hook (D-134): Close kills the branch's
@@ -703,7 +706,7 @@ public sealed partial class StoreService
         row.DineInEnabled, row.TakeawayEnabled, row.WhatsAppOrderingEnabled,
         row.Status, row.CreatedAtUtc, row.UpdatedAtUtc,
         row.CashAtCounterEnabled, row.CashOnDeliveryEnabled, row.TableSessionLifetimeHours,
-        row.PausedAtUtc, row.PausedUntilUtc, row.ConcurrencyStamp);
+        row.PausedAtUtc, row.PausedUntilUtc, row.ConcurrencyStamp, row.DeliveryPaused);
 
     // Internal since FluentValidation Stage 4: the branch validators delegate to it verbatim.
     internal static string? ValidateBranchContacts(string? phone, string? whatsApp, string? email)

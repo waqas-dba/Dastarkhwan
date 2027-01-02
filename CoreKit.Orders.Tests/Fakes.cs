@@ -710,6 +710,9 @@ public sealed class FakeStoreAvailability : IStoreAvailability
     public bool? Entitled { get; set; }
     public bool? Configured { get; set; }
     public bool? Open { get; set; }
+    /// <summary>Delivery-channel pause (2027-01-02): the branch's
+    /// delivery pause state on the eligibility verdict.</summary>
+    public bool DeliveryPaused { get; set; }
     public DateTime? NextOpeningUtc { get; set; }
     public string Timezone { get; set; } = "Asia/Karachi";
 
@@ -734,7 +737,9 @@ public sealed class FakeStoreAvailability : IStoreAvailability
         var open = Open ?? eligible;
         return Task.FromResult<BranchChannelEligibilityDto?>(
             new BranchChannelEligibilityDto(branchId, channel, entitled, configured, open,
-                entitled && configured && open, NextOpeningUtc, Timezone));
+                entitled && configured && open
+                    && !(channel == BranchChannel.Delivery && DeliveryPaused),
+                NextOpeningUtc, Timezone, DeliveryPaused));
     }
 }
 

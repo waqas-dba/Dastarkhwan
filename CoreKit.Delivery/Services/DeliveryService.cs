@@ -769,6 +769,14 @@ public sealed partial class DeliveryService : IDeliveryService
                 "This shop does not take cash on delivery, so delivery orders cannot be placed. Choose pickup or call the shop.",
                 settings.DeliveryFeeAmount, distanceKm, pinRequired);
 
+        // Delivery-channel pause (2027-01-02): the quote verdict
+        // matches placement — paused is its own plain reason, never
+        // an advertised fee into a refusal.
+        if (branch.DeliveryPaused)
+            return new DeliveryQuoteDto(false, "delivery_paused",
+                "Delivery is paused at this branch. Pickup is available.",
+                settings.DeliveryFeeAmount, distanceKm, pinRequired);
+
         // Zones are the geometry truth once any zone exists: inside ANY
         // active zone = eligible (edge = inside), matched zone reported
         // for the order snapshot. Zones exist but none active fails

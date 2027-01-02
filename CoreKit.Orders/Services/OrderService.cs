@@ -1882,6 +1882,14 @@ public sealed partial class OrderService : IOrderService, IOrderPublicService, I
         if (eligibility is null)
             return Fail<T>("orders.channel_not_eligible",
                 "This branch cannot accept orders for this channel right now.", 409);
+        // Delivery-channel pause (2027-01-02): every other leg passes
+        // and only the pause stops delivery — say exactly that, on
+        // both planes (the pause is already public on the branch
+        // profile). Pickup/dine-in never reach this branch.
+        if (channel == BranchChannel.Delivery && eligibility.DeliveryPaused
+            && eligibility.IsEntitled && eligibility.IsConfigured && eligibility.IsOpen)
+            return Fail<T>("orders.delivery_paused",
+                "Delivery is paused at this branch. Pickup is available.", 409);
         var channelName = channel switch
         {
             BranchChannel.DineIn => "Dine-in ordering",

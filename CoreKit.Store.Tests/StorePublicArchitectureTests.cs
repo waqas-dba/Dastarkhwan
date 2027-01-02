@@ -86,7 +86,7 @@ public sealed class StorePublicArchitectureTests
         {
             "Address", "Availability", "Channels", "Code",
             // D-125 (B-08): the branch's delivery fee + radius join the allow-list.
-            "DeliveryAreaType", "DeliveryFeeAmount", "DeliveryPolygon", "DeliveryRadiusKm", "DeliveryZones",
+            "DeliveryAreaType", "DeliveryFeeAmount", "DeliveryPaused", "DeliveryPolygon", "DeliveryRadiusKm", "DeliveryZones",
             // Phase 0: branch public email joins.
             "Email", "IsMain",
             "Latitude", "Longitude", "Name",
@@ -273,6 +273,8 @@ public sealed class StorePublicArchitectureTests
             "dineIn", "takeaway", "whatsAppOrdering", "delivery",
             // Q-02 (D-171): composed handoff eligibility boolean.
             "whatsAppHandoffEnabled",
+            // Delivery-channel pause (2027-01-02): plain branch state.
+            "deliveryPaused",
             // D-146B payment methods
             "paymentMethods", "cashAtCounter", "cashOnDelivery", "manualTransfer",
             // GloriaFood mission 2026-12-13 weekly hours table

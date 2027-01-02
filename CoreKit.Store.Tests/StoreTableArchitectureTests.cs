@@ -79,7 +79,11 @@ public sealed class StoreTableArchitectureTests
             // branch-scoped AnyAsync existence checks only (dine-in needs an
             // active table) on a branch already resolved in tenant scope.
             Path.Combine("Services", "StoreService.Channels.cs"),
-            Path.Combine("Services", "StoreService.Completeness.cs")
+            Path.Combine("Services", "StoreService.Completeness.cs"),
+            // Business activity (2027-01-02): name-only enrichment read
+            // (table/section names for audit rows), scoped to the
+            // tenant's own branch ids; no QR set, no writes.
+            Path.Combine("Services", "StoreActivityReader.cs")
         };
         var offenders = ProductionFiles(storeDir)
             .Where(path => patterns.Any(p => File.ReadAllText(path).Contains(p, StringComparison.Ordinal)))

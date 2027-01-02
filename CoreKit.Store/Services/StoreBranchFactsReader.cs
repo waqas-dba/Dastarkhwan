@@ -22,7 +22,7 @@ public sealed class StoreBranchFactsReader : IStoreBranchFactsReader, IStoreBran
             {
                 x.Id, x.StoreId, x.Name, x.Latitude, x.Longitude, x.Status,
                 x.DineInEnabled, x.TakeawayEnabled, x.WhatsAppOrderingEnabled,
-                x.CashOnDeliveryEnabled
+                x.CashOnDeliveryEnabled, x.DeliveryPaused
             })
             .FirstOrDefaultAsync(ct);
         if (branch is null) return null;
@@ -35,7 +35,7 @@ public sealed class StoreBranchFactsReader : IStoreBranchFactsReader, IStoreBran
             storeStatus == StoreStatus.Closed, branch.Status == StoreBranchStatus.Closed,
             branch.Status == StoreBranchStatus.Active,
             branch.DineInEnabled || branch.TakeawayEnabled || branch.WhatsAppOrderingEnabled,
-            branch.CashOnDeliveryEnabled);
+            branch.CashOnDeliveryEnabled, branch.DeliveryPaused);
     }
 
     public async Task<IReadOnlyList<StoreBranchFactsDto>> GetBranchFactsAsync(
@@ -51,14 +51,14 @@ public sealed class StoreBranchFactsReader : IStoreBranchFactsReader, IStoreBran
                 (b, s) => new
                 {
                     b.Id, b.Name, b.Latitude, b.Longitude, BranchStatus = b.Status, StoreStatus = s.Status,
-                    b.DineInEnabled, b.TakeawayEnabled, b.WhatsAppOrderingEnabled, b.CashOnDeliveryEnabled
+                    b.DineInEnabled, b.TakeawayEnabled, b.WhatsAppOrderingEnabled, b.CashOnDeliveryEnabled, b.DeliveryPaused
                 })
             .ToListAsync(ct);
         return rows.Select(r => new StoreBranchFactsDto(r.Id, r.Name, r.Latitude, r.Longitude,
             r.StoreStatus == StoreStatus.Closed, r.BranchStatus == StoreBranchStatus.Closed,
             r.BranchStatus == StoreBranchStatus.Active,
             r.DineInEnabled || r.TakeawayEnabled || r.WhatsAppOrderingEnabled,
-            r.CashOnDeliveryEnabled)).ToArray();
+            r.CashOnDeliveryEnabled, r.DeliveryPaused)).ToArray();
     }
 
     public async Task<StoreBranchScopeDto?> GetBranchScopeAsync(Guid branchId, CancellationToken ct = default)

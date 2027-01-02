@@ -52,6 +52,8 @@ public static class StoreServiceCollectionExtensions
         services.AddScoped<StoreBranchFactsReader>();
         services.AddScoped<IStoreBranchFactsReader>(sp => sp.GetRequiredService<StoreBranchFactsReader>());
         services.AddScoped<IStoreBranchScopeReader>(sp => sp.GetRequiredService<StoreBranchFactsReader>());
+        // Business tab unified activity: trusted shop-activity feed read.
+        services.AddScoped<IStoreActivityReader, StoreActivityReader>();
         services.AddScoped<IStoreResolver>(sp => sp.GetRequiredService<StoreResolver>());
         services.AddScoped<IBranchResolver>(sp => sp.GetRequiredService<StoreResolver>());
         // Public-ordering program: the branch-table name read Orders

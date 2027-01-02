@@ -31,7 +31,7 @@ public sealed class BranchNarrowingMatrixTests
 {
     private static readonly HashSet<string> BranchAllowable = new(StringComparer.Ordinal)
     {
-        "store.view", "catalog.view", "catalog.manage",
+        "store.view", "branches.manage", "catalog.view", "catalog.manage",
         "orders.view", "orders.create", "orders.update", "orders.discount",
         "payments.confirm", "tables.view", "tables.manage",
         "kitchen.view", "kitchen.update", "discounts.approve",
@@ -52,6 +52,7 @@ public sealed class BranchNarrowingMatrixTests
         ["PrintingPermissionNames.StoreView"] = "store.view",
         ["PrintingPermissionNames.OrdersView"] = "orders.view",
         ["PrintingPermissionNames.KitchenView"] = "kitchen.view",
+        ["PrintingPermissionNames.BranchManage"] = "branches.manage",
     };
 
     /// <summary>Endpoint file -> files that must contain the narrowing
@@ -72,6 +73,13 @@ public sealed class BranchNarrowingMatrixTests
         {
             "CoreKit.Catalog/Services/CatalogService.cs",
             "CoreKit.Catalog/Services/CatalogService.Branches.cs",
+            // Menu activity (2027-01-02, catalog.manage +3): today /
+            // drawer / seen narrow branch-only managers to assigned
+            // branches plus shared (BranchId null) rows via
+            // AuthorizedBranchIdsAsync in ActivityScopeAsync;
+            // catalog.view-only roles hold no catalog.manage and are
+            // refused. Proof: CatalogMenuActivityTests scope test.
+            "CoreKit.Catalog/Services/CatalogService.Activity.cs",
         },
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs"] = new[]
         {
@@ -102,6 +110,12 @@ public sealed class BranchNarrowingMatrixTests
         },
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs"] = new[]
         {
+            // branches.manage (9, pinned below): branch basics/address/
+            // location, hours/special-hours/range, channels and the
+            // delivery pause/resume pair all narrow through
+            // GuardBranchWriteAsync (tenant store.manage OR
+            // branches.manage on THIS branch; defined in StoreService.cs,
+            // delivery pause calls it from StoreService.Pause.cs).
             // Incl. GET /customer-policies (store.view, checkpoint
             // 2026-12-20): tenant-wide policy drafts are tenant-only —
             // GetCustomerPoliciesAsync re-checks tenant store.view via
@@ -124,6 +138,10 @@ public sealed class BranchNarrowingMatrixTests
         },
         ["Dastarkhwan.Integration/Endpoints/DeliveryEndpointExtensions.cs"] = new[]
         {
+            // branches.manage (6, pinned below): delivery settings PUT
+            // + zone create/update/activate/deactivate/delete narrow
+            // own-branch in DeliveryService (GuardBranchWriteAsync:
+            // tenant settings-manage OR branches.manage on THIS branch).
             "CoreKit.Delivery/Services/DeliveryService.cs",
         },
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs"] = new[]
@@ -152,34 +170,64 @@ public sealed class BranchNarrowingMatrixTests
         // 66 -> 65 (2026-12-22 MVP fix stack): legacy multipart
         // POST /catalog/import removed (original spreadsheet never
         // uploaded); its catalog.manage gate went with it.
+        // 66 -> 67 (2027-01-02 Prices smart batch):
+        // POST /catalog/menus/{menuId}/branch-differences/batch
+        // (catalog.manage; ResolveScopeAsync branchIds = target +
+        // copy source, so a manager needs manage on both and a
+        // cashier/view-only holder is refused in-layer).
         // 65 -> 66 / 17 -> 18 (2027-01-01 single-menu facade):
         // GET /catalog/menu (catalog.view; branch overrides filtered
         // to AuthorizedBranchIdsAsync in-layer) and
         // POST /catalog/menu/publish-all (catalog.manage; tenant-only
         // via ResolveScopeAsync branchIds:null — a branch manager's
         // branch-scoped manage is refused in-layer, never publishes).
-        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.manage"] = 66,
+        // 67 -> 70 (2027-01-02 menu activity): GET /catalog/activity/today,
+        // GET /catalog/activity, POST /catalog/activity/seen
+        // (catalog.manage; narrowing evidence above).
+        ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.manage"] = 70,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|catalog.view"] = 18,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|orders.create"] = 1,
         ["Dastarkhwan.Integration/Endpoints/CatalogEndpointExtensions.cs|orders.update"] = 1,
+        // branches.manage is branch-allowable (AccessScopePolicy) and
+        // was missing from this matrix: delivery settings/zones writes
+        // (6), store branch writes incl. delivery pause/resume (9) and
+        // printing settings write (1) are now pinned; narrowing
+        // evidence above.
+        ["Dastarkhwan.Integration/Endpoints/DeliveryEndpointExtensions.cs|branches.manage"] = 6,
         ["Dastarkhwan.Integration/Endpoints/DeliveryEndpointExtensions.cs|orders.update"] = 2,
         ["Dastarkhwan.Integration/Endpoints/DeliveryEndpointExtensions.cs|orders.view"] = 5,
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|kitchen.update"] = 1,
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|kitchen.view"] = 1,
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.create"] = 3,
-        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.update"] = 17,
-        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.view"] = 24,
+        // 17 -> 18 orders.update (2027-01-02 move bill:
+        // POST /orders/table-sessions/{id}/move, GuardBranchAsync
+        // orders.update on the session branch in
+        // OrderService.TableSessions.cs). 24 -> 25 orders.view and
+        // 20 -> 21 tenants.members.read (2027-01-02 today live
+        // summary: GET /orders/today-live-summary, same money gate
+        // and AuthorizedBranchesAsync narrowing as hourly income;
+        // an unassigned branchId answers 403, never narrowed).
+        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.update"] = 18,
+        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.view"] = 25,
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|payments.confirm"] = 2,
-        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|tenants.members.read"] = 20,
+        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|tenants.members.read"] = 21,
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|orders.view"] = 2,
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|payments.confirm"] = 3,
+        // 9 = branch update/address/location (3) + delivery
+        // pause/resume (2, 2027-01-02) + hours/special-hours/
+        // special-hours-range (3) + channels (1).
+        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|branches.manage"] = 9,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|catalog.view"] = 1,
         // D-173: the print-settings read moved to Printing (below);
         // Store keeps no orders.view/kitchen.view endpoint.
         // 17th store.view: GET /customer-policies (tenant-only, above).
         // 18th: GET /customer-policies/{kind}/versions/{version}
         // (tenant-only historical-version read, same guard).
-        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 18,
+        // 19th (2027-01-02 Business activity): GET
+        // /store/business/activity — owner-only fresh check in
+        // BusinessActivityService (GetFreshAccessAsync IsOwner);
+        // branch-only store.view holders are denied, never narrowed.
+        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 19,
         // 13 -> 14 (2027-01-02 stable table QR + pause): qr/revoke
         // re-permissioned tables.manage|store.manage -> store.manage
         // only (owner-only; -1), qr/replace added store.manage only
@@ -196,6 +244,7 @@ public sealed class BranchNarrowingMatrixTests
         // receipt document (orders.view), kitchen document
         // (kitchen.view|orders.view) — all own-branch narrowed in
         // PrintingService (GuardBranchAnyAsync).
+        ["Dastarkhwan.Integration/Endpoints/PrintingEndpointExtensions.cs|branches.manage"] = 1,
         ["Dastarkhwan.Integration/Endpoints/PrintingEndpointExtensions.cs|kitchen.view"] = 2,
         ["Dastarkhwan.Integration/Endpoints/PrintingEndpointExtensions.cs|orders.view"] = 3,
         ["Dastarkhwan.Integration/Endpoints/PrintingEndpointExtensions.cs|store.view"] = 1,

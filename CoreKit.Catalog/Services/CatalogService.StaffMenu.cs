@@ -119,7 +119,7 @@ public sealed partial class CatalogService
                 // a group customers cannot see.
                 var shopToday = CatalogSeasonalWindow.ShopToday(UtcNow, branchTimezone);
                 return CatalogResult<CatalogStaffMenuDto>.Success(
-                    ProjectStaffMenu(menu, content, branchId, finishedDeals, deletedItems, shopToday));
+                    ProjectStaffMenu(menu, content, branchId, finishedDeals, deletedItems, shopToday, UtcNow));
             }
         }
         return Fail<CatalogStaffMenuDto>("catalog.menu_not_published",
@@ -129,7 +129,7 @@ public sealed partial class CatalogService
     private static CatalogStaffMenuDto ProjectStaffMenu(
         CatalogMenu menu, CatalogPublishedContent content, Guid? branchId,
         IReadOnlySet<Guid> finishedDealMenuItemIds,
-        IReadOnlySet<Guid> deletedMenuItemIds, DateOnly shopToday)
+        IReadOnlySet<Guid> deletedMenuItemIds, DateOnly shopToday, DateTime utcNow)
     {
         CatalogStaffMenuItemDto Project(CatalogPublishedItem item)
         {
@@ -166,7 +166,8 @@ public sealed partial class CatalogService
                 item.MenuItemId, item.ProductId, item.Name, item.Description, item.ImageUrl,
                 price, displayPrice,
                 item.Currency,
-                item.IsAvailable && branchOverride?.IsAvailable != false
+                CatalogSoldOut.Effective(item, utcNow)
+                    && (branchOverride is null || CatalogSoldOut.Effective(branchOverride, utcNow))
                     && !finishedDealMenuItemIds.Contains(item.MenuItemId),
                 item.DineIn, item.Takeaway, item.WhatsAppOrdering, item.Delivery,
                 item.Variants.Select(v => new CatalogStaffVariantDto(
@@ -199,7 +200,12 @@ public sealed partial class CatalogService
                     ? CatalogPricing.DealSavings(
                         (item.Components ?? Array.Empty<CatalogPublishedDealComponent>())
                             .Select(c => (c.Quantity, c.UnitPrice)), price)
-                    : null);
+                    : null,
+                SoldOutUntilUtc: !CatalogSoldOut.Effective(item, utcNow)
+                    ? item.SoldOutUntilUtc
+                    : branchOverride is not null
+                        && !CatalogSoldOut.Effective(branchOverride, utcNow)
+                        ? branchOverride.SoldOutUntilUtc : null);
         }
 
         // Permanently deleted products are absent (2026-12-16). A

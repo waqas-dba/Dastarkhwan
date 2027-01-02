@@ -124,7 +124,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var timezone = HasSeasonalWindow(content)
             ? (await _lookup.GetPublicMainBranchIdentityAsync(slug, ct))?.Timezone
             : null;
-        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null, channel, live, ShopToday(timezone));
+        return ProjectPublicMenu(store.Name, branchCode: null, branchName: null, menu, content, branchId: null, channel, live, ShopToday(timezone), _time.GetUtcNow().UtcDateTime);
     }
 
     public async Task<CatalogPublicMenuDto?> GetPublicBranchMenuAsync(
@@ -140,7 +140,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         if (published is null) return null;
         var (menu, content) = published.Value;
         var live = await LiveMenuStateAsync(store.TenantId, store.StoreId, content, ct);
-        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel, live, ShopToday(branch.Timezone));
+        return ProjectPublicMenu(store.Name, branch.Code, branch.Name, menu, content, branch.BranchId, channel, live, ShopToday(branch.Timezone), _time.GetUtcNow().UtcDateTime);
     }
 
     /// <summary>Table-token menu (2026-12-16): the caller resolved
@@ -166,7 +166,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             ? (await _branches.GetBranchAsync(tenantId, branchId, ct))?.Timezone
             : null;
         return ProjectPublicMenu(storeName, branchCode, branchName, menu, content,
-            branchId, CatalogChannel.DineIn, live, ShopToday(timezone));
+            branchId, CatalogChannel.DineIn, live, ShopToday(timezone), _time.GetUtcNow().UtcDateTime);
     }
 
     /// <summary>Store visibility + the digital-menu entitlement: both legs must
@@ -372,7 +372,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     private static CatalogPublicMenuDto ProjectPublicMenu(
         string storeName, string? branchCode, string? branchName,
         PublishedMenuMeta menu, CatalogPublishedContent content, Guid? branchId,
-        CatalogChannel? channel, LiveMenuState live, DateOnly shopToday)
+        CatalogChannel? channel, LiveMenuState live, DateOnly shopToday, DateTime utcNow)
     {
         // The projected sections (D-123): the unsectioned items lead (when any
         // are displayable), then the named sections in display order — sections
@@ -402,7 +402,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // code for it is ever minted here.)
         var codeByItem = new Dictionary<CatalogPublishedItem, string>(
             ReferenceEqualityComparer.Instance);
-        var agnosticOrderable = ProjectSections(content, branchId, channel: null);
+        var agnosticOrderable = ProjectSections(content, branchId, utcNow, channel: null);
         for (var s = 0; s < agnosticOrderable.Count; s++)
             for (var i = 0; i < agnosticOrderable[s].Items.Count; i++)
                 codeByItem[agnosticOrderable[s].Items[i]] =
@@ -422,17 +422,17 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         var displayExcluded = new HashSet<Guid>(live.DeletedMenuItemIds);
         displayExcluded.UnionWith(SeasonalHiddenItemIds(content, shopToday));
         var agnosticDisplay = ProjectSections(
-            content, branchId, channel: null, includeSoldOut: true,
+            content, branchId, utcNow, channel: null, includeSoldOut: true,
             excludedMenuItemIds: displayExcluded);
         for (var s = 0; s < agnosticDisplay.Count; s++)
             for (var i = 0; i < agnosticDisplay[s].Items.Count; i++)
-                if (!agnosticDisplay[s].Items[i].IsAvailable
+                if (!CatalogSoldOut.Effective(agnosticDisplay[s].Items[i], utcNow)
                     || live.FinishedDealMenuItemIds.Contains(agnosticDisplay[s].Items[i].MenuItemId))
                     codeByItem[agnosticDisplay[s].Items[i]] =
                         SoldOutDisplayCode(menu.PublishedVersion, s, i);
         var projected = channel is null
             ? agnosticDisplay
-            : ProjectSections(content, branchId, channel, includeSoldOut: true,
+            : ProjectSections(content, branchId, utcNow, channel, includeSoldOut: true,
                 excludedMenuItemIds: displayExcluded);
         var sections = new List<CatalogPublicMenuSectionDto>();
         foreach (var (name, items) in projected)
@@ -503,9 +503,14 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
                     // deal with a deactivated component is Finished, and a
                     // deleted product is already absent from this display
                     // projection (the deleted leg is belt-and-braces).
-                    IsAvailable: item.IsAvailable
+                    IsAvailable: CatalogSoldOut.Effective(item, utcNow)
                         && !live.FinishedDealMenuItemIds.Contains(item.MenuItemId)
                         && !live.DeletedMenuItemIds.Contains(item.MenuItemId),
+                    SoldOutUntilUtc: !CatalogSoldOut.Effective(item, utcNow)
+                        ? item.SoldOutUntilUtc
+                        : branchOverride is not null
+                            && !CatalogSoldOut.Effective(branchOverride, utcNow)
+                            ? branchOverride.SoldOutUntilUtc : null,
                     OriginalPrice: originalPrice,
                     OriginalDisplayPrice: originalDisplayPrice,
                     DiscountEnabled: item.DiscountEnabled,
@@ -556,16 +561,17 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     /// sold out or not.
     /// </summary>
     private static List<(string? Name, List<CatalogPublishedItem> Items)> ProjectSections(
-        CatalogPublishedContent content, Guid? branchId, CatalogChannel? channel = null,
+        CatalogPublishedContent content, Guid? branchId, DateTime utcNow,
+        CatalogChannel? channel = null,
         bool includeSoldOut = false, IReadOnlySet<Guid>? excludedMenuItemIds = null)
     {
         var sections = new List<(string? Name, List<CatalogPublishedItem> Items)>();
-        var unsectioned = ProjectItems(content.UnsectionedItems, branchId, channel, includeSoldOut, excludedMenuItemIds);
+        var unsectioned = ProjectItems(content.UnsectionedItems, branchId, utcNow, channel, includeSoldOut, excludedMenuItemIds);
         if (unsectioned.Count > 0)
             sections.Add((null, unsectioned));
         foreach (var section in content.Sections.OrderBy(s => s.DisplayOrder))
         {
-            var items = ProjectItems(section.Items, branchId, channel, includeSoldOut, excludedMenuItemIds);
+            var items = ProjectItems(section.Items, branchId, utcNow, channel, includeSoldOut, excludedMenuItemIds);
             if (items.Count > 0)
                 sections.Add((section.Name, items));
         }
@@ -573,7 +579,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
     }
 
     private static List<CatalogPublishedItem> ProjectItems(
-        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId,
+        IReadOnlyList<CatalogPublishedItem> items, Guid? branchId, DateTime utcNow,
         CatalogChannel? channel = null, bool includeSoldOut = false,
         IReadOnlySet<Guid>? excludedMenuItemIds = null)
     {
@@ -599,7 +605,13 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // a different dish. With the position reserved, that cart's
             // deal code still resolves to the deal and validation
             // refuses it item_unavailable; no code ever re-points.
-            if (!item.IsAvailable && !includeSoldOut) continue;
+            // Sold out today only (2027-01-02): the leg carries an expiry,
+            // so the item KEEPS its orderable position before and after
+            // the expiry instant — removing it until tomorrow would shift
+            // every later order code at midnight inside one published
+            // version. Validation refuses it while the expiry is still
+            // in force; display greys it with an x-code until then.
+            if (!item.IsAvailable && item.SoldOutUntilUtc is null && !includeSoldOut) continue;
             // Channel leg (D-125, B-09): only when the caller supplied a
             // channel — the same per-channel applicability the order
             // validator composes, so a channel-filtered menu never displays
@@ -620,7 +632,13 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // Branch leg: not sold at this branch = absent in BOTH
             // projections (branch-off is a menu-composition fact, not a
             // sold-out state to grey out).
-            if (branchOverride is { IsAvailable: false }) continue;
+            // Branch sold out today only: same position-reservation in
+            // the orderable projection; in display it is absent while
+            // the expiry is in force and appears by itself after.
+            if (branchOverride is { IsAvailable: false }
+                && (branchOverride.SoldOutUntilUtc is null
+                    || (includeSoldOut && !CatalogSoldOut.Effective(branchOverride, utcNow))))
+                continue;
             var price = CatalogPricing.ResolveDisplayPrice(
                 branchOverride?.Price, item.ItemPrice, item.ProductBasePrice,
                 item.Variants.Select(v =>
@@ -723,7 +741,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
         // before the deactivation/deletion still resolves to that
         // item — and validation then refuses it item_unavailable —
         // never to a different dish.
-        var sections = ProjectSections(content, request.BranchId);
+        var sections = ProjectSections(content, request.BranchId, _time.GetUtcNow().UtcDateTime);
         var seasonalHidden = SeasonalHiddenItemIds(content, ShopToday(branchTimezone));
         var resolved = new List<CatalogOrderLineRequest>(request.Lines.Count);
         foreach (var line in request.Lines)
@@ -932,7 +950,7 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             // Availability composition (decision 4): item leg, branch leg,
             // channel leg — each is a distinct failure so the Order module can
             // tell the customer precisely what cannot be sold and why.
-            if (!item.IsAvailable
+            if (!CatalogSoldOut.Effective(item, _time.GetUtcNow().UtcDateTime)
                 || live.FinishedDealMenuItemIds.Contains(item.MenuItemId)
                 || live.DeletedMenuItemIds.Contains(item.MenuItemId)
                 || seasonalHidden.Contains(item.MenuItemId))
@@ -940,7 +958,8 @@ public sealed class CatalogResolver : ICatalogPublicMenu, ICatalogOrderValidator
             CatalogPublishedBranchOverride? branchOverride = request.BranchId is { } bid
                 ? item.BranchOverrides.FirstOrDefault(x => x.BranchId == bid)
                 : null;
-            if (branchOverride is { IsAvailable: false })
+            if (branchOverride is not null
+                && !CatalogSoldOut.Effective(branchOverride, _time.GetUtcNow().UtcDateTime))
                 return CatalogOrderValidationResult.Invalid("catalog.item_unavailable");
             var channelOffered = request.Channel switch
             {

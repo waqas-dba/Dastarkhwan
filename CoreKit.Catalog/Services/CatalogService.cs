@@ -31,6 +31,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
     private readonly IRlsSystemScope? _rls;
     private readonly IBranchAccessGuard? _branchGuard;
     private readonly IMediaReferenceVerifier? _mediaVerifier;
+    private readonly IAccessService? _access;
     private readonly IValidator<CreateCatalogProductRequest> _createProductValidator;
     private readonly IValidator<UpdateCatalogProductRequest> _updateProductValidator;
     private readonly IValidator<CreateCatalogMenuRequest> _createMenuValidator;
@@ -78,12 +79,16 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         IValidator<ReorderCatalogMenuRequest>? reorderMenuValidator = null,
         IRlsSystemScope? rls = null,
         IBranchAccessGuard? branchGuard = null,
-        IMediaReferenceVerifier? mediaVerifier = null)
+        IMediaReferenceVerifier? mediaVerifier = null,
+        // Menu activity (2027-01-02): actor role snapshot resolution.
+        // Optional trailing port; absent, the role reads the honest
+        // generic "Team member" — never an invented title.
+        IAccessService? access = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _stores = stores;
         _permissions = permissions; _tenantStatus = tenantStatus; _branches = branches;
         _entitlements = entitlements; _rls = rls; _branchGuard = branchGuard;
-        _mediaVerifier = mediaVerifier;
+        _mediaVerifier = mediaVerifier; _access = access;
         // Request-shape validators (FluentValidation Stage 4): optional so
         // hand-built instances (tools, tests) keep working with the module's
         // own validators; production composition supplies the registered
@@ -656,6 +661,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         StageAudit(scope.Store.StoreId, "catalog.product_created", "product", row.Id,
             row.IsDeal ? $"deal with {dealComponents.Sum(c => c.Quantity)} items" : null);
         StageAudit(scope.Store.StoreId, "catalog.menu_item_added", "menu_item", placement.Id, null);
+        await StageActivityAsync(scope, "menu",
+            row.IsDeal ? $"Deal added: {row.Name}" : $"Food added: {row.Name}",
+            "Draft — customers see it after Put live",
+            null, Rs(row.BasePrice), isLive: false,
+            risk: row.BasePrice is 0m, branchId: null, branchName: null,
+            targetKind: "foods", targetQuery: row.Name, ct);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
         _logger?.LogInformation("Catalog product {ProductId} created in store {StoreId}.", row.Id, scope.Store.StoreId);
         return CatalogResult<CatalogProductDto>.Success(ToDto(row) with
@@ -843,6 +854,20 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
                         ? $"deal with {dealComponents.Sum(c => c.Quantity)} items"
                         : "deal removed; now a regular food"
                     : null);
+        if (oldBasePrice != request.BasePrice)
+            await StageActivityAsync(scope, "prices",
+                $"{row.Name} price changed",
+                discountChanged ? "Shared menu price and discount changed" : "Shared menu price changed",
+                Rs(oldBasePrice), Rs(request.BasePrice), isLive: false,
+                risk: PriceRisk(oldBasePrice, request.BasePrice),
+                branchId: null, branchName: null,
+                targetKind: "foods", targetQuery: row.Name, ct);
+        else if (discountChanged)
+            await StageActivityAsync(scope, "prices",
+                $"{row.Name} discount changed", "Shared menu discount changed",
+                oldDiscount, FormatDiscount(request.DiscountEnabled, request.DiscountType, request.DiscountValue),
+                isLive: false, risk: false, branchId: null, branchName: null,
+                targetKind: "foods", targetQuery: row.Name, ct);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogProductDto>.Success(ToDto(row) with
         {
@@ -873,6 +898,12 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         Touch(row);
         await BumpMenusContainingProductAsync(row.Id, ct);
         StageAudit(scope!.Store.StoreId, operation, "product", row.Id, null);
+        await StageActivityAsync(scope!, "sold",
+            active ? $"{row.Name} selling again" : $"{row.Name} turned off",
+            row.IsDeal ? "Deal" : "Food",
+            active ? "Turned off" : "Selling", active ? "Selling" : "Turned off",
+            isLive: false, risk: false, branchId: null, branchName: null,
+            targetKind: "foods", targetQuery: row.Name, ct);
         if (await TrySaveAsync<CatalogProductDto>(ct) is { } conflict) return conflict;
         return CatalogResult<CatalogProductDto>.Success(await ToDtoWithDealAsync(row, ct));
     }
@@ -1290,7 +1321,7 @@ public sealed partial class CatalogService : ICatalogService, ICatalogExcelServi
         product?.Currency ?? "PKR",
         row.Description, row.IsAvailable,
         row.DineIn, row.Takeaway, row.WhatsAppOrdering, row.Delivery,
-        row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp);
+        row.CreatedAtUtc, row.UpdatedAtUtc, row.ConcurrencyStamp, row.SoldOutUntilUtc);
     }
 
     // Internal since FluentValidation Stage 4: the product request validators

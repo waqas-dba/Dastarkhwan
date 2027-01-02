@@ -129,11 +129,80 @@ public sealed record UpdateStoreBrandingRequest(string? LogoUrl, string? CoverUr
 /// aliased slug stays unavailable to every other store forever.</summary>
 public sealed record ChangeStoreSlugRequest(string Slug);
 
+/// <summary>
+/// Reserved first-path-segment names (2027-01-02 clean-address rule):
+/// the free shop address is /{slug} at the platform root, so a slug may
+/// never name a Dastarkhwan page or route prefix — app, platform, login,
+/// pricing, features, contact, privacy, terms, t (table QR) and s (the
+/// legacy shop prefix) above all — plus every storefront sub-page and
+/// auth route that also lives at the root (menu, checkout, order,
+/// branches, hours, about, ordering-terms, faq, how-it-works,
+/// design-system, verify-email, forgot-password, reset-password,
+/// activate-employee, change-password, google). ONE set shared by slug create/rename
+/// (refused store.slug_reserved), derived slugs (suffixed, never the
+/// bare word), branch codes, public resolution (a legacy row carrying a
+/// reserved slug never resolves as a shop, so /{reserved} can never
+/// clash with the platform page of the same name) and the serving
+/// layer's route matching. Input is the NORMALIZED slug (lowercase);
+/// comparison is ordinal.
+/// </summary>
+public static class StoreSlugRules
+{
+    public static IReadOnlySet<string> Reserved { get; } = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "about", "account", "activate-employee", "admin", "api", "app",
+        "assets", "branches", "change-password", "checkout", "contact",
+        "dashboard", "design-system", "faq", "features", "forgot-password",
+        "google", "health", "help", "hours", "how-it-works", "login",
+        "mail", "menu", "onboarding", "order", "ordering-terms", "platform",
+        "pricing", "privacy", "public", "qr", "register", "reset-password",
+        "s", "settings", "signup", "static", "store", "stores",
+        "subscription", "subscriptions", "support", "t", "tenants",
+        "terms", "users", "verify-email", "www"
+    };
+
+    public static bool IsReserved(string? normalizedSlug)
+        => normalizedSlug is not null && Reserved.Contains(normalizedSlug);
+}
+
 /// <summary>Optional operator note recorded on the audit entry of a lifecycle transition.</summary>
 public sealed record ChangeStoreStatusRequest(string? Reason = null);
 
 public sealed record StoreAuditDto(Guid Id, Guid TenantId, string Operation, string EntityType,
     string EntityId, Guid? ActorId, string? Reason, DateTime OccurredAtUtc);
+
+/// <summary>
+/// Trusted shop-activity feed read for the Business tab's unified
+/// shop+menu activity (2027-01-02): Store audit rows enriched into
+/// plain structured rows. Explicit tenant, server callers only — the
+/// composer authorizes the owner first. Kind is the Business filter
+/// vocabulary ("all" | "shop" | "deleted"; menu/price rows live in
+/// Catalog). BranchId narrows to that branch PLUS store-level
+/// (BranchId null) changes. Old audit rows carry no actor name/role
+/// or old/new values — those stay null in the composer, never faked;
+/// Detail is the audit reason only where the writer recorded a plain
+/// descriptive reason. Counts respect window/branch/search but not
+/// kind/cursor.
+/// </summary>
+public sealed record StoreActivityFeedQuery(
+    Guid TenantId, DateTime? SinceUtc, Guid? BranchId, string? Search,
+    string Kind, DateTime? CursorOccurredAtUtc, Guid? CursorId, int Limit);
+
+public sealed record StoreActivityFeedRow(
+    Guid Id, DateTime OccurredAtUtc, Guid? ActorId,
+    Guid? BranchId, string? BranchName, string Category,
+    string Operation, string Title, string? Detail,
+    bool? IsLive, bool Risk, bool IsDeleted,
+    string TargetKind, Guid? TargetBranchId, string? TargetQuery);
+
+public sealed record StoreActivityFeedPage(
+    IReadOnlyList<StoreActivityFeedRow> Rows, int ShopCount, int DeletedCount);
+
+public interface IStoreActivityReader
+{
+    Task<StoreActivityFeedPage> QueryStoreActivityAsync(
+        StoreActivityFeedQuery query, CancellationToken ct = default);
+}
 
 /// <summary>
 /// A branch's structured address (STR-FR-010), shaped for Pakistan/AJK practice:
@@ -178,7 +247,11 @@ public sealed record StoreBranchDto(Guid Id, Guid StoreId, Guid TenantId, string
     // set = paused until the owner resumes, a future instant = auto-
     // resume then. Lifecycle Status is untouched by a pause.
     DateTime? PausedAtUtc = null, DateTime? PausedUntilUtc = null,
-    Guid? ConcurrencyStamp = null)
+    Guid? ConcurrencyStamp = null,
+    // Delivery-channel pause (2027-01-02), appended: true = new
+    // delivery orders refused at this branch; pickup/dine-in and
+    // existing delivery orders unaffected.
+    bool DeliveryPaused = false)
     // Branch print policy is NOT on this DTO — CoreKit.Printing owns it
     // (D-173; GET/PUT /printing/branches/{id}/settings).
 {
@@ -456,7 +529,9 @@ public sealed record StoreBranchListDto(IReadOnlyList<StoreBranchDto> Items, int
 /// address, delivery settings or channel configuration: those stay behind
 /// store.view on the full branch list.</summary>
 public sealed record StoreBranchSummaryDto(Guid Id, string Name, string Code, bool IsMain,
-    StoreBranchStatus Status);
+    StoreBranchStatus Status,
+    // Delivery-channel pause (2027-01-02), appended.
+    bool DeliveryPaused = false);
 
 /// <summary>
 /// One open interval of a branch day, in branch-local wall time (ST-06, STR-FR-018).
@@ -598,7 +673,11 @@ public sealed record BranchChannelEligibilityDto(Guid BranchId, BranchChannel Ch
     // read in, so a refusal can name "closed — opens …" in branch time
     // instead of a remedy-blind generic sentence. Trusted-internal like
     // the legs themselves; public surfaces project only the plain refusal.
-    DateTime? NextOpeningUtc = null, string? Timezone = null);
+    DateTime? NextOpeningUtc = null, string? Timezone = null,
+    // Delivery-channel pause (2027-01-02), appended: the branch's
+    // delivery pause state; IsEligible is false for the Delivery
+    // channel while it is set. Trusted-internal like the legs.
+    bool DeliveryPaused = false);
 
 /// <summary>
 /// Server-side availability verdicts for other modules (ST-06), on the same terms
@@ -1006,7 +1085,11 @@ public sealed record StorePublicBranchDto(string Name, string Code, bool IsMain,
     // Store customization Phase 0 (2026-12-21): the branch's OWN public
     // email copy joins the allow-list (collected for years, never
     // projected). Null when the branch has none; no store fallback.
-    string? Email = null);
+    string? Email = null,
+    // Delivery-channel pause (2027-01-02), appended to the allow-list:
+    // true = "Delivery paused — pickup available"; Channels.Delivery
+    // already reads false while paused.
+    bool DeliveryPaused = false);
 
 /// <summary>
 /// The store's public profile (ST-09, §D.10 allow-list, STR-SEC-010): built by
@@ -1626,7 +1709,16 @@ public sealed record StoreDomainDto(Guid Id, string Host, StoreDomainStatus Stat
     // (null = no failure standing). Inside the grace window the
     // domain still serves but OwnershipCheckFailedSinceUtc warns.
     DateTime? LastOwnershipCheckAtUtc = null,
-    DateTime? OwnershipCheckFailedSinceUtc = null);
+    DateTime? OwnershipCheckFailedSinceUtc = null,
+    // Clean-address rule (2027-01-02), appended: when this address WAS
+    // the main address and the owner chose another main address, the
+    // moment it stopped being main. Non-null + not primary = an OLD
+    // address: it no longer opens the shop itself, it 301-redirects to
+    // the current main address (or the free /{slug} address when no
+    // main address stands). Null on a proved-but-never-main address,
+    // which simply does not open. The host field alone carries the
+    // address — no business name is repeated in any address field.
+    DateTime? FormerPrimaryAtUtc = null);
 
 /// <summary>Q-08 (L4-07): custom-domain ownership is re-proven over
 /// time, not once forever. A domain whose DNS proof lapses (domain
@@ -1696,7 +1788,28 @@ public sealed record PlatformStoreDomainDto(Guid Id, Guid TenantId, Guid StoreId
 public interface IStoreDomainResolver
 {
     Task<string?> ResolveSlugByHostAsync(string? host, CancellationToken ct = default);
+
+    /// <summary>Old-address redirect lookup (2027-01-02): when the
+    /// presented host is a FORMER main address (proved, was primary,
+    /// the owner since chose another main address), answer where its
+    /// customers go now — the store's slug plus its current main host
+    /// (null PrimaryHost = no main address stands, send them to the
+    /// free /{slug} address). Every other state answers the same null
+    /// as <see cref="ResolveSlugByHostAsync"/>: unknown/malformed/
+    /// lookalike host, Pending, proved-but-never-main (does not open,
+    /// does not redirect), proof lapsed past grace, store not
+    /// Active/public, tenant not Active, plan without
+    /// store.custom_domain. Exact-host matching only, same funnel.
+    /// Default body keeps test fakes compiling.</summary>
+    Task<StoreHostRedirect?> ResolveHostRedirectAsync(string? host, CancellationToken ct = default)
+        => Task.FromResult<StoreHostRedirect?>(null);
 }
+
+/// <summary>Where an old (former-main) address sends customers: the
+/// store's current slug and its current main host, or a null host when
+/// the free /{slug} address is the destination. Address fields carry
+/// the host/slug alone — never the business name repeated.</summary>
+public sealed record StoreHostRedirect(string Slug, string? PrimaryHost);
 
 /// <summary>
 /// Platform oversight read for custom domains (A5b): every registered
@@ -1876,6 +1989,17 @@ public interface IStoreService
         => Task.FromResult(StoreResult<StoreBranchDto>.Fail(
             "store.not_found", "Branch was not found.", 404));
     Task<StoreResult<StoreBranchDto>> ResumeBranchAsync(Guid branchId, ChangeBranchStatusRequest request, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<StoreBranchDto>.Fail(
+            "store.not_found", "Branch was not found.", 404));
+
+    // Delivery-channel pause (2027-01-02): stops NEW delivery orders
+    // at one branch only. Fresh store.manage (tenant) or
+    // branches.manage (assigned branch); idempotent; one audit row
+    // per real change. Default bodies keep older fakes compiling.
+    Task<StoreResult<StoreBranchDto>> PauseDeliveryAsync(Guid branchId, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<StoreBranchDto>.Fail(
+            "store.not_found", "Branch was not found.", 404));
+    Task<StoreResult<StoreBranchDto>> ResumeDeliveryAsync(Guid branchId, CancellationToken ct = default)
         => Task.FromResult(StoreResult<StoreBranchDto>.Fail(
             "store.not_found", "Branch was not found.", 404));
 
@@ -2105,7 +2229,9 @@ public sealed record StoreBranchSummary(Guid BranchId, Guid StoreId, Guid Tenant
     StoreBranchStatus Status, bool IsMain,
     // Branch timezone (seasonal menu windows read shop-local dates in
     // it); appended optional, market default for older constructions.
-    string Timezone = "Asia/Karachi");
+    string Timezone = "Asia/Karachi",
+    // Delivery-channel pause (2027-01-02), appended.
+    bool DeliveryPaused = false);
 
 /// <summary>
 /// The store/branch display identity a STAFF receipt prints (printer
@@ -2241,7 +2367,9 @@ public sealed record StoreBranchFactsDto(Guid BranchId, string Name,
     // branch. Defaults keep older constructions compiling; the facts
     // reader always populates them.
     bool IsBranchActive = false, bool HasOtherChannel = false,
-    bool CashOnDeliveryEnabled = true);
+    bool CashOnDeliveryEnabled = true,
+    // Delivery-channel pause (2027-01-02), appended.
+    bool DeliveryPaused = false);
 
 public interface IStoreBranchFactsReader
 {

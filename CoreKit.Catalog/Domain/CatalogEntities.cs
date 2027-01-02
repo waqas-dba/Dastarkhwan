@@ -229,6 +229,12 @@ public sealed class CatalogMenuItem
     /// (sold out today) — distinct from the product's active state, the section's
     /// active state and any branch override (D-076 decision 4).</summary>
     public bool IsAvailable { get; set; } = true;
+    /// <summary>Sold out today only (2027-01-02): when IsAvailable is
+    /// false and this instant is set, the placement is back by itself
+    /// at/after it (tomorrow morning shop time) — every read composes
+    /// CatalogSoldOut.Effective, no job rewrites the row. Null = sold
+    /// out until turned back on. Frozen into the published snapshot.</summary>
+    public DateTime? SoldOutUntilUtc { get; set; }
     public bool DineIn { get; set; } = true;
     public bool Takeaway { get; set; } = true;
     public bool WhatsAppOrdering { get; set; } = true;
@@ -412,6 +418,9 @@ public sealed class CatalogBranchItemOverride
     public Guid BranchId { get; set; }
     public decimal? Price { get; set; }
     public bool IsAvailable { get; set; } = true;
+    /// <summary>Branch sold out today only (2027-01-02): the branch
+    /// leg's expiry, same read-time rule as the placement leg.</summary>
+    public DateTime? SoldOutUntilUtc { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }
@@ -561,6 +570,35 @@ public sealed class CatalogImportRow
     public string? AppendPartKey { get; set; }
 }
 
+/// <summary>
+/// One applied Prices smart batch (2027-01-02) — the idempotency record.
+/// No generic idempotency store exists in Catalog (the import/first-food
+/// keys are operation-specific), so the batch carries its own minimal
+/// record: the client's key (unique per tenant), the payload fingerprint
+/// (CoreKit.Shared.IdempotencyFingerprint, the money-key discipline), and
+/// the exact result JSON a replay must return without re-applying. The
+/// row lands in the SAME transaction as the difference changes and their
+/// audit rows — a batch is never applied without its record, nor recorded
+/// without applying. Tenant-owned (fail-closed filter + tenant-direct RLS
+/// policy); purged with the tenant's catalog data.
+/// </summary>
+public sealed class CatalogBranchDifferenceBatch
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public Guid MenuId { get; set; }
+    public Guid TargetBranchId { get; set; }
+    public string IdempotencyKey { get; set; } = null!;
+    /// <summary>SHA-256 hex of the canonical request payload.</summary>
+    public string RequestFingerprint { get; set; } = null!;
+    /// <summary>The BranchDifferencesBatchResultDto as JSON (web defaults),
+    /// returned verbatim on an idempotent replay.</summary>
+    public string ResultJson { get; set; } = null!;
+    public DateTime CreatedAtUtc { get; set; }
+    public Guid? CreatedBy { get; set; }
+}
+
 /// <summary>Catalog audit entry, mirroring Store's audit shape. StoreId is carried
 /// so catalog operations audit into one table across the module's rounds.</summary>
 public sealed class CatalogAuditLog
@@ -574,4 +612,63 @@ public sealed class CatalogAuditLog
     public Guid? ActorId { get; set; }
     public string? Reason { get; set; }
     public DateTime OccurredAtUtc { get; set; }
+}
+
+/// <summary>
+/// One structured menu-activity event ("Changes today", 2027-01-02):
+/// the projection written in the SAME transaction as the catalog write
+/// it describes — never parsed from audit text, and old audit rows are
+/// never backfilled into it. Names/values are snapshots (a deleted
+/// food stays readable). BranchId null = a shared-menu change (visible
+/// to every branch manager it affects, i.e. all of them); a set
+/// BranchId scopes the row to that branch. Tenant-owned (fail-closed
+/// filter + tenant-direct RLS); purged with the tenant's catalog data.
+/// </summary>
+public sealed class CatalogMenuActivityEvent
+{
+    public Guid Id { get; set; }
+    /// <summary>Monotonic insertion sequence (identity): the drawer
+    /// cursor and newest-first order ride this, never the clock —
+    /// same-instant events (bulk saves, fake clocks) stay ordered.</summary>
+    public long Seq { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public DateTime OccurredAtUtc { get; set; }
+    public Guid? ActorId { get; set; }
+    public string ActorName { get; set; } = null!;
+    public string ActorRole { get; set; } = null!;
+    public Guid? BranchId { get; set; }
+    public string? BranchName { get; set; }
+    /// <summary>"prices" | "sold" | "menu".</summary>
+    public string Category { get; set; } = null!;
+    public string Title { get; set; } = null!;
+    public string? Detail { get; set; }
+    public string? OldValue { get; set; }
+    public string? NewValue { get; set; }
+    public bool IsLive { get; set; }
+    public bool Risk { get; set; }
+    /// <summary>Structured deleted/removed flag (Business activity
+    /// "Deleted" filter) — never inferred from the title text.</summary>
+    public bool IsDeleted { get; set; }
+    public int BatchCount { get; set; } = 1;
+    /// <summary>"prices" | "foods" | "menu" — the exact surface to open.</summary>
+    public string TargetKind { get; set; } = null!;
+    public Guid? TargetBranchId { get; set; }
+    public string? TargetQuery { get; set; }
+}
+
+/// <summary>
+/// Per-user seen state for menu activity (2027-01-02): one row per
+/// (tenant, user); events at/before SeenThroughUtc read seen, and the
+/// caller's own events never count as unseen. Marking seen never
+/// deletes history. Tenant-owned like the events.
+/// </summary>
+public sealed class CatalogMenuActivitySeen
+{
+    public Guid Id { get; set; }
+    public Guid TenantId { get; set; }
+    public Guid StoreId { get; set; }
+    public Guid UserId { get; set; }
+    public DateTime SeenThroughUtc { get; set; }
+    public DateTime UpdatedAtUtc { get; set; }
 }

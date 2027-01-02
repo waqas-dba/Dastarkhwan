@@ -271,6 +271,11 @@ namespace CoreKit.Store.Persistence.Migrations
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
 
+                    b.Property<bool>("OrderingPaused")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
                     b.Property<Guid?>("SectionId")
                         .HasColumnType("uuid");
 
@@ -316,6 +321,9 @@ namespace CoreKit.Store.Persistence.Migrations
 
                     b.Property<DateTime?>("LastFailedAttemptAtUtc")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("QrVersion")
+                        .HasColumnType("integer");
 
                     b.Property<string>("RevocationReason")
                         .HasMaxLength(80)

@@ -335,10 +335,14 @@ public static class StoreEndpointExtensions
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/activate", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ActivateTableAsync(branchId, tableId, ct)))
             .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
-        // Table QR codes (ST-08, STR-API-003): same tables.*/store.* any-of
-        // discipline as the table surface above. The metadata read exposes no token
-        // material; the issue POST is issue-or-rotate as one operation and is the
-        // ONLY response that ever carries a raw token; revoke is the kill switch.
+        // Table QR codes (ST-08, STR-API-003; stable QR 2027-01-02): the
+        // metadata read exposes no token material. The print POST
+        // (…/qr) is print-same/issue — tables.manage | store.manage, it
+        // NEVER rotates a live card (same token back; legacy card =
+        // plain 409). Replace (…/qr/replace, "Change QR") and revoke
+        // are OWNER ONLY (store.manage; the service preamble re-checks
+        // fresh store.manage only). Pause/resume guest ordering at the
+        // table is the staff lever (tables.manage | store.manage).
         group.MapGet("/branches/{branchId:guid}/tables/{tableId:guid}/qr", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.GetTableQrAsync(branchId, tableId, ct)))
             .RequireAuthorization().RequireAccessPermissionAny("tables.view", "store.view");
@@ -354,8 +358,20 @@ public static class StoreEndpointExtensions
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/reset-failed-attempts", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.ResetFailedQrAttemptsAsync(branchId, tableId, ct)))
             .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/replace", async (Guid branchId, Guid tableId, HttpContext http, IStoreService service, CancellationToken ct) =>
+        {
+            NoStore(http); // raw token in the body: never cached
+            return ToHttp(await service.ReplaceTableQrAsync(branchId, tableId, ct));
+        })
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/revoke", async (Guid branchId, Guid tableId, RevokeBranchTableQrRequest? request, IStoreService service, CancellationToken ct) =>
             ToHttp(await service.RevokeTableQrAsync(branchId, tableId, request ?? new RevokeBranchTableQrRequest(), ct)))
+            .RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/pause-ordering", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.SetTableOrderingPausedAsync(branchId, tableId, paused: true, ct)))
+            .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
+        group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/resume-ordering", async (Guid branchId, Guid tableId, IStoreService service, CancellationToken ct) =>
+            ToHttp(await service.SetTableOrderingPausedAsync(branchId, tableId, paused: false, ct)))
             .RequireAuthorization().RequireAccessPermissionAny("tables.manage", "store.manage").RequireRateLimiting("tenant.write");
         // Store/branch QR codes (A-02, PRD §2.2, D-134): the store's and each
         // branch's permanent printed identity. Same discipline as table QR —
@@ -433,18 +449,18 @@ public static class StoreEndpointExtensions
             return Results.File(RenderQrPng($"{qrBaseUrl}/qr/{result.Value!.RawToken}"),
                 "image/png", $"dastarkhwan-qr-branch-{slug}-{code}.png");
         }).RequireAuthorization().RequireAccessPermission("store.manage").RequireRateLimiting("tenant.write");
-        // Table QR image (01 §4.8): the store/branch image discipline for
-        // table tents — issue-or-rotate through IssueTableQrAsync, then
-        // render. Same any-of write gate as table QR issue
-        // (tables.manage OR store.manage, fresh in the service). The
-        // payload is the guest table page {base}/t/{rawToken} (the URL
-        // the client builds today), composed on the same
-        // PublicStorefront base as store/branch payloads — never the
-        // request Host outside Development. Reprint = rotate: the old
-        // tent cards stop working, exactly like store/branch prints.
+        // Table QR image (01 §4.8; stable QR 2027-01-02): print-same
+        // through IssueTableQrAsync, then render — reprinting a tent
+        // card returns the SAME token and never kills the cards
+        // already on tables (a legacy card answers the plain 409; the
+        // owner Changes QR once). Same any-of write gate as table QR
+        // print (tables.manage OR store.manage, fresh in the service).
+        // The payload is the guest table page {base}/t/{rawToken},
+        // composed on the same PublicStorefront base as store/branch
+        // payloads — never the request Host outside Development.
         group.MapPost("/branches/{branchId:guid}/tables/{tableId:guid}/qr/image", async (Guid branchId, Guid tableId, HttpContext http, PublicStorefrontOptions options, IStoreService service, CancellationToken ct) =>
         {
-            var qrBaseUrl = ResolveQrBaseUrl(http, options); // M4: before rotate
+            var qrBaseUrl = ResolveQrBaseUrl(http, options); // M4: before print
             var result = await service.IssueTableQrAsync(branchId, tableId, ct);
             if (!result.IsSuccess) return ToHttp(result);
             var store = await service.GetCurrentStoreAsync(ct);
@@ -677,7 +693,10 @@ public static class StoreEndpointExtensions
                 HasPublishedOrderingTerms: orderingTerms is not null,
                 OrderingTermsVersion: orderingTerms?.Version,
                 OrderingTermsContentSha256: orderingTerms?.ContentSha256,
-                HasPublishedPrivacyPolicy: privacyPolicy is not null));
+                HasPublishedPrivacyPolicy: privacyPolicy is not null,
+                // Table ordering pause (2027-01-02): the guest page shows
+                // the menu with ordering paused instead of a dead end.
+                OrderingPaused: context.OrderingPaused));
         }).AllowAnonymous().RequireRateLimiting(StorePublicPolicy);
         // The table-token menu (2026-12-16): the same published-menu
         // payload the guest page previously fetched from the public
@@ -1371,7 +1390,10 @@ public sealed record TableQrValidationResponse(string StoreName, string BranchNa
     bool HasPublishedOrderingTerms = false,
     int? OrderingTermsVersion = null,
     string? OrderingTermsContentSha256 = null,
-    bool HasPublishedPrivacyPolicy = false);
+    bool HasPublishedPrivacyPolicy = false,
+    // Table ordering pause (2027-01-02), appended: guest ordering is
+    // paused at this table (menu/bill still visible).
+    bool OrderingPaused = false);
 
 /// <summary>The POST /qr/table/policy success body: the current
 /// published policy of the requested kind for the token-resolved

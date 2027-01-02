@@ -11,9 +11,10 @@ namespace CoreKit.Store.Tests;
 ///     only by the two anchored files — the service, which reaches them through
 ///     a branch resolved inside the caller's tenant scope, and the resolver,
 ///     whose chain is established by the token itself;
-/// (C) token generation happens in exactly one helper and is called from
-///     exactly one operation, and the hash is computed at exactly two sites
-///     (issue and validation) — token material has no other way to move;
+/// (C) token generation happens in exactly one helper at its sanctioned
+///     call sites, stable derivation (2027-01-02) only from the table-QR
+///     service partial, and the hash only at its sanctioned sites —
+///     token material has no other way to move;
 /// (D) Integration consumes ITableContextResolver in exactly one place, the
 ///     deliberate anonymous validation endpoint (STR-SEC-017's grep-audit,
 ///     brought forward as in ST-06);
@@ -116,10 +117,22 @@ public sealed class StoreTableArchitectureTests
             // joins the sanctioned set — it reuses this same helper as-is
             // for the domain verification token (no second helper), so
             // generation and hashing each gain exactly one call-site file.
+            // Stable QR (2027-01-02): StoreService.Tables.cs LEAVES the
+            // random-generation set — table cards derive deterministically
+            // (DeriveStable below), never from the CSPRNG.
             Path.Combine("Services", "StoreService.Domains.cs"),
-            Path.Combine("Services", "StoreService.StoreQrs.cs"),
-            Path.Combine("Services", "StoreService.Tables.cs")
+            Path.Combine("Services", "StoreService.StoreQrs.cs")
         }, generate);
+
+        // Stable derivation call sites: the helper definition plus the
+        // table-QR service partial (print/issue/replace) — nowhere else,
+        // so the derivation key has exactly one consumer surface.
+        var derive = files
+            .Where(path => File.ReadAllText(path).Contains("TableQrToken.DeriveStable", StringComparison.Ordinal))
+            .Select(path => Path.GetRelativePath(storeDir, path))
+            .OrderBy(x => x)
+            .ToArray();
+        Assert.Equal(new[] { Path.Combine("Services", "StoreService.Tables.cs") }, derive);
 
         var hash = files
             .Where(path => File.ReadAllText(path).Contains("TableQrToken.Hash", StringComparison.Ordinal))

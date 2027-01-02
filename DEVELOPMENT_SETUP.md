@@ -57,6 +57,8 @@ Development will not accept `Host=db`.
 ```bash
 dotnet user-secrets set "ConnectionStrings:Default" "Host=127.0.0.1;Database=dastarkhwan_db;Username=dastarkhwan;Password=<dev-only>" --project Dastarkhwan.Web
 dotnet user-secrets set "Identity:Jwt:SigningKey" "<dev-only 32+ byte random>" --project Dastarkhwan.Web
+# Stable table QR cards (print-same/reprint): dev-only key, 32+ bytes.
+dotnet user-secrets set "Store:TableQr:DerivationKey" "<dev-only 32+ byte random>" --project Dastarkhwan.Web
 # Optional first-admin seed (Development only; blank/remove after):
 dotnet user-secrets set "Identity:Seed:Enabled" "true" --project Dastarkhwan.Web
 dotnet user-secrets set "Identity:Seed:AdminEmail" "<you@example.com>" --project Dastarkhwan.Web
@@ -134,6 +136,27 @@ dotnet user-secrets set "Notifications:Push:ServiceAccountPath" "<path outside r
 service-account project mismatch or unpinned `token_uri`) refuses
 startup naming the keys. `Enabled=false` is cleanly off. Inline
 `ServiceAccountJson` no longer exists.
+
+### Stable table QR derivation key
+
+Table QR cards are stable: printing again returns the **same** card,
+so a reprint never kills the cards already on tables. That needs one
+server secret, `Store:TableQr:DerivationKey` (at least 32 bytes):
+
+- Generate once: `openssl rand -base64 48`.
+- Local: User Secrets (above). Production: the protected operator
+  env (`TABLE_QR_DERIVATION_KEY` in the uncommitted `.env`, forwarded
+  as `Store__TableQr__DerivationKey`) or the VPS secret store. Never
+  commit a real value; `appsettings.json` ships it empty.
+- Missing/short key: table QR print/issue/Change QR answer
+  `503 store.qr_key_not_configured`. Nothing else breaks — old-style
+  (legacy) cards keep validating, because validation only checks the
+  stored hash and never needs the key.
+- **Do not rotate it casually.** After a key change, printed stable
+  cards keep working for guests, but reprinting one answers
+  `409 store.qr_key_changed` until the owner uses **Change QR** once
+  for that table (which makes a new card under the new key; the old
+  printed card then stops working).
 
 ## Public runtime config
 

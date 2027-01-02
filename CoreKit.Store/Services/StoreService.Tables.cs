@@ -28,13 +28,21 @@ namespace CoreKit.Store.Services;
 ///  - QR entitlement bites at VALIDATION time (the resolver), never at issue:
 ///    printing codes ahead of a plan upgrade is legitimate, and revocation is
 ///    never blocked by entitlement or capability — the kill switch always works.
+///  - Stable QR (2027-01-02): the print operation NEVER rotates — a live
+///    stable card reprints byte-identical, a live legacy card answers a plain
+///    409 (it still works; the owner Changes QR once for a reprintable card).
+///    Replace and Revoke are OWNER ONLY (fresh store.manage — a tables.manage
+///    manager can print and pause, never kill or change a card). Deactivating
+///    a table no longer revokes its QR. Pause is the staff lever that stops
+///    NEW guest orders at one table while menu/bill stay visible.
 ///
 /// Freeze matrix (the branch-write precedent, composed per surface): a Closed
 /// STORE freezes every write here (BranchStoreAsync forWrite); a Closed BRANCH
 /// freezes every section/table/QR write, and the freeze precedes even the
 /// no-change shortcut (the ST-07 channels precedent); an INACTIVE TABLE
-/// additionally freezes QR issue/rotate only — printing a code for a dead table
-/// is the one nonsense state — while revocation stays available on it.
+/// additionally freezes QR print/issue/replace only — printing a code for a
+/// dead table is the one nonsense state — while revocation and pause stay
+/// available on it.
 /// </summary>
 public sealed partial class StoreService
 {
@@ -185,11 +193,13 @@ public sealed partial class StoreService
         var rows = await _db.BranchTables.Where(x => x.BranchId == branch.Id)
             .Include(x => x.Section)
             .ToListAsync(ct);
-        var liveQrTableIds = await _db.BranchTableQrs
+        // Live QR per table with its stable version (null version on a
+        // live row = legacy card — the FE distinguishes via HasActiveQr).
+        var liveQrRows = await _db.BranchTableQrs
             .Where(x => x.BranchId == branch.Id && x.Status == BranchTableQrStatus.Active)
-            .Select(x => x.TableId)
+            .Select(x => new { x.TableId, x.QrVersion })
             .ToListAsync(ct);
-        var liveSet = liveQrTableIds.ToHashSet();
+        var liveVersionByTable = liveQrRows.ToDictionary(x => x.TableId, x => x.QrVersion);
         // D-126 (B-15): failed QR attempts per table, summed over the
         // table's QR rows (current and rotated/revoked alike — probing a
         // dead code is exactly what staff need to see), in ONE grouped
@@ -213,9 +223,10 @@ public sealed partial class StoreService
             .ThenBy(x => x.Section?.DisplayOrder ?? 0)
             .ThenBy(x => x.Name).ThenBy(x => x.Id);
         return StoreResult<IReadOnlyList<BranchTableDto>>.Success(
-            ordered.Select(x => ToTableDto(x, liveSet.Contains(x.Id),
+            ordered.Select(x => ToTableDto(x, liveVersionByTable.ContainsKey(x.Id),
                 failedByTable.TryGetValue(x.Id, out var failed) ? failed.Count : 0,
-                failedByTable.TryGetValue(x.Id, out var last) ? last.LastAtUtc : null)).ToArray());
+                failedByTable.TryGetValue(x.Id, out var last) ? last.LastAtUtc : null,
+                liveVersionByTable.GetValueOrDefault(x.Id))).ToArray());
     }
 
     public async Task<StoreResult<BranchTableDto>> CreateTableAsync(
@@ -294,7 +305,7 @@ public sealed partial class StoreService
             && request.Capacity == row.Capacity && notes == row.Notes)
         {
             row.Section = await LoadSectionAsync(row.SectionId, ct);
-            return StoreResult<BranchTableDto>.Success(ToTableDto(row, await HasActiveQrAsync(row.Id, ct)));
+            return StoreResult<BranchTableDto>.Success(await TableDtoAsync(row, ct));
         }
         // The active-name rule binds only while THIS table is active: an inactive
         // table's name is unconstrained by the partial unique index (renaming it
@@ -315,7 +326,7 @@ public sealed partial class StoreService
                     ? TableNameTaken<BranchTableDto>(name) : null) is { } saveFailure)
             return saveFailure;
         row.Section = section;
-        return StoreResult<BranchTableDto>.Success(ToTableDto(row, await HasActiveQrAsync(row.Id, ct)));
+        return StoreResult<BranchTableDto>.Success(await TableDtoAsync(row, ct));
     }
 
     public async Task<StoreResult<BranchTableDto>> DeactivateTableAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
@@ -334,7 +345,7 @@ public sealed partial class StoreService
         if (!row.IsActive)
         {
             row.Section = await LoadSectionAsync(row.SectionId, ct);
-            return StoreResult<BranchTableDto>.Success(ToTableDto(row, await HasActiveQrAsync(row.Id, ct)));
+            return StoreResult<BranchTableDto>.Success(await TableDtoAsync(row, ct));
         }
         // OB-07 keep-complete: an open branch with dine-in on must keep
         // at least one active table, or dine-in shows with nowhere to
@@ -345,11 +356,12 @@ public sealed partial class StoreService
             return Fail<BranchTableDto>("store.incomplete",
                 "This is the only table left and dine-in is on for this open branch. Turn dine-in off first, or suspend the branch.", 409);
 
-        // Deactivation belongs to the QR lifecycle's serialization domain: it
-        // runs under the same per-table advisory lock as issue and revoke, so a
-        // deactivation racing an issue can never leave an Active QR standing on
-        // an inactive table (independent review, ST-08 P2-2). The table row is
-        // reloaded under the lock — the pre-check state is never trusted inside.
+        // Deactivation stays in the QR lifecycle's serialization domain: it
+        // runs under the same per-table advisory lock as print/replace/revoke,
+        // so a deactivation racing a print is ordered — the print either
+        // completes first or sees the inactive table and refuses (ST-08
+        // P2-2). The table row is reloaded under the lock — the pre-check
+        // state is never trusted inside.
         var strategy = _db.Database.CreateExecutionStrategy();
         try
         {
@@ -363,33 +375,25 @@ public sealed partial class StoreService
                 if (!fresh.IsActive)
                 {
                     fresh.Section = await LoadSectionAsync(fresh.SectionId, ct);
-                    return StoreResult<BranchTableDto>.Success(ToTableDto(fresh, await HasActiveQrAsync(fresh.Id, ct)));
+                    return StoreResult<BranchTableDto>.Success(await TableDtoAsync(fresh, ct));
                 }
 
                 fresh.IsActive = false;
                 Touch(fresh);
-                // Deactivation kills the table's printed code STRUCTURALLY, in
-                // the same save (security ruling, ST-08): the live QR is revoked
-                // with the closed reason "table_deactivated", so reactivation
-                // can never resurrect a code the operator believes is dead — a
-                // fresh issue is required. One mutation, one audit row: the
-                // revocation is a side effect of the table.deactivated row, not
-                // a second audit entry.
-                var liveQr = await LiveQrAsync(fresh.Id, ct);
-                if (liveQr is not null)
-                {
-                    liveQr.Status = BranchTableQrStatus.Revoked;
-                    liveQr.RevokedAtUtc = UtcNow;
-                    liveQr.RevocationReason = "table_deactivated";
-                }
+                // Stable-QR contract (2027-01-02): deactivation does NOT
+                // revoke the table's QR. The printed card simply stops
+                // resolving while the table is inactive (the resolver's
+                // table-active leg) and works again on reactivation — no
+                // reprint, no new card. Killing a card is the owner's
+                // explicit Replace/Revoke, never a side effect here.
                 StageBranchChildAudit(store!, branch, "table.deactivated", "table", fresh.Id, null);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
                 _logger?.LogInformation(
-                    "Table {TableId} of tenant {TenantId} deactivated; its live QR code was revoked with it: {QrRevoked}.",
-                    fresh.Id, tenantId, liveQr is not null);
+                    "Table {TableId} of tenant {TenantId} deactivated; its QR code is kept and stops resolving while inactive.",
+                    fresh.Id, tenantId);
                 fresh.Section = await LoadSectionAsync(fresh.SectionId, ct);
-                return StoreResult<BranchTableDto>.Success(ToTableDto(fresh, hasActiveQr: false));
+                return StoreResult<BranchTableDto>.Success(await TableDtoAsync(fresh, ct));
             });
         }
         catch (DbUpdateConcurrencyException)
@@ -420,7 +424,7 @@ public sealed partial class StoreService
         if (row.IsActive)
         {
             row.Section = await LoadSectionAsync(row.SectionId, ct);
-            return StoreResult<BranchTableDto>.Success(ToTableDto(row, await HasActiveQrAsync(row.Id, ct)));
+            return StoreResult<BranchTableDto>.Success(await TableDtoAsync(row, ct));
         }
         // Reactivation is where a name an inactive table was renamed onto gets
         // arbitrated: the partial unique index would reject the flip, so the
@@ -436,11 +440,13 @@ public sealed partial class StoreService
                     ? TableNameTaken<BranchTableDto>(row.Name) : null) is { } saveFailure)
             return saveFailure;
         row.Section = await LoadSectionAsync(row.SectionId, ct);
-        return StoreResult<BranchTableDto>.Success(ToTableDto(row, hasActiveQr: false));
+        // Real QR state (2027-01-02): deactivation kept the card, so a
+        // reactivated table may already have a live QR again.
+        return StoreResult<BranchTableDto>.Success(await TableDtoAsync(row, ct));
     }
 
     // ---------------------------------------------------------------------------
-    // Table QR codes — issue/rotate/revoke (STR-FR-022)
+    // Table QR codes — print-same/issue, owner replace/revoke (STR-FR-022)
     // ---------------------------------------------------------------------------
 
     /// <summary>MVP-04 (L5-20): staff checked the failed-QR signal and
@@ -471,7 +477,7 @@ public sealed partial class StoreService
             qrRows.Count == 0 ? "No failed QR tries to clear." : "Failed QR tries cleared after staff check.");
         if (await TrySaveTablesAsync<BranchTableDto>(ct) is { } saveFailure) return saveFailure;
         row.Section = await LoadSectionAsync(row.SectionId, ct);
-        return StoreResult<BranchTableDto>.Success(ToTableDto(row, await HasActiveQrAsync(row.Id, ct)));
+        return StoreResult<BranchTableDto>.Success(await TableDtoAsync(row, ct));
     }
 
     public async Task<StoreResult<BranchTableQrDto?>> GetTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
@@ -485,23 +491,38 @@ public sealed partial class StoreService
         if (await GuardTablesBranchAsync<BranchTableQrDto?>(branch.Id, write: false, ct) is { } branchGuard) return branchGuard;
         var table = await TableRowAsync(branch, tableId, ct);
         if (table is null) return TableNotFound<BranchTableQrDto?>();
-        // Metadata only — the token and its hash are never readable back (the
-        // token was disclosed exactly once, at issue). Null means "no live code".
+        // Metadata only — the token and its hash are never readable back
+        // here (print/replace responses carry the token). Null means
+        // "no live code"; QrVersion null on a live row means legacy.
         var live = await LiveQrAsync(table.Id, ct);
         return StoreResult<BranchTableQrDto?>.Success(live is null ? null : ToQrDto(live));
     }
 
     /// <summary>
-    /// Issue-or-rotate as ONE operation (STR-API-003's single POST): no live
-    /// code ⇒ issue; a live code ⇒ it is revoked as "rotated" and the new code
-    /// issued in the same save, so the old token is invalid the moment this
-    /// commits — no grace window, no overlap state. The per-table advisory lock
-    /// serializes concurrent submits (a genuine double-tap becomes two
-    /// sequential rotations, the second's token the sole survivor); the partial
-    /// unique (TableId) WHERE Active is the structural backstop, and any 23505
-    /// escaping the lock maps to store.concurrency_conflict, never a 500. The
-    /// raw token is returned here and NOWHERE else; it is never staged into an
-    /// audit row, a reason field, or a log line (STR-SEC-016).
+    /// Print-same/issue (stable-QR contract, 2027-01-02; STR-API-003's
+    /// single POST): this operation NEVER rotates a live card.
+    ///  - No live code ⇒ issue a stable code at version
+    ///    (max QrVersion for the table ?? 0) + 1.
+    ///  - Live stable code ⇒ re-derive its token and verify the hash
+    ///    against the stored TokenHash; on match return the SAME token
+    ///    (audit table.qr_printed, no rotation — reprinting a tent card
+    ///    can never kill the cards already on tables).
+    ///  - Live stable code but the derivation key changed (hash
+    ///    mismatch) ⇒ 409 store.qr_key_changed; nothing is rotated —
+    ///    the printed card keeps validating (hash-only), and the owner
+    ///    Changes QR (Replace) when a reprint is needed.
+    ///  - Live legacy code (QrVersion null, random token) ⇒ 409
+    ///    store.qr_legacy_reprint_unavailable; the old card still works,
+    ///    the owner Changes QR once to get a reprintable card.
+    ///  - Derivation key missing/short ⇒ 503
+    ///    store.qr_key_not_configured (fail closed; legacy validation
+    ///    is unaffected — it never needs the key).
+    /// The per-table advisory lock serializes concurrent submits; the
+    /// partial unique (TableId) WHERE Active is the structural backstop,
+    /// and any 23505 escaping the lock maps to
+    /// store.concurrency_conflict, never a 500. The raw token is never
+    /// staged into an audit row, a reason field, or a log line
+    /// (STR-SEC-016); the derivation key is never logged either.
     /// </summary>
     public async Task<StoreResult<IssueBranchTableQrResult>> IssueTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
     {
@@ -518,10 +539,8 @@ public sealed partial class StoreService
         if (table is null) return TableNotFound<IssueBranchTableQrResult>();
         if (!table.IsActive)
             return Fail<IssueBranchTableQrResult>("store.invalid_transition",
-                "A QR code cannot be issued for an inactive table; reactivate the table first.", 409);
+                "A QR code cannot be printed for an inactive table; reactivate the table first.", 409);
 
-        var rawToken = TableQrToken.Generate();
-        var tokenHash = TableQrToken.Hash(rawToken);
         var strategy = _db.Database.CreateExecutionStrategy();
         try
         {
@@ -536,38 +555,60 @@ public sealed partial class StoreService
                 // Re-read under the lock: the pre-check state may be stale by the
                 // time this transaction owns the table's QR landscape. The
                 // table's active flag is re-checked HERE, not only at the
-                // pre-check — a deactivation racing this issue takes the same
+                // pre-check — a deactivation racing this print takes the same
                 // lock, and whichever of the two commits second must see the
                 // other's outcome (independent review, ST-08 P2-2).
                 var freshTable = await _db.BranchTables.FirstOrDefaultAsync(x => x.Id == table.Id, ct);
                 if (freshTable is null) return TableNotFound<IssueBranchTableQrResult>();
                 if (!freshTable.IsActive)
                     return Fail<IssueBranchTableQrResult>("store.invalid_transition",
-                        "A QR code cannot be issued for an inactive table; reactivate the table first.", 409);
+                        "A QR code cannot be printed for an inactive table; reactivate the table first.", 409);
                 var live = await LiveQrAsync(table.Id, ct);
-                var rotated = live is not null;
+                if (live is not null && live.QrVersion is null)
+                    return Fail<IssueBranchTableQrResult>("store.qr_legacy_reprint_unavailable",
+                        "This table's QR card is an old-style card and cannot be reprinted. The card on the table still works. The owner must use Change QR once to get a card that can be reprinted.", 409);
+                var key = _tableQrOptions.KeyBytesOrNull();
+                if (key is null) return QrKeyNotConfigured<IssueBranchTableQrResult>();
                 if (live is not null)
                 {
-                    live.Status = BranchTableQrStatus.Revoked;
-                    live.RevokedAtUtc = UtcNow;
-                    live.RevocationReason = "rotated";
+                    // Reprint: re-derive and prove it is the same card
+                    // before handing the token back. A mismatch means
+                    // the server key changed under this card — refuse
+                    // plainly, rotate nothing.
+                    var derived = TableQrToken.DeriveStable(key, tenantId, store!.Id,
+                        branch.Id, table.Id, live.QrVersion!.Value);
+                    if (!string.Equals(TableQrToken.Hash(derived), live.TokenHash, StringComparison.Ordinal))
+                        return Fail<IssueBranchTableQrResult>("store.qr_key_changed",
+                            "This QR card cannot be reprinted because the shop's QR key has changed. The card on the table still works. The owner can use Change QR to make a new card.", 409);
+                    StageBranchChildAudit(store!, branch, "table.qr_printed", "table_qr", live.Id, null);
+                    await _db.SaveChangesAsync(ct);
+                    await tx.CommitAsync(ct);
+                    _logger?.LogInformation("Table QR printed (same card) for table {TableId} of tenant {TenantId}.",
+                        table.Id, tenantId);
+                    return StoreResult<IssueBranchTableQrResult>.Success(
+                        new IssueBranchTableQrResult(ToQrDto(live), derived));
                 }
+                var version = await NextQrVersionAsync(table.Id, ct);
+                var rawToken = TableQrToken.DeriveStable(key, tenantId, store!.Id,
+                    branch.Id, table.Id, version);
                 var row = new BranchTableQr
                 {
                     Id = Guid.NewGuid(), TableId = table.Id, BranchId = branch.Id,
-                    TokenHash = tokenHash, Status = BranchTableQrStatus.Active,
+                    TokenHash = TableQrToken.Hash(rawToken), QrVersion = version,
+                    Status = BranchTableQrStatus.Active,
                     CreatedAtUtc = UtcNow, CreatedBy = ActorId
                 };
                 _db.BranchTableQrs.Add(row);
-                StageBranchChildAudit(store!, branch, rotated ? "table.qr_rotated" : "table.qr_issued",
-                    "table_qr", row.Id, null);
+                StageBranchChildAudit(store!, branch, "table.qr_issued", "table_qr", row.Id, null);
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
-                // Operation + table id ONLY (D-060): the raw token and its hash are
-                // secrets for log purposes exactly as they are for the audit rows.
-                _logger?.LogInformation("Table QR {Operation} for table {TableId} of tenant {TenantId}.",
-                    rotated ? "rotated" : "issued", table.Id, tenantId);
-                return StoreResult<IssueBranchTableQrResult>.Success(new IssueBranchTableQrResult(ToQrDto(row), rawToken));
+                // Operation + table id ONLY (D-060): the raw token, its hash
+                // and the derivation key are secrets for log purposes
+                // exactly as they are for the audit rows.
+                _logger?.LogInformation("Table QR issued for table {TableId} of tenant {TenantId}.",
+                    table.Id, tenantId);
+                return StoreResult<IssueBranchTableQrResult>.Success(
+                    new IssueBranchTableQrResult(ToQrDto(row), rawToken));
             });
         }
         catch (DbUpdateException ex) when (IsUniqueViolation(ex))
@@ -582,7 +623,126 @@ public sealed partial class StoreService
     }
 
     /// <summary>
-    /// Revokes the table's live code. Revocation is the kill switch and is never
+    /// Owner-only Replace ("Change QR", 2027-01-02): the ONE operation
+    /// that kills the live card — fresh store.manage only (endpoint and
+    /// this preamble), so a tables.manage manager can print and pause
+    /// but never change a card. Revokes the live code (closed reason
+    /// "replaced"; a legacy card is replaced exactly the same way) and
+    /// issues the next stable version in the same save, so the old
+    /// token is invalid the moment this commits — no grace window.
+    /// With no live code it simply issues the next version. A missing/
+    /// short derivation key answers 503 BEFORE anything is revoked:
+    /// a failed Replace must never kill the card on the table.
+    /// </summary>
+    public async Task<StoreResult<IssueBranchTableQrResult>> ReplaceTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<IssueBranchTableQrResult>(StorePermissionNames.Manage, fresh: true, ct);
+        if (preambleFailure is not null) return preambleFailure;
+        var (store, storeFailure) = await BranchStoreAsync<IssueBranchTableQrResult>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var branch = await BranchRowAsync(store!, branchId, ct);
+        if (branch is null) return BranchNotFound<IssueBranchTableQrResult>();
+        if (await GuardTablesBranchAsync<IssueBranchTableQrResult>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
+        if (branch.Status == StoreBranchStatus.Closed)
+            return Fail<IssueBranchTableQrResult>("store.invalid_transition", "A Closed branch's table QR codes can no longer be changed.", 409);
+        var table = await TableRowAsync(branch, tableId, ct);
+        if (table is null) return TableNotFound<IssueBranchTableQrResult>();
+        if (!table.IsActive)
+            return Fail<IssueBranchTableQrResult>("store.invalid_transition",
+                "A QR code cannot be changed for an inactive table; reactivate the table first.", 409);
+        var key = _tableQrOptions.KeyBytesOrNull();
+        if (key is null) return QrKeyNotConfigured<IssueBranchTableQrResult>();
+
+        var strategy = _db.Database.CreateExecutionStrategy();
+        try
+        {
+            return await strategy.ExecuteAsync(async () =>
+            {
+                _db.ChangeTracker.Clear();
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                await TakeTableQrLockAsync(table.Id, ct);
+                var freshTable = await _db.BranchTables.FirstOrDefaultAsync(x => x.Id == table.Id, ct);
+                if (freshTable is null) return TableNotFound<IssueBranchTableQrResult>();
+                if (!freshTable.IsActive)
+                    return Fail<IssueBranchTableQrResult>("store.invalid_transition",
+                        "A QR code cannot be changed for an inactive table; reactivate the table first.", 409);
+                var live = await LiveQrAsync(table.Id, ct);
+                if (live is not null)
+                {
+                    live.Status = BranchTableQrStatus.Revoked;
+                    live.RevokedAtUtc = UtcNow;
+                    live.RevocationReason = "replaced";
+                }
+                var version = await NextQrVersionAsync(table.Id, ct);
+                var rawToken = TableQrToken.DeriveStable(key, tenantId, store!.Id,
+                    branch.Id, table.Id, version);
+                var row = new BranchTableQr
+                {
+                    Id = Guid.NewGuid(), TableId = table.Id, BranchId = branch.Id,
+                    TokenHash = TableQrToken.Hash(rawToken), QrVersion = version,
+                    Status = BranchTableQrStatus.Active,
+                    CreatedAtUtc = UtcNow, CreatedBy = ActorId
+                };
+                _db.BranchTableQrs.Add(row);
+                StageBranchChildAudit(store!, branch, "table.qr_replaced", "table_qr", row.Id, null);
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+                _logger?.LogInformation("Table QR replaced for table {TableId} of tenant {TenantId}.",
+                    table.Id, tenantId);
+                return StoreResult<IssueBranchTableQrResult>.Success(
+                    new IssueBranchTableQrResult(ToQrDto(row), rawToken));
+            });
+        }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            _db.ChangeTracker.Clear();
+            return ConcurrencyConflict<IssueBranchTableQrResult>();
+        }
+    }
+
+    /// <summary>
+    /// Pause/resume guest ordering at one table (2027-01-02): the staff
+    /// lever (tables.manage | store.manage, fresh). Idempotent —
+    /// already-in-state succeeds with no save and no audit row (the
+    /// channels no-change precedent). Pausing never touches the QR,
+    /// the session or the bill: the card still resolves (menu/bill
+    /// visible) and Orders refuses only NEW guest order/session
+    /// creation while paused.
+    /// </summary>
+    public async Task<StoreResult<BranchTableDto>> SetTableOrderingPausedAsync(
+        Guid branchId, Guid tableId, bool paused, CancellationToken ct = default)
+    {
+        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchTableDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
+        if (preambleFailure is not null) return preambleFailure;
+        var (store, storeFailure) = await BranchStoreAsync<BranchTableDto>(tenantId, forWrite: true, ct);
+        if (storeFailure is not null) return storeFailure;
+        var branch = await BranchRowAsync(store!, branchId, ct);
+        if (branch is null) return BranchNotFound<BranchTableDto>();
+        if (await GuardTablesBranchAsync<BranchTableDto>(branch.Id, write: true, ct) is { } branchGuard) return branchGuard;
+        if (branch.Status == StoreBranchStatus.Closed)
+            return Fail<BranchTableDto>("store.invalid_transition", "A Closed branch's tables can no longer be changed.", 409);
+        var row = await TableRowAsync(branch, tableId, ct);
+        if (row is null) return TableNotFound<BranchTableDto>();
+        if (row.OrderingPaused == paused)
+        {
+            row.Section = await LoadSectionAsync(row.SectionId, ct);
+            return StoreResult<BranchTableDto>.Success(await TableDtoAsync(row, ct));
+        }
+        row.OrderingPaused = paused;
+        Touch(row);
+        StageBranchChildAudit(store!, branch,
+            paused ? "table.ordering_paused" : "table.ordering_resumed", "table", row.Id, null);
+        if (await TrySaveTablesAsync<BranchTableDto>(ct) is { } saveFailure) return saveFailure;
+        _logger?.LogInformation("Table {TableId} of tenant {TenantId} guest ordering {State}.",
+            row.Id, tenantId, paused ? "paused" : "resumed");
+        row.Section = await LoadSectionAsync(row.SectionId, ct);
+        return StoreResult<BranchTableDto>.Success(await TableDtoAsync(row, ct));
+    }
+
+    /// <summary>
+    /// Revokes the table's live code — OWNER ONLY (2027-01-02: fresh
+    /// store.manage in this preamble and at the endpoint; a tables.manage
+    /// manager is refused). Revocation is the kill switch and is never
     /// blocked by entitlement or capability (neither is consulted here); the
     /// standard freezes still apply (Closed store/branch), and an inactive table
     /// may still have its code revoked — revocation only removes function. A
@@ -594,7 +754,7 @@ public sealed partial class StoreService
     public async Task<StoreResult<BranchTableQrDto>> RevokeTableQrAsync(
         Guid branchId, Guid tableId, RevokeBranchTableQrRequest request, CancellationToken ct = default)
     {
-        var (tenantId, preambleFailure) = await BranchPreambleAnyAsync<BranchTableQrDto>(fresh: true, ct, StorePermissionNames.TablesManage, StorePermissionNames.Manage);
+        var (tenantId, preambleFailure) = await BranchPreambleAsync<BranchTableQrDto>(StorePermissionNames.Manage, fresh: true, ct);
         if (preambleFailure is not null) return preambleFailure;
         var (store, storeFailure) = await BranchStoreAsync<BranchTableQrDto>(tenantId, forWrite: true, ct);
         if (storeFailure is not null) return storeFailure;
@@ -613,10 +773,11 @@ public sealed partial class StoreService
         if (await FirstValidationErrorAsync(_revokeTableQrValidator, request ?? new RevokeBranchTableQrRequest(), ct) is { } qrValidation)
             return Fail<BranchTableQrDto>("store.validation", qrValidation);
 
-        // Revocation takes the same per-table lock as issue and deactivation
-        // (ST-08 P2-2): a revoke racing a rotation must revoke the code that is
-        // live when the lock is held — never stamp "revoked" over a row the
-        // rotation already closed, or miss the successor it just issued. The
+        // Revocation takes the same per-table lock as print/replace and
+        // deactivation (ST-08 P2-2): a revoke racing a replace must revoke
+        // the code that is live when the lock is held — never stamp
+        // "revoked" over a row the replace already closed, or miss the
+        // successor it just issued. The
         // live row is therefore re-read inside the lock, and the no-live-code
         // 404 is answered from that re-read.
         var strategy = _db.Database.CreateExecutionStrategy();
@@ -679,8 +840,30 @@ public sealed partial class StoreService
         => _db.BranchTableQrs.FirstOrDefaultAsync(
             x => x.TableId == tableId && x.Status == BranchTableQrStatus.Active, ct);
 
-    private Task<bool> HasActiveQrAsync(Guid tableId, CancellationToken ct)
-        => _db.BranchTableQrs.AnyAsync(x => x.TableId == tableId && x.Status == BranchTableQrStatus.Active, ct);
+    /// <summary>One table DTO with its real live-QR state (presence +
+    /// stable version; version null on a live row = legacy card).</summary>
+    private async Task<BranchTableDto> TableDtoAsync(BranchTable row, CancellationToken ct)
+    {
+        var live = await _db.BranchTableQrs.AsNoTracking()
+            .Where(x => x.TableId == row.Id && x.Status == BranchTableQrStatus.Active)
+            .Select(x => new { x.QrVersion })
+            .FirstOrDefaultAsync(ct);
+        return ToTableDto(row, live is not null, qrVersion: live?.QrVersion);
+    }
+
+    /// <summary>The next stable QR version for a table: max issued
+    /// version + 1 (legacy rows carry no version and do not count).
+    /// Callers hold the per-table lock, so versions never repeat.</summary>
+    private async Task<int> NextQrVersionAsync(Guid tableId, CancellationToken ct)
+        => (await _db.BranchTableQrs
+            .Where(x => x.TableId == tableId && x.QrVersion != null)
+            .MaxAsync(x => x.QrVersion, ct) ?? 0) + 1;
+
+    /// <summary>The fail-closed derivation-key refusal (2027-01-02):
+    /// plain words, no key material, nothing rotated or revoked.</summary>
+    private static StoreResult<T> QrKeyNotConfigured<T>()
+        => Fail<T>("store.qr_key_not_configured",
+            "Table QR cards cannot be printed right now because the shop's QR key is not set up. Please ask the owner to set it up, then try again.", 503);
 
     /// <summary>The duplicate-arbitration form of a section/table
     /// name (2026-12-16): trimmed, every internal whitespace run
@@ -702,7 +885,7 @@ public sealed partial class StoreService
     }
 
     /// <summary>The per-table advisory lock serializing the table's whole QR
-    /// lifecycle — issue/rotate, revoke, and the QR side of table deactivation —
+    /// lifecycle — print/issue, replace, revoke, and table deactivation —
     /// for one table. Callers must already hold a transaction; on non-PostgreSQL
     /// providers the call is skipped and the partial unique index arbitrates
     /// (the TakeBranchLockAsync precedent).</summary>
@@ -802,11 +985,13 @@ public sealed partial class StoreService
         row.Id, row.BranchId, row.Name, row.DisplayOrder, row.IsActive, row.CreatedAtUtc, row.UpdatedAtUtc);
 
     private static BranchTableDto ToTableDto(BranchTable row, bool hasActiveQr,
-        int failedQrAttemptCount = 0, DateTime? lastFailedQrAttemptAtUtc = null) => new(
+        int failedQrAttemptCount = 0, DateTime? lastFailedQrAttemptAtUtc = null,
+        int? qrVersion = null) => new(
         row.Id, row.BranchId, row.SectionId, row.Section?.Name, row.Name, row.Capacity, row.Notes,
         row.IsActive, hasActiveQr, row.CreatedAtUtc, row.UpdatedAtUtc, failedQrAttemptCount,
-        lastFailedQrAttemptAtUtc);
+        lastFailedQrAttemptAtUtc, row.OrderingPaused, qrVersion);
 
     private static BranchTableQrDto ToQrDto(BranchTableQr row) => new(
-        row.Id, row.TableId, row.Status, row.CreatedAtUtc, row.RevokedAtUtc, row.RevocationReason);
+        row.Id, row.TableId, row.Status, row.CreatedAtUtc, row.RevokedAtUtc, row.RevocationReason,
+        row.QrVersion);
 }

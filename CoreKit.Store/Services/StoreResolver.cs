@@ -519,6 +519,7 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
                 TableId = table.Id,
                 TableName = table.Name,
                 TableIsActive = table.IsActive,
+                TableOrderingPaused = table.OrderingPaused,
                 TableBranchId = table.BranchId,
                 SectionId = table.SectionId,
                 SectionName = section != null ? section.Name : null,
@@ -586,13 +587,19 @@ public sealed class StoreResolver : IStoreResolver, IBranchResolver, IBranchTabl
             .FirstOrDefaultAsync(x => x.TenantId == chain.BranchTenantId
                 && x.BranchId == chain.BranchId, ct);
 
+        // OrderingPaused (2027-01-02) rides the context, it is NOT a
+        // resolution failure: a paused table's card still resolves
+        // (menu/bill visible), the Fail path above is never taken for
+        // it, and no failed-attempt counter moves. Orders refuses new
+        // guest order/session creation while it is set.
         return new TableContextDto(chain.BranchTenantId, chain.StoreId, chain.StoreSlug, chain.StoreName,
             chain.BranchId, chain.BranchCode, chain.BranchName,
             chain.TableId, chain.TableName, chain.SectionId, chain.SectionName,
             digitalMenu,
             verificationRow is null
                 ? null
-                : StoreService.ToDineInVerificationDto(verificationRow));
+                : StoreService.ToDineInVerificationDto(verificationRow),
+            chain.TableOrderingPaused);
     }
 
     // Store/branch QR resolution (A-02, PRD §2.2, D-134): the table

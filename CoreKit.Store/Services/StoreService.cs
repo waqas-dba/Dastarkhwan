@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace CoreKit.Store.Services;
 
@@ -63,6 +64,7 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
     private readonly IBranchAccessGuard? _branchGuard;
     private readonly IMediaReferenceVerifier? _mediaVerifier;
     private readonly int _maxBoundaryPolygonPoints;
+    private readonly TableQrOptions _tableQrOptions;
 
     public StoreService(StoreDbContext db, ICurrentTenant tenant, IHttpContextAccessor http, TimeProvider time,
         ITenantIdLookup? tenantLookup = null, IStorePermissionChecker? permissions = null,
@@ -101,7 +103,8 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
         IValidator<UpdateStoreLocationRequest>? updateStoreLocationValidator = null,
         IConfiguration? configuration = null,
         IValidator<SaveBranchDineInVerificationRequest>? saveDineInVerificationValidator = null,
-        IMediaReferenceVerifier? mediaVerifier = null)
+        IMediaReferenceVerifier? mediaVerifier = null,
+        IOptions<TableQrOptions>? tableQrOptions = null)
     {
         _db = db; _tenant = tenant; _http = http; _time = time; _tenantLookup = tenantLookup; _permissions = permissions;
         _mediaVerifier = mediaVerifier;
@@ -156,6 +159,15 @@ public sealed partial class StoreService : IStoreService, IStoreBrandingMediaRef
             int.TryParse(configuration?["Delivery:MaxZonePolygonPoints"], out var boundaryCap)
                 ? Math.Clamp(boundaryCap, 3, 500)
                 : 100;
+        // Stable table-QR key (2027-01-02): DI supplies the bound options
+        // (AddStore); hand-built instances may pass options directly or
+        // carry the key in IConfiguration. Unwired = no key = the
+        // fail-closed 503 at derive time, never a startup failure.
+        _tableQrOptions = tableQrOptions?.Value
+            ?? new TableQrOptions
+            {
+                DerivationKey = configuration?["Store:TableQr:DerivationKey"]
+            };
         // Optional logger (D-060, Theme G / QA-8): the SubscriptionService precedent —
         // null in direct test construction, supplied by DI in the host. Logging sits at
         // lifecycle/mutation decision points only and complements the audit rows; it

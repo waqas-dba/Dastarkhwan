@@ -658,9 +658,10 @@ public sealed record UpdateBranchSectionRequest(string Name, int DisplayOrder);
 /// optional dumb-label grouping; SectionName is its display echo. Capacity is
 /// informational metadata only — nothing validates party size against it.
 /// HasActiveQr reports whether a live table QR code currently exists for the
-/// table (metadata only — the token itself is disclosed exactly once, at issue).
-/// Deactivation is the only end-of-life: tables are never hard-deleted, and
-/// deactivating a table revokes its live QR in the same save.
+/// table (metadata only). Deactivation is the only end-of-life: tables are
+/// never hard-deleted, and deactivating a table does NOT revoke its QR
+/// (stable-QR contract, 2027-01-02 — the code stops resolving while the
+/// table is inactive and works again on reactivation).
 /// </summary>
 public sealed record BranchTableDto(Guid Id, Guid BranchId, Guid? SectionId, string? SectionName,
     string Name, int? Capacity, string? Notes, bool IsActive, bool HasActiveQr,
@@ -671,7 +672,14 @@ public sealed record BranchTableDto(Guid Id, Guid BranchId, Guid? SectionId, str
     int FailedQrAttemptCount = 0,
     // MVP-04 (L5-20): when the most recent failed QR try happened, so
     // staff can tell fresh probing from an old incident. Null = none.
-    DateTime? LastFailedQrAttemptAtUtc = null);
+    DateTime? LastFailedQrAttemptAtUtc = null,
+    // Stable QR + pause (2027-01-02), appended optional: guest ordering
+    // paused at this table (menu/bill visible, new guest orders refused),
+    // and the live QR's stable version — null with HasActiveQr=true means
+    // a legacy random card (works, cannot be reprinted; owner Replace
+    // mints a reprintable one), null with HasActiveQr=false means no card.
+    bool OrderingPaused = false,
+    int? QrVersion = null);
 
 /// <summary>Creates a table under a branch. SectionId, when supplied, must name a
 /// section OF THE SAME BRANCH — a foreign section answers exactly like a missing
@@ -689,30 +697,31 @@ public sealed record UpdateBranchTableRequest(string Name, Guid? SectionId = nul
     int? Capacity = null, string? Notes = null);
 
 /// <summary>The lifecycle of one issued table QR code (ST-08, STR-DB-005): a code
-/// is Active from issue until it is Revoked — rotation is not a third state: a
-/// rotated predecessor is Revoked with RevocationReason "rotated". There is no
-/// expiry: rotation and revocation are the only lifetime controls.</summary>
+/// is Active from issue until it is Revoked — replacement is not a third state:
+/// a replaced predecessor is Revoked with RevocationReason "replaced" (older
+/// rows may carry the historical "rotated" / "table_deactivated"). There is no
+/// expiry: owner Replace and owner Revoke are the only lifetime controls.</summary>
 public enum BranchTableQrStatus { Active, Revoked }
 
 /// <summary>
 /// The metadata of one table QR code (ST-08). NEVER carries the token or its
-/// hash: the raw token is disclosed exactly once, in
-/// <see cref="IssueBranchTableQrResult"/>, and cannot be re-read — a lost token
-/// is unrecoverable by design and rotation is the recovery (STR-FR-022).
-/// RevocationReason is a closed, server-set value ("rotated", "revoked",
-/// "table_deactivated"), never client input.
+/// hash. QrVersion (appended, 2027-01-02): set = stable card, reprintable
+/// byte-identical through the print operation; null = legacy random card,
+/// which still validates but can never be reprinted.
+/// RevocationReason is a closed, server-set value, never client input.
 /// </summary>
 public sealed record BranchTableQrDto(Guid Id, Guid TableId, BranchTableQrStatus Status,
-    DateTime CreatedAtUtc, DateTime? RevokedAtUtc, string? RevocationReason);
+    DateTime CreatedAtUtc, DateTime? RevokedAtUtc, string? RevocationReason,
+    int? QrVersion = null);
 
 /// <summary>
-/// The result of issuing (or rotating) a table QR code: the new code's metadata
-/// plus the RAW TOKEN, disclosed here and nowhere else, exactly once. The token
-/// is 256 bits of CSPRNG output, base64url-encoded (43 characters); only its
-/// SHA-256 hash is ever stored. Issue and rotate are ONE operation (STR-API-003's
-/// single POST): with no live code it issues; with a live code it revokes that
-/// code as "rotated" and issues the new one in the same save, so the old token
-/// is invalid the moment the operation commits — there is no grace window.
+/// The result of issuing / reprinting / replacing a table QR code: the code's
+/// metadata plus the RAW TOKEN (43-char base64url; only its SHA-256 hash is
+/// ever stored). Stable-QR contract (2027-01-02): the print operation
+/// (IssueTableQrAsync) issues a stable code when none is live and otherwise
+/// re-derives and returns the SAME token — it never rotates. ReplaceTableQrAsync
+/// (owner only) is the one operation that kills the live card and mints the
+/// next version; the old token is invalid the moment it commits.
 /// </summary>
 public sealed record IssueBranchTableQrResult(BranchTableQrDto Qr, string RawToken);
 
@@ -828,7 +837,12 @@ public sealed record TableContextDto(Guid TenantId, Guid StoreId, string StoreSl
     // validate summary projection (which exposes policy/areaMode/
     // maxAccuracyMeters only — geometry never leaves this trusted
     // shape). Null = no row saved = disabled + qr_only.
-    BranchDineInVerificationDto? Verification = null);
+    BranchDineInVerificationDto? Verification = null,
+    // Table ordering pause (2027-01-02), appended: a paused table still
+    // RESOLVES (menu and bill stay visible — pause is not a resolution
+    // failure and never counts as a failed QR attempt); Orders refuses
+    // new guest order/session creation while it is set.
+    bool OrderingPaused = false);
 
 /// <summary>
 /// Table-context resolution for other modules (ST-08): given the raw token from
@@ -1960,9 +1974,11 @@ public interface IStoreService
     // Sections, tables and table QR codes (ST-08, STR-FR-020/021/022). Every id
     // is resolved strictly inside the caller's own store and branch: a foreign
     // section or table is indistinguishable from a missing one (store.not_found).
-    // Sections are dumb labels; tables are furniture (no occupancy, no delete);
-    // QR issue is issue-or-rotate as one operation and the raw token is returned
-    // by that operation only, exactly once.
+    // Sections are dumb labels; tables are furniture (no occupancy, no delete).
+    // Stable QR (2027-01-02): IssueTableQrAsync is print-same/issue and never
+    // rotates; ReplaceTableQrAsync and RevokeTableQrAsync are OWNER ONLY
+    // (fresh store.manage); SetTableOrderingPausedAsync is the staff pause
+    // lever (tables.manage | store.manage).
 
     Task<StoreResult<IReadOnlyList<BranchSectionDto>>> ListSectionsAsync(Guid branchId, CancellationToken ct = default);
     Task<StoreResult<BranchSectionDto>> CreateSectionAsync(Guid branchId, CreateBranchSectionRequest request, CancellationToken ct = default);
@@ -1975,8 +1991,27 @@ public interface IStoreService
     Task<StoreResult<BranchTableDto>> DeactivateTableAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
     Task<StoreResult<BranchTableDto>> ActivateTableAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
     Task<StoreResult<BranchTableQrDto?>> GetTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
+    /// <summary>Print-same/issue (2027-01-02): no live code ⇒ issue the
+    /// next stable version; live stable code ⇒ return the SAME token,
+    /// no rotation; live legacy code ⇒ 409
+    /// store.qr_legacy_reprint_unavailable; derivation key missing/short
+    /// ⇒ 503 store.qr_key_not_configured; key changed under a live
+    /// stable code ⇒ 409 store.qr_key_changed.</summary>
     Task<StoreResult<IssueBranchTableQrResult>> IssueTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default);
+    /// <summary>Owner-only Replace ("Change QR"): revokes the live code
+    /// (reason "replaced", legacy included) and issues the next stable
+    /// version. Default body keeps test fakes compiling; StoreService
+    /// implements it.</summary>
+    Task<StoreResult<IssueBranchTableQrResult>> ReplaceTableQrAsync(Guid branchId, Guid tableId, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<IssueBranchTableQrResult>.Fail("store.not_found", "Table was not found.", 404));
+    /// <summary>Owner-only revoke (fresh store.manage; a tables.manage
+    /// manager is refused).</summary>
     Task<StoreResult<BranchTableQrDto>> RevokeTableQrAsync(Guid branchId, Guid tableId, RevokeBranchTableQrRequest request, CancellationToken ct = default);
+    /// <summary>Pause/resume guest ordering at one table (idempotent;
+    /// tables.manage | store.manage). Default body keeps test fakes
+    /// compiling; StoreService implements it.</summary>
+    Task<StoreResult<BranchTableDto>> SetTableOrderingPausedAsync(Guid branchId, Guid tableId, bool paused, CancellationToken ct = default)
+        => Task.FromResult(StoreResult<BranchTableDto>.Fail("store.not_found", "Table was not found.", 404));
     /// <summary>MVP-04 (L5-20): clears the failed-QR counter + last-try
     /// time for one table after staff have checked it (setup surface
     /// only — never a suspicious-queue item). Default body keeps test

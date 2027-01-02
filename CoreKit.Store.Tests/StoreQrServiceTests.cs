@@ -7,6 +7,7 @@ using CoreKit.Store.Persistence;
 using CoreKit.Store.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Options;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
 using CoreKit.Store.Tests.Support;
@@ -14,9 +15,11 @@ using CoreKit.Store.Tests.Support;
 namespace CoreKit.Store.Tests;
 
 /// <summary>
-/// ST-08 table-QR coverage (STR-FR-022, STR-SEC-003/007, §C.8 G-group): the
-/// issue/rotate/revoke lifecycle (256-bit CSPRNG token, SHA-256 hash-only
-/// storage, rotation invalidates immediately, deactivation kills the code) and
+/// ST-08 table-QR coverage (STR-FR-022, STR-SEC-003/007, §C.8 G-group) under
+/// the stable-QR contract (2027-01-02): print-same/issue never rotates,
+/// owner-only Replace/Revoke, legacy cards validate but cannot reprint,
+/// deactivation keeps the card, pause stops new guest ordering only —
+/// SHA-256 hash-only storage throughout, and
 /// table-context resolution through ITableContextResolver — where EVERY
 /// rejection reason must answer the same null, so no validity oracle exists.
 /// The aggregate pin at the end runs every failure reason and asserts the
@@ -55,10 +58,15 @@ public sealed class StoreQrServiceTests : IDisposable
     /// call silently loses the actor (D-093).</summary>
     private IHttpContextAccessor Accessor() => _accessor ??= new TestHttpContextAccessor(_actor);
 
-    private StoreService Service(IStorePermissionChecker? checker = null) => new(
+    /// <summary>Test-only derivation key (32+ bytes; never a real secret).</summary>
+    private const string TestQrKey = "test-only-table-qr-derivation-key-0123456789";
+    private const string OtherQrKey = "test-only-other-table-qr-key-9876543210abcd";
+
+    private StoreService Service(IStorePermissionChecker? checker = null, string? qrKey = TestQrKey) => new(
         _db, _tenant, Accessor(), _time, new FakeTenantIdLookup(_knownTenants),
         checker ?? new FakeStorePermissionChecker(allowAll: true),
-        new StoreEntitlementGate(_entitlements), _tenantStatus);
+        new StoreEntitlementGate(_entitlements), _tenantStatus,
+        tableQrOptions: Options.Create(new TableQrOptions { DerivationKey = qrKey }));
 
     private ITableContextResolver Resolver() => new StoreResolver(_db, _tenantStatus, new StoreEntitlementGate(_entitlements));
 
@@ -166,17 +174,21 @@ public sealed class StoreQrServiceTests : IDisposable
 
         var first = await IssueAsync(branch.Id, t1.Id);
         var second = await IssueAsync(branch.Id, t2.Id);
-        var rotated = await IssueAsync(branch.Id, t1.Id);
+        // Reprint is byte-identical (never rotates); owner Replace is
+        // the one operation that mints a different token.
+        var reprinted = await IssueAsync(branch.Id, t1.Id);
+        var replaced = (await Service().ReplaceTableQrAsync(branch.Id, t1.Id)).Value!.RawToken;
 
         Assert.NotEqual(first, second);
-        Assert.NotEqual(first, rotated);
-        Assert.NotEqual(second, rotated);
+        Assert.Equal(first, reprinted);
+        Assert.NotEqual(first, replaced);
+        Assert.NotEqual(second, replaced);
         var hashes = await _db.BranchTableQrs.Select(x => x.TokenHash).ToListAsync();
         Assert.Equal(hashes.Count, hashes.Distinct().Count());
     }
 
     [Fact]
-    public async Task A_second_issue_while_one_is_active_behaves_as_rotation()
+    public async Task A_second_print_while_one_is_active_returns_the_same_card_without_rotating()
     {
         var (_, branch) = await SetupAsync();
         var table = await CreateTableAsync(branch.Id);
@@ -185,16 +197,41 @@ public sealed class StoreQrServiceTests : IDisposable
         var second = await Service().IssueTableQrAsync(branch.Id, table.Id);
 
         Assert.True(second.IsSuccess, second.Failure?.Message);
-        Assert.NotEqual(first, second.Value!.RawToken);
+        Assert.Equal(first, second.Value!.RawToken); // byte-identical reprint
+        Assert.Equal(1, second.Value.Qr.QrVersion);
         var rows = await _db.BranchTableQrs.Where(x => x.TableId == table.Id).ToListAsync();
-        Assert.Equal(2, rows.Count);
-        var old = Assert.Single(rows, x => x.Status == BranchTableQrStatus.Revoked);
-        Assert.Equal("rotated", old.RevocationReason);
-        Assert.NotNull(old.RevokedAtUtc);
-        Assert.Equal(ExpectedHash(first), old.TokenHash);
-        Assert.Single(rows, x => x.Status == BranchTableQrStatus.Active);
+        var row = Assert.Single(rows); // no rotation, no successor row
+        Assert.Equal(BranchTableQrStatus.Active, row.Status);
+        Assert.Equal(1, row.QrVersion);
         Assert.Equal(1, await AuditCountAsync(branch.Id, "table.qr_issued"));
-        Assert.Equal(1, await AuditCountAsync(branch.Id, "table.qr_rotated"));
+        Assert.Equal(1, await AuditCountAsync(branch.Id, "table.qr_printed"));
+        Assert.Equal(0, await AuditCountAsync(branch.Id, "table.qr_rotated"));
+        // List/Get populate the stable version + pause flag.
+        var listed = Assert.Single((await Service().ListTablesAsync(branch.Id)).Value!,
+            x => x.Id == table.Id);
+        Assert.True(listed.HasActiveQr);
+        Assert.Equal(1, listed.QrVersion);
+        Assert.False(listed.OrderingPaused);
+        Assert.Equal(1, (await Service().GetTableQrAsync(branch.Id, table.Id)).Value!.QrVersion);
+    }
+
+    [Fact]
+    public async Task The_stable_token_is_the_contracted_hmac_derivation()
+    {
+        var (tenantId, branch) = await SetupAsync();
+        var table = await CreateTableAsync(branch.Id);
+
+        var raw = await IssueAsync(branch.Id, table.Id);
+
+        // Independent recomputation of the contract formula:
+        // base64url(HMACSHA256(key, "dastarkhwan:table-qr:v1:{tenant:N}:
+        // {store:N}:{branch:N}:{table:N}:{version}")).
+        var message = Encoding.UTF8.GetBytes(
+            $"dastarkhwan:table-qr:v1:{tenantId:N}:{branch.StoreId:N}:{branch.Id:N}:{table.Id:N}:1");
+        var expected = Convert.ToBase64String(
+                HMACSHA256.HashData(Encoding.UTF8.GetBytes(TestQrKey), message))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        Assert.Equal(expected, raw);
     }
 
     [Fact]
@@ -224,28 +261,34 @@ public sealed class StoreQrServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Deactivating_a_table_revokes_its_live_qr_in_the_same_save()
+    public async Task Deactivating_a_table_keeps_its_qr_and_reactivation_restores_it()
     {
         var (_, branch) = await SetupTradingAsync();
         var table = await CreateTableAsync(branch.Id);
         var raw = await IssueAsync(branch.Id, table.Id);
         Assert.NotNull(await Resolver().ResolveTableContextAsync(raw));
 
-        Assert.True((await Service().DeactivateTableAsync(branch.Id, table.Id)).IsSuccess);
+        var deactivated = await Service().DeactivateTableAsync(branch.Id, table.Id);
 
+        Assert.True(deactivated.IsSuccess, deactivated.Failure?.Message);
+        Assert.True(deactivated.Value!.HasActiveQr); // card kept, reported honestly
+        Assert.Equal(1, deactivated.Value.QrVersion);
         var row = await _db.BranchTableQrs.SingleAsync(x => x.TableId == table.Id);
-        Assert.Equal(BranchTableQrStatus.Revoked, row.Status);
-        Assert.Equal("table_deactivated", row.RevocationReason);
-        Assert.NotNull(row.RevokedAtUtc);
-        // One mutation, one audit row: the revocation is a side effect, not a
-        // second entry.
+        Assert.Equal(BranchTableQrStatus.Active, row.Status); // NOT revoked
+        Assert.Null(row.RevocationReason);
+        Assert.Null(row.RevokedAtUtc);
         Assert.Equal(1, await AuditCountAsync(branch.Id, "table.deactivated"));
         Assert.Equal(0, await AuditCountAsync(branch.Id, "table.qr_revoked"));
+        // While inactive the card does not resolve (table-active leg)…
         Assert.Null(await Resolver().ResolveTableContextAsync(raw));
-        // Reactivation does NOT resurrect the code — a fresh issue is required.
-        Assert.True((await Service().ActivateTableAsync(branch.Id, table.Id)).IsSuccess);
-        Assert.Null(await Resolver().ResolveTableContextAsync(raw));
-        Assert.Null((await Service().GetTableQrAsync(branch.Id, table.Id)).Value);
+        // …and reactivation restores the SAME card — no reprint needed,
+        // and a reprint still returns the identical token.
+        var activated = await Service().ActivateTableAsync(branch.Id, table.Id);
+        Assert.True(activated.IsSuccess, activated.Failure?.Message);
+        Assert.True(activated.Value!.HasActiveQr);
+        Assert.Equal(1, activated.Value.QrVersion);
+        Assert.NotNull(await Resolver().ResolveTableContextAsync(raw));
+        Assert.Equal(raw, await IssueAsync(branch.Id, table.Id));
     }
 
     [Fact]
@@ -326,7 +369,8 @@ public sealed class StoreQrServiceTests : IDisposable
         var (_, branch) = await SetupAsync();
         var table = await CreateTableAsync(branch.Id);
         var first = await IssueAsync(branch.Id, table.Id);
-        var second = await IssueAsync(branch.Id, table.Id); // rotate
+        var second = await IssueAsync(branch.Id, table.Id); // reprint (same token)
+        Assert.Equal(first, second);
         Assert.True((await Service().RevokeTableQrAsync(branch.Id, table.Id,
             new RevokeBranchTableQrRequest("reprint"))).IsSuccess);
 
@@ -509,12 +553,12 @@ public sealed class StoreQrServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task A_rotated_away_token_fails_and_the_new_token_resolves()
+    public async Task A_replaced_away_token_fails_and_the_new_token_resolves()
     {
         var (_, branch) = await SetupTradingAsync();
         var table = await CreateTableAsync(branch.Id);
         var oldRaw = await IssueAsync(branch.Id, table.Id);
-        var newRaw = await IssueAsync(branch.Id, table.Id);
+        var newRaw = (await Service().ReplaceTableQrAsync(branch.Id, table.Id)).Value!.RawToken;
 
         Assert.Null(await Resolver().ResolveTableContextAsync(oldRaw));
         Assert.NotNull(await Resolver().ResolveTableContextAsync(newRaw));
@@ -614,7 +658,7 @@ public sealed class StoreQrServiceTests : IDisposable
     public async Task Every_validation_failure_reason_produces_the_identical_outcome()
     {
         // The oracle-freedom pin this round is judged by: unknown, malformed,
-        // revoked, rotated-away, inactive-table, non-Active-branch,
+        // revoked, replaced-away, inactive-table, non-Active-branch,
         // suspended-store, unconfigured, unentitled and suspended-tenant all
         // answer the SAME null — there is no shape left to distinguish them by.
         var (tenantId, branch) = await SetupTradingAsync();
@@ -630,8 +674,8 @@ public sealed class StoreQrServiceTests : IDisposable
 
         var rotatedTable = await CreateTableAsync(branch.Id, "T-O");
         var rotatedRaw = await IssueAsync(branch.Id, rotatedTable.Id);
-        await IssueAsync(branch.Id, rotatedTable.Id);
-        outcomes.Add(await Resolver().ResolveTableContextAsync(rotatedRaw));         // rotated away
+        Assert.True((await Service().ReplaceTableQrAsync(branch.Id, rotatedTable.Id)).IsSuccess);
+        outcomes.Add(await Resolver().ResolveTableContextAsync(rotatedRaw));         // replaced away
 
         var inactiveTable = await CreateTableAsync(branch.Id, "T-I");
         var inactiveRaw = await IssueAsync(branch.Id, inactiveTable.Id);
@@ -667,5 +711,209 @@ public sealed class StoreQrServiceTests : IDisposable
         // the failures above were state, not token damage.
         Assert.True((await Service().ReactivateAsync(new ChangeStoreStatusRequest())).IsSuccess);
         Assert.NotNull(await Resolver().ResolveTableContextAsync(liveRaw));
+    }
+
+    // ------------------------------------------------- stable QR + pause
+
+    /// <summary>Seeds a pre-stable legacy card directly: random token,
+    /// hash stored, QrVersion null — exactly the rows production holds.</summary>
+    private async Task<string> SeedLegacyQrAsync(Guid branchId, Guid tableId)
+    {
+        var raw = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        _db.BranchTableQrs.Add(new BranchTableQr
+        {
+            Id = Guid.NewGuid(), TableId = tableId, BranchId = branchId,
+            TokenHash = ExpectedHash(raw), QrVersion = null,
+            Status = BranchTableQrStatus.Active,
+            CreatedAtUtc = _time.GetUtcNow().UtcDateTime, CreatedBy = _actor
+        });
+        await _db.SaveChangesAsync();
+        return raw;
+    }
+
+    [Fact]
+    public async Task A_legacy_card_validates_but_cannot_be_reprinted_until_the_owner_replaces_it()
+    {
+        var (_, branch) = await SetupTradingAsync();
+        var table = await CreateTableAsync(branch.Id);
+        var legacyRaw = await SeedLegacyQrAsync(branch.Id, table.Id);
+
+        // Legacy validation is unaffected by the stable contract.
+        Assert.NotNull(await Resolver().ResolveTableContextAsync(legacyRaw));
+        var listed = Assert.Single((await Service().ListTablesAsync(branch.Id)).Value!,
+            x => x.Id == table.Id);
+        Assert.True(listed.HasActiveQr);
+        Assert.Null(listed.QrVersion); // live + null version = legacy
+
+        // Reprint refuses plainly and rotates nothing.
+        var reprint = await Service().IssueTableQrAsync(branch.Id, table.Id);
+        Assert.False(reprint.IsSuccess);
+        Assert.Equal("store.qr_legacy_reprint_unavailable", reprint.Failure!.Code);
+        Assert.Equal(409, reprint.Failure.HttpStatus);
+        Assert.Contains("still works", reprint.Failure.Message);
+        Assert.Contains("Change QR", reprint.Failure.Message);
+        var row = await _db.BranchTableQrs.SingleAsync(x => x.TableId == table.Id);
+        Assert.Equal(BranchTableQrStatus.Active, row.Status);
+        Assert.NotNull(await Resolver().ResolveTableContextAsync(legacyRaw));
+
+        // Owner Replace works for legacy too: old card dies, new stable
+        // card (version 1) resolves and reprints byte-identical.
+        var replaced = await Service().ReplaceTableQrAsync(branch.Id, table.Id);
+        Assert.True(replaced.IsSuccess, replaced.Failure?.Message);
+        Assert.Equal(1, replaced.Value!.Qr.QrVersion);
+        Assert.NotEqual(legacyRaw, replaced.Value.RawToken);
+        Assert.Null(await Resolver().ResolveTableContextAsync(legacyRaw));
+        Assert.NotNull(await Resolver().ResolveTableContextAsync(replaced.Value.RawToken));
+        Assert.Equal(replaced.Value.RawToken, await IssueAsync(branch.Id, table.Id));
+        var rows = await _db.BranchTableQrs.Where(x => x.TableId == table.Id).ToListAsync();
+        Assert.Equal("replaced",
+            Assert.Single(rows, x => x.Status == BranchTableQrStatus.Revoked).RevocationReason);
+        Assert.Equal(1, await AuditCountAsync(branch.Id, "table.qr_replaced"));
+    }
+
+    [Fact]
+    public async Task Replace_and_revoke_are_owner_only_while_print_and_pause_allow_a_manager()
+    {
+        var (_, branch) = await SetupTradingAsync();
+        var table = await CreateTableAsync(branch.Id);
+        var raw = await IssueAsync(branch.Id, table.Id);
+        // A Manager: tables.manage (+ view), NO store.manage.
+        var manager = new FakeStorePermissionChecker(allowAll: false,
+            StorePermissionNames.TablesManage, StorePermissionNames.TablesView);
+
+        // Print-same and pause are manager work.
+        var printed = await Service(manager).IssueTableQrAsync(branch.Id, table.Id);
+        Assert.True(printed.IsSuccess, printed.Failure?.Message);
+        Assert.Equal(raw, printed.Value!.RawToken);
+        Assert.True((await Service(manager)
+            .SetTableOrderingPausedAsync(branch.Id, table.Id, paused: true)).IsSuccess);
+        Assert.True((await Service(manager)
+            .SetTableOrderingPausedAsync(branch.Id, table.Id, paused: false)).IsSuccess);
+
+        // Replace and Revoke refuse the manager and touch nothing.
+        var replace = await Service(manager).ReplaceTableQrAsync(branch.Id, table.Id);
+        Assert.False(replace.IsSuccess);
+        Assert.Equal("store.forbidden", replace.Failure!.Code);
+        Assert.Equal(403, replace.Failure.HttpStatus);
+        var revoke = await Service(manager).RevokeTableQrAsync(
+            branch.Id, table.Id, new RevokeBranchTableQrRequest());
+        Assert.False(revoke.IsSuccess);
+        Assert.Equal("store.forbidden", revoke.Failure!.Code);
+        Assert.Equal(403, revoke.Failure.HttpStatus);
+        var row = await _db.BranchTableQrs.SingleAsync(x => x.TableId == table.Id);
+        Assert.Equal(BranchTableQrStatus.Active, row.Status);
+        Assert.NotNull(await Resolver().ResolveTableContextAsync(raw));
+        Assert.Equal(0, await AuditCountAsync(branch.Id, "table.qr_replaced"));
+        Assert.Equal(0, await AuditCountAsync(branch.Id, "table.qr_revoked"));
+
+        // The owner (store.manage) can do both.
+        Assert.True((await Service().ReplaceTableQrAsync(branch.Id, table.Id)).IsSuccess);
+        Assert.True((await Service().RevokeTableQrAsync(
+            branch.Id, table.Id, new RevokeBranchTableQrRequest())).IsSuccess);
+    }
+
+    [Fact]
+    public async Task Pausing_a_table_keeps_it_resolving_with_the_pause_flag_and_no_failed_attempt()
+    {
+        var (_, branch) = await SetupTradingAsync();
+        var table = await CreateTableAsync(branch.Id);
+        var raw = await IssueAsync(branch.Id, table.Id);
+        var manager = new FakeStorePermissionChecker(allowAll: false,
+            StorePermissionNames.TablesManage, StorePermissionNames.TablesView);
+
+        var paused = await Service(manager)
+            .SetTableOrderingPausedAsync(branch.Id, table.Id, paused: true);
+        Assert.True(paused.IsSuccess, paused.Failure?.Message);
+        Assert.True(paused.Value!.OrderingPaused);
+        Assert.True(paused.Value.HasActiveQr);
+        Assert.Equal(1, paused.Value.QrVersion);
+
+        // Idempotent: pausing again succeeds, no second audit row.
+        Assert.True((await Service(manager)
+            .SetTableOrderingPausedAsync(branch.Id, table.Id, paused: true)).IsSuccess);
+        Assert.Equal(1, await AuditCountAsync(branch.Id, "table.ordering_paused"));
+
+        // The card still resolves (menu visible), carrying the flag,
+        // and resolution is NOT a failed attempt.
+        var context = await Resolver().ResolveTableContextAsync(raw);
+        Assert.NotNull(context);
+        Assert.True(context!.OrderingPaused);
+        var qrRow = await _db.BranchTableQrs.SingleAsync(x => x.TableId == table.Id);
+        Assert.Equal(0, qrRow.FailedAttemptCount);
+        Assert.Null(qrRow.LastFailedAttemptAtUtc);
+        var listed = Assert.Single((await Service().ListTablesAsync(branch.Id)).Value!,
+            x => x.Id == table.Id);
+        Assert.True(listed.OrderingPaused);
+
+        // Resume is equally idempotent and audited once.
+        var resumed = await Service(manager)
+            .SetTableOrderingPausedAsync(branch.Id, table.Id, paused: false);
+        Assert.True(resumed.IsSuccess, resumed.Failure?.Message);
+        Assert.False(resumed.Value!.OrderingPaused);
+        Assert.True((await Service(manager)
+            .SetTableOrderingPausedAsync(branch.Id, table.Id, paused: false)).IsSuccess);
+        Assert.Equal(1, await AuditCountAsync(branch.Id, "table.ordering_resumed"));
+        Assert.False((await Resolver().ResolveTableContextAsync(raw))!.OrderingPaused);
+    }
+
+    [Fact]
+    public async Task A_missing_or_short_derivation_key_fails_closed_503_and_legacy_validation_is_unaffected()
+    {
+        var (_, branch) = await SetupTradingAsync();
+        var table = await CreateTableAsync(branch.Id);
+        var legacyTable = await CreateTableAsync(branch.Id, "T-L");
+        var legacyRaw = await SeedLegacyQrAsync(branch.Id, legacyTable.Id);
+
+        foreach (var badKey in new string?[] { null, "", "too-short" })
+        {
+            var issue = await Service(qrKey: badKey).IssueTableQrAsync(branch.Id, table.Id);
+            Assert.False(issue.IsSuccess);
+            Assert.Equal("store.qr_key_not_configured", issue.Failure!.Code);
+            Assert.Equal(503, issue.Failure.HttpStatus);
+            var replace = await Service(qrKey: badKey).ReplaceTableQrAsync(branch.Id, legacyTable.Id);
+            Assert.False(replace.IsSuccess);
+            Assert.Equal("store.qr_key_not_configured", replace.Failure!.Code);
+            Assert.Equal(503, replace.Failure.HttpStatus);
+        }
+        // Nothing was issued, and the failed Replace did not kill the
+        // legacy card: it still validates (validation needs no key).
+        Assert.Empty(await _db.BranchTableQrs.Where(x => x.TableId == table.Id).ToListAsync());
+        var legacyRow = await _db.BranchTableQrs.SingleAsync(x => x.TableId == legacyTable.Id);
+        Assert.Equal(BranchTableQrStatus.Active, legacyRow.Status);
+        Assert.NotNull(await Resolver().ResolveTableContextAsync(legacyRaw));
+
+        // With the key set, issue works immediately.
+        Assert.True((await Service().IssueTableQrAsync(branch.Id, table.Id)).IsSuccess);
+    }
+
+    [Fact]
+    public async Task A_changed_derivation_key_refuses_reprint_409_but_the_card_keeps_working()
+    {
+        var (_, branch) = await SetupTradingAsync();
+        var table = await CreateTableAsync(branch.Id);
+        var raw = await IssueAsync(branch.Id, table.Id);
+
+        // Key rotated under the printed card: reprint refuses plainly,
+        // rotates nothing, and guests keep resolving the same card.
+        var reprint = await Service(qrKey: OtherQrKey).IssueTableQrAsync(branch.Id, table.Id);
+        Assert.False(reprint.IsSuccess);
+        Assert.Equal("store.qr_key_changed", reprint.Failure!.Code);
+        Assert.Equal(409, reprint.Failure.HttpStatus);
+        Assert.Contains("still works", reprint.Failure.Message);
+        var row = await _db.BranchTableQrs.SingleAsync(x => x.TableId == table.Id);
+        Assert.Equal(BranchTableQrStatus.Active, row.Status);
+        Assert.Equal(1, row.QrVersion);
+        Assert.NotNull(await Resolver().ResolveTableContextAsync(raw));
+
+        // Owner Replace under the new key mints version 2; reprint
+        // under the new key is byte-identical again.
+        var replaced = await Service(qrKey: OtherQrKey).ReplaceTableQrAsync(branch.Id, table.Id);
+        Assert.True(replaced.IsSuccess, replaced.Failure?.Message);
+        Assert.Equal(2, replaced.Value!.Qr.QrVersion);
+        Assert.Null(await Resolver().ResolveTableContextAsync(raw));
+        Assert.NotNull(await Resolver().ResolveTableContextAsync(replaced.Value.RawToken));
+        var reprinted = await Service(qrKey: OtherQrKey).IssueTableQrAsync(branch.Id, table.Id);
+        Assert.Equal(replaced.Value.RawToken, reprinted.Value!.RawToken);
     }
 }

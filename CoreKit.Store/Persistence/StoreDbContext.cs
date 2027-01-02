@@ -269,6 +269,9 @@ public sealed class StoreDbContext : DbContext
             e.Property(x => x.Name).HasMaxLength(160).IsRequired();
             e.Property(x => x.NormalizedName).HasMaxLength(160).IsRequired();
             e.Property(x => x.Notes).HasMaxLength(500);
+            // Guest-ordering pause (2027-01-02): existing tables are
+            // not paused — the column default is the existing-row truth.
+            e.Property(x => x.OrderingPaused).HasDefaultValue(false);
             e.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             // Unique among ACTIVE tables only (STR-FR-021): deactivation frees
             // the name for reuse. Bare-boolean filter — the portable form the

@@ -26,6 +26,13 @@ public static class StoreServiceCollectionExtensions
             throw new InvalidOperationException("ConnectionStrings:Default is required for the Store module.");
         services.AddHttpContextAccessor();
         services.AddMemoryCache();
+        // Stable table-QR derivation key (2027-01-02), the DeliveryOptions
+        // pattern: bound here from "Store:TableQr". Deliberately NO
+        // ValidateOnStart — a missing/short key fails closed at
+        // issue/reprint/replace time (503 store.qr_key_not_configured),
+        // never at startup, and legacy QR validation needs no key.
+        services.AddOptions<TableQrOptions>()
+            .Bind(configuration.GetSection(TableQrOptions.SectionName));
         var pooledConnection = ApplyDatabaseOptions(connection, configuration, out var retryOnFailure, out var maxRetryAttempts);
         services.AddDbContext<StoreDbContext>(options => options.UseNpgsql(pooledConnection, npgsql =>
         {

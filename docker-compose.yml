@@ -157,6 +157,12 @@ services:
       # Canonical base minted into printed QR payloads; never derived
       # from the request Host. Typically https://<APP_HOST>.
       PublicStorefront__BaseUrl: ${PUBLIC_STOREFRONT_BASE_URL:?Set PUBLIC_STOREFRONT_BASE_URL - see docker-compose.env.example}
+      # Stable table-QR derivation key (secret, 32+ bytes; generate:
+      # openssl rand -base64 48). Blank = QR print/issue/replace fail
+      # closed with 503; legacy cards keep validating. Do not rotate
+      # casually — printed stable cards keep working, reprint then
+      # needs the owner to Change QR once.
+      Store__TableQr__DerivationKey: ${TABLE_QR_DERIVATION_KEY:-}
       # --- Email (verification / password-reset links) ---
       # Production provider is Smtp unless EMAIL_PROVIDER says otherwise.
       # Provider-conditional fail-fast at app startup: the SELECTED

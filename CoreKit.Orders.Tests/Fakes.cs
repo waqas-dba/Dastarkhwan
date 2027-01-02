@@ -394,11 +394,12 @@ public sealed class FakeTableContextResolver : ITableContextResolver
     public TableContextDto AddTable(string token, Guid tenantId, Guid storeId, Guid branchId, Guid tableId,
         string slug = "al-noor", string branchCode = "main", bool digitalMenuEnabled = true,
         BranchDineInVerificationDto? verification = null,
-        string tableName = "Table 1", string? sectionName = null)
+        string tableName = "Table 1", string? sectionName = null,
+        bool orderingPaused = false)
     {
         var context = new TableContextDto(tenantId, storeId, slug, "Al Noor",
             branchId, branchCode, "Main Branch", tableId, tableName, null, sectionName,
-            digitalMenuEnabled, verification);
+            digitalMenuEnabled, verification, orderingPaused);
         _contexts[token] = context;
         return context;
     }

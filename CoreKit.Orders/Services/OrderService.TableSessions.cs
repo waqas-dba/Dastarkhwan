@@ -72,6 +72,17 @@ public sealed partial class OrderService
     private const string TableNotOpenMessage =
         "This table is not open for ordering right now. Please ask our staff for help.";
 
+    /// <summary>Table ordering pause (2027-01-02): staff paused guest
+    /// ordering at this table. The card still resolves (menu/bill
+    /// visible, existing session and staff manual orders unaffected);
+    /// only NEW guest order/session creation is refused, with these
+    /// plain words. Distinct code, answered only after the token +
+    /// digital-menu legs resolved — it reveals nothing validate did
+    /// not already show the token holder (orderingPaused).</summary>
+    private const string TableOrderingPausedCode = "orders.table_ordering_paused";
+    private const string TableOrderingPausedMessage =
+        "Ordering is paused at this table. Please ask your waiter.";
+
     private async Task<TableSession?> LoadSessionAsync(Guid sessionId, bool tracking, CancellationToken ct)
     {
         var q = _db.TableSessions.AsQueryable();
@@ -753,6 +764,16 @@ public sealed partial class OrderService
                 }
             }
         }
+        // Table ordering pause (2027-01-02): refuse NEW guest orders
+        // (and therefore new guest sittings) while paused. Placed
+        // AFTER the idempotent-replay leg above — a retry of an order
+        // already placed still returns that order — and before terms/
+        // session creation, so a paused send creates nothing. The
+        // existing session, its bill and staff manual orders never
+        // pass through here and are unaffected.
+        if (context.OrderingPaused)
+            return Fail<PublicOrderPlacementDto>(
+                TableOrderingPausedCode, TableOrderingPausedMessage, 409);
         var publishedTerms = await _orderingTerms.GetPublishedOrderingTermsAsync(context.TenantId, context.StoreId, ct);
         if (publishedTerms is not null && !string.Equals(request.AcceptedTermsContentSha256,
                 publishedTerms.ContentSha256, StringComparison.OrdinalIgnoreCase))
@@ -1113,7 +1134,12 @@ public sealed partial class OrderService
         using var tenantScope = EnterPublicTenantScope(context.TenantId);
         var verificationGated = context.Verification?.Policy
             is DineInVerificationPolicies.Check or DineInVerificationPolicies.Strict;
-        if (!IsWaiterActivation(context) && allowAutoOpen && !verificationGated)
+        // Table ordering pause (2027-01-02): a fresh scan must not
+        // auto-open a sitting while paused — join-only reporting, so
+        // an existing session/bill still shows and no new sitting is
+        // created. Placement refuses with the plain paused words.
+        if (!context.OrderingPaused
+            && !IsWaiterActivation(context) && allowAutoOpen && !verificationGated)
         {
             var ensured = await EnsureScanSessionAsync(context, ct);
             return ensured.Session?.Status;

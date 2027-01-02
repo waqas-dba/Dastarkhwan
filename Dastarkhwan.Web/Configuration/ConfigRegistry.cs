@@ -97,6 +97,10 @@ public static class ConfigRegistry
         P("ForwardedHeaders:KnownProxies", "required outside Development", "", "ForwardedHeaders__KnownProxies__0"),
         P("Cors:AllowedOrigins", "optional same-origin", "", "Cors__AllowedOrigins__0"),
         P("PublicStorefront:BaseUrl", "required in production", "PUBLIC_STOREFRONT_BASE_URL", "PublicStorefront__BaseUrl"),
+        // Stable table-QR derivation key (2027-01-02): secret; unset =
+        // QR print/issue/replace fail closed 503, legacy validation
+        // unaffected. Never rotate casually (see DEVELOPMENT_SETUP.md).
+        S("Store:TableQr:DerivationKey", "for stable table QR print/issue/replace (32+ bytes)", "TABLE_QR_DERIVATION_KEY", "Store__TableQr__DerivationKey"),
 
         // Public runtime config served at GET /runtime-config.
         P("Map:TileUrl", "optional (OSM default in client)", "MAP_TILE_URL", "Map__TileUrl"),

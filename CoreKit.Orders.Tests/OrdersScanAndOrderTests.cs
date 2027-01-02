@@ -272,4 +272,78 @@ public sealed class OrdersScanAndOrderTests : IDisposable
         Assert.Equal(10, await OrderCountAsync());
         Assert.Equal(1, await SessionCountAsync());
     }
+
+    [Fact]
+    public async Task Paused_table_refuses_new_guest_orders_and_sittings_but_session_bill_and_staff_are_unaffected()
+    {
+        var s = Build();
+        RegisterScan(s);
+        // A sitting with a placed order exists before the pause.
+        var placed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "pause-before-1"));
+        Assert.True(placed.IsSuccess, placed.Failure?.Code);
+        Assert.Equal(1, await SessionCountAsync());
+        var session = await _db.TableSessions.IgnoreQueryFilters().AsNoTracking().SingleAsync();
+
+        // Staff pause the table (context now carries OrderingPaused).
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId,
+            orderingPaused: true);
+
+        // New guest order refused with the plain paused words; nothing
+        // created. Exact replay of the already-placed order still
+        // returns it (not a new order).
+        var refused = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "pause-after-1"));
+        Assert.False(refused.IsSuccess);
+        Assert.Equal("orders.table_ordering_paused", refused.Failure!.Code);
+        Assert.Equal("Ordering is paused at this table. Please ask your waiter.",
+            refused.Failure.Message);
+        Assert.Equal(409, refused.Failure.HttpStatus);
+        Assert.Equal(1, await OrderCountAsync());
+        var replay = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "pause-before-1"));
+        Assert.True(replay.IsSuccess, replay.Failure?.Code);
+        Assert.Equal(placed.Value!.OrderNumber, replay.Value!.OrderNumber);
+        Assert.Equal(1, await OrderCountAsync());
+
+        // Existing session + bill unaffected; validate state reports
+        // the live sitting and creates no new one.
+        Assert.Equal(TableSessionStatus.Open,
+            await s.Service.GetPublicTableSessionStateAsync(Token));
+        Assert.Equal(1, await SessionCountAsync());
+        var bill = await s.Service.GetPublicTableSessionBillAsync(
+            new PublicTableBillRequest(Token));
+        Assert.True(bill.IsSuccess, bill.Failure?.Code);
+        Assert.Single(bill.Value!.Orders);
+
+        // Staff manual order into the session still works while paused.
+        var staffOrder = await s.Service.AddSessionOrderAsync(session.Id,
+            new CreateSessionOrderRequest(
+                new[] { new OrderLineRequest(s.BurgerItemId, s.LargeVariantId, new[] { s.CheeseId }, 1) },
+                IdempotencyKey: OrdersSeed.PadKey("pause-staff-1")));
+        Assert.True(staffOrder.IsSuccess, staffOrder.Failure?.Code);
+        Assert.Equal(2, await OrderCountAsync());
+
+        // Resume: guest ordering works again into the same sitting.
+        RegisterScan(s);
+        var resumed = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "pause-resumed-1"));
+        Assert.True(resumed.IsSuccess, resumed.Failure?.Code);
+        Assert.Equal(1, await SessionCountAsync());
+        Assert.Equal(3, await OrderCountAsync());
+    }
+
+    [Fact]
+    public async Task Paused_table_with_no_sitting_creates_none_on_scan_or_send()
+    {
+        var s = Build();
+        _tableContexts.AddTable(Token, s.TenantId, s.StoreId, s.BranchId, _tableId,
+            orderingPaused: true);
+
+        // Fresh scan: no auto-open while paused.
+        Assert.Null(await s.Service.GetPublicTableSessionStateAsync(Token));
+        Assert.Equal(0, await SessionCountAsync());
+        // Send: plain paused refusal, still no sitting/order.
+        var refused = await s.Service.PlacePublicDineInOrderAsync(QrOrder(s, "pause-none-1"));
+        Assert.False(refused.IsSuccess);
+        Assert.Equal("orders.table_ordering_paused", refused.Failure!.Code);
+        Assert.Equal(0, await SessionCountAsync());
+        Assert.Equal(0, await OrderCountAsync());
+    }
 }

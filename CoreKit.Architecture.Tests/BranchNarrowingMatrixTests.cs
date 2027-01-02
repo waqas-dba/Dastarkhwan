@@ -180,7 +180,16 @@ public sealed class BranchNarrowingMatrixTests
         // 18th: GET /customer-policies/{kind}/versions/{version}
         // (tenant-only historical-version read, same guard).
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|store.view"] = 18,
-        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.manage"] = 13,
+        // 13 -> 14 (2027-01-02 stable table QR + pause): qr/revoke
+        // re-permissioned tables.manage|store.manage -> store.manage
+        // only (owner-only; -1), qr/replace added store.manage only
+        // (owner-only, not branch-allowable; +0), pause-ordering and
+        // resume-ordering added tables.manage|store.manage (+2).
+        // Narrowing: SetTableOrderingPausedAsync runs the same
+        // GuardTablesBranchAsync branch guard as every table write
+        // (tenant store.manage or tables.manage for THIS branch);
+        // replace/revoke re-check fresh tenant store.manage in-layer.
+        ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.manage"] = 14,
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs|tables.view"] = 4,
         ["Dastarkhwan.Integration/Endpoints/TenantEndpointExtensions.cs|tenants.members.read"] = 1,
         // D-173 Printing: settings read (store/orders/kitchen view),

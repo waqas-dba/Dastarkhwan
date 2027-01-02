@@ -5,6 +5,7 @@ using CoreKit.Store.Services;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Xunit;
 using CoreKit.Store.Tests.Support;
 
@@ -47,7 +48,12 @@ public sealed class StoreSessionSettingsAndQrAttemptsTests : IDisposable
     private StoreService Service() => new(
         _db, _tenant, Accessor(), _time, new FakeTenantIdLookup(_knownTenants),
         new FakeStorePermissionChecker(allowAll: true),
-        new StoreEntitlementGate(_entitlements), _tenantStatus);
+        new StoreEntitlementGate(_entitlements), _tenantStatus,
+        // Stable QR (2027-01-02): test-only derivation key.
+        tableQrOptions: Options.Create(new TableQrOptions
+        {
+            DerivationKey = "test-only-table-qr-derivation-key-0123456789"
+        }));
 
     private ITableContextResolver Resolver(ILogger<StoreResolver>? logger = null)
         => new StoreResolver(_db, _tenantStatus, new StoreEntitlementGate(_entitlements), logger: logger);

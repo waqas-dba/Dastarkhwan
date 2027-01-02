@@ -260,8 +260,10 @@ public sealed class BranchSection
 /// Capacity is informational metadata only; Notes is the operator's own text.
 /// There is no occupancy or reservation state here and there never will be in
 /// Store — that is the Order module's domain. End-of-life is deactivation only
-/// (no hard delete: order history will reference tables), and deactivating a
-/// table revokes its live QR code in the same save. Grandchild row: no TenantId,
+/// (no hard delete: order history will reference tables); deactivation does
+/// NOT touch the table's QR code (stable-QR contract, 2027-01-02 — the code
+/// simply stops resolving while the table is inactive and works again on
+/// reactivation). Grandchild row: no TenantId,
 /// no tenant filter — reached through the filtered branch (STR-SEC-004).
 /// </summary>
 public sealed class BranchTable
@@ -286,6 +288,13 @@ public sealed class BranchTable
     public int? Capacity { get; set; }
     public string? Notes { get; set; }
     public bool IsActive { get; set; } = true;
+    /// <summary>Guest ordering paused at this table (2027-01-02): the
+    /// printed QR still resolves and the menu/bill stay visible, but
+    /// Orders refuses NEW guest orders/session creation; staff manual
+    /// orders and an existing session/bill are unaffected. A plain
+    /// staff lever (tables.manage), not lifecycle: independent of
+    /// IsActive and of the QR code.</summary>
+    public bool OrderingPaused { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }
@@ -296,12 +305,15 @@ public sealed class BranchTable
 
 /// <summary>
 /// One issued table QR code (ST-08, STR-DB-005), in the append-only mould of
-/// Identity's RefreshToken: issue appends a row, rotation revokes the live row
-/// (RevocationReason "rotated") and appends its successor, revocation closes the
-/// live row — history is never rewritten and a revoked code can never revive
-/// (a reactivated table needs a fresh issue). ONLY the SHA-256 hash of the token
-/// is stored (lowercase hex, 64 chars — the raw 256-bit token exists solely in
-/// the issue response); the UNIQUE(TokenHash) index is the validation hot path.
+/// Identity's RefreshToken: issue appends a row, owner Replace revokes the live
+/// row (RevocationReason "replaced") and appends its successor, revocation
+/// closes the live row — history is never rewritten and a revoked code can
+/// never revive. Stable codes (QrVersion set, 2027-01-02) derive their token
+/// deterministically (HMAC in TableQrToken) so the SAME card
+/// can be reprinted without rotating; legacy codes (QrVersion null) carry a
+/// random token that can never be re-derived. ONLY the SHA-256 hash of the
+/// token is stored (lowercase hex, 64 chars — the raw token exists solely in
+/// issue/print responses); the UNIQUE(TokenHash) index is the validation hot path.
 /// BranchId is denormalized from the table at issue (a plain value, no FK — the
 /// branch already cascades through the table) and cross-checked against the
 /// table's branch at validation. At most one Active row per table, structurally
@@ -315,12 +327,21 @@ public sealed class BranchTableQr
     public BranchTable Table { get; set; } = null!;
     public Guid BranchId { get; set; }
     public string TokenHash { get; set; } = null!;
+    /// <summary>Stable-QR version (2027-01-02): set = the token derives
+    /// from (tenant, store, branch, table, this version) under the
+    /// server derivation key and can be reprinted byte-identical;
+    /// null = legacy random token (pre-stable rows), which still
+    /// validates but can never be reprinted. Versions only ever
+    /// increase per table (max + 1 at issue/replace), so a replaced
+    /// card's token can never be re-derived as a future live code.</summary>
+    public int? QrVersion { get; set; }
     public BranchTableQrStatus Status { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public Guid? CreatedBy { get; set; }
     public DateTime? RevokedAtUtc { get; set; }
-    /// <summary>Closed, server-set value only: "rotated", "revoked" or
-    /// "table_deactivated". Client text never lands here (an operator's free-text
+    /// <summary>Closed, server-set value only: "replaced", "revoked", or
+    /// the historical "rotated" / "table_deactivated" on pre-2027-01-02
+    /// rows. Client text never lands here (an operator's free-text
     /// note goes to the audit row, never to this column).</summary>
     public string? RevocationReason { get; set; }
     /// <summary>Failed validation attempts against THIS token (D-126, B-15):

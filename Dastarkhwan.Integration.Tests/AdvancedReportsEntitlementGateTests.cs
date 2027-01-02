@@ -6,9 +6,11 @@ using Xunit;
 namespace Dastarkhwan.Integration.Tests;
 
 /// <summary>
-/// reports.advanced (owner 2026-12-20): the five detailed report
-/// routes require the entitlement, fail closed; the basic summary
-/// and orders export are never gated (source pin below).
+/// reports.advanced (owner 2026-12-20): the detailed report
+/// routes (five unpaged + three paged reports &amp; customers
+/// reads) require the entitlement, fail closed; the basic
+/// summary, hourly income, today live summary and orders export
+/// are never gated (source pin below).
 /// </summary>
 public sealed class AdvancedReportsEntitlementGateTests
 {
@@ -115,24 +117,29 @@ public sealed class AdvancedReportsEntitlementGateTests
     }
 
     [Fact]
-    public void Only_the_five_detailed_reports_carry_the_gate()
+    public void Only_the_detailed_reports_carry_the_gate()
     {
-        // Source pin: summary + hourly-income (basic Today reporting,
-        // owner 2027-01-01 Basic-visible like the summary it
-        // reconciles with) and export.csv (own data) must never gain
-        // the reports.advanced leg; each detailed report route must
-        // carry it exactly once. A route's block is its own MapGet
-        // statement (up to the terminating ';'), not everything up to
-        // the next route — the next route's explanatory comment must
-        // not leak into this route's pin.
+        // Source pin: summary + hourly-income + today-live-summary
+        // (basic Today reporting, owner 2027-01-01 Basic-visible
+        // like the summary it reconciles with) and export.csv (own
+        // data) must never gain the reports.advanced leg; each
+        // detailed report route must carry it exactly once — the
+        // five unpaged reads plus the three paged reports &
+        // customers reads (2026-12-31), eight in total. A route's
+        // block is its own MapGet statement (up to the terminating
+        // ';'), not everything up to the next route — the next
+        // route's explanatory comment must not leak into this
+        // route's pin.
         var path = Path.Combine(FindSolutionDirectory(),
             "Dastarkhwan.Integration", "Endpoints", "OrdersEndpointExtensions.cs");
         var source = File.ReadAllText(path);
-        Assert.Equal(5, source.Split(".RequireAdvancedReportsEntitlement()").Length - 1);
+        Assert.Equal(8, source.Split(".RequireAdvancedReportsEntitlement()").Length - 1);
         foreach (var route in new[]
                  {
                      "/reports/daily", "/reports/branches", "/reports/payment-methods",
                      "/reports/top-products", "/reports/staff-activity",
+                     "/reports/top-products-page", "/reports/branches-page",
+                     "/reports/staff-activity-page",
                  })
         {
             var start = source.IndexOf($"group.MapGet(\"{route}\"", StringComparison.Ordinal);
@@ -141,7 +148,8 @@ public sealed class AdvancedReportsEntitlementGateTests
             var block = source[start..(end < 0 ? source.Length : end)];
             Assert.Contains(".RequireAdvancedReportsEntitlement()", block);
         }
-        foreach (var route in new[] { "/summary", "/hourly-income", "/export.csv" })
+        foreach (var route in new[]
+                 { "/summary", "/hourly-income", "/today-live-summary", "/export.csv" })
         {
             var start = source.IndexOf($"group.MapGet(\"{route}\"", StringComparison.Ordinal);
             Assert.True(start >= 0, route);

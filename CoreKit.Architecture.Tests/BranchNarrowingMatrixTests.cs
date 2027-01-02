@@ -106,6 +106,16 @@ public sealed class BranchNarrowingMatrixTests
             // proof: OrdersHourlyIncomeTests
             // The_branch_filter_and_branch_only_scope_narrow_the_buckets.
             "CoreKit.Orders/Services/OrderService.Reporting.cs",
+            // Reports & customers (2026-12-31, orders.view +6 /
+            // tenants.members.read +6): customer book + book-summary
+            // narrow in CustomerBookBaseAsync (AuthorizedBranchesAsync;
+            // a branchId outside the authorized set answers empty,
+            // never widened), customer spend via CustomerVisibleAsync,
+            // top-products-page confines to authorized branches in
+            // its query, and branches-page / staff-activity-page
+            // delegate to the already-narrowed GetBranchComparisonAsync
+            // / GetStaffActivityAsync in OrderService.Reporting.cs.
+            "CoreKit.Orders/Services/OrderService.ReportsCustomers.cs",
             "CoreKit.Payments/Services/PaymentsService.cs",
         },
         ["Dastarkhwan.Integration/Endpoints/StoreEndpointExtensions.cs"] = new[]
@@ -207,10 +217,17 @@ public sealed class BranchNarrowingMatrixTests
         // summary: GET /orders/today-live-summary, same money gate
         // and AuthorizedBranchesAsync narrowing as hourly income;
         // an unassigned branchId answers 403, never narrowed).
+        // 25 -> 31 orders.view and 21 -> 27 tenants.members.read
+        // (2026-12-31 reports & customers: GET
+        // /orders/reports/top-products-page, /reports/branches-page,
+        // /reports/staff-activity-page, /customers/book,
+        // /customers/book-summary, /customers/{id}/spend — same
+        // orders.view AND (billing.view OR tenants.members.read)
+        // gate; narrowing evidence above).
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.update"] = 18,
-        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.view"] = 25,
+        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|orders.view"] = 31,
         ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|payments.confirm"] = 2,
-        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|tenants.members.read"] = 21,
+        ["Dastarkhwan.Integration/Endpoints/OrdersEndpointExtensions.cs|tenants.members.read"] = 27,
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|orders.view"] = 2,
         ["Dastarkhwan.Integration/Endpoints/PaymentsEndpointExtensions.cs|payments.confirm"] = 3,
         // 9 = branch update/address/location (3) + delivery

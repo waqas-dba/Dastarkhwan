@@ -4,6 +4,8 @@ using CoreKit.Identity.Contracts;
 using CoreKit.Store.Contracts;
 using CoreKit.Subscription.Contracts;
 using CoreKit.Tenant.Abstractions;
+using CoreKit.Tenant.Common;
+using CoreKit.Tenant.Models;
 using Dastarkhwan.Integration.Authorization;
 using Dastarkhwan.Integration.Onboarding;
 using Microsoft.AspNetCore.Builder;
@@ -33,6 +35,21 @@ public static class SubscriptionEndpointExtensions
         group.MapGet("/current", async (ISubscriptionService service, ITenantService tenants, CancellationToken ct) =>
             ToHttp(await TenantNameEnricher.EnrichCurrentAsync(await service.GetCurrentAsync(ct), tenants, ct)))
             .RequireAuthorization().RequireAccessPermission("subscription.view");
+        // Billing details (Plan & bills, owner 2027-01-02): who the
+        // bill is for and where it goes. The optional fields live in
+        // the existing tenant-settings store under billing.* keys —
+        // no new table — composed here because Subscription owns no
+        // tenant-settings fact; ShopName is the tenant's own name
+        // (the TenantNameEnricher precedent), read-only here. Own
+        // tenant only (no tenant id in route): the resolved tenant
+        // is the only shop either route can touch. The settings
+        // service re-checks tenants.settings.read/update in-layer,
+        // so the effective holder is the owner (the one template
+        // carrying both subscription.* and tenants.settings.*).
+        group.MapGet("/billing-details", GetBillingDetailsAsync)
+            .RequireAuthorization().RequireAccessPermission("subscription.view");
+        group.MapPut("/billing-details", UpdateBillingDetailsAsync)
+            .RequireAuthorization().RequireAccessPermission("subscription.manage").RequireRateLimiting("tenant.write");
         // J-09: the tenant's own active agreement (no tenant id in route).
         group.MapGet("/agreement", async (ISubscriptionService service, CancellationToken ct) =>
             ToHttp(await service.GetMyAgreementAsync(ct)))
@@ -803,6 +820,178 @@ public static class SubscriptionEndpointExtensions
                 : row).ToList()
         };
     }
+
+    // ---- Billing details -------------------------------------------------
+    // Tenant-setting keys for the optional billing fields. The key
+    // shape obeys the settings service's own pattern (lowercase,
+    // dot-separated); values are the trimmed field text, and an
+    // absent key is the one representation of "not set".
+    private const string BillingLegalNameKey = "billing.legal-name";
+    private const string BillingEmailKey = "billing.email";
+    private const string BillingMobileKey = "billing.mobile";
+    private const string BillingAddressKey = "billing.address";
+    private const string BillingTaxNumberKey = "billing.tax-number";
+
+    private static async Task<IResult> GetBillingDetailsAsync(
+        ITenantSettingsService settings, ITenantService tenants,
+        ICurrentTenant tenant, CancellationToken ct)
+    {
+        if (!tenant.IsResolved || tenant.Id is not { } tenantId)
+            return FromTenantError(TenantErrors.TenantRequired);
+
+        var current = await tenants.GetCurrentAsync(ct);
+        if (!current.IsSuccess) return FromTenantError(current.Error!);
+
+        var listed = await settings.ListAsync(tenantId, ct);
+        if (!listed.IsSuccess) return FromTenantError(listed.Error!);
+
+        string? Value(string key) => listed.Value
+            .FirstOrDefault(s => s.Key == key)?.Value is { } value
+            && !string.IsNullOrWhiteSpace(value)
+                ? value.Trim()
+                : null;
+
+        return Results.Ok(new BillingDetailsDto(
+            Value(BillingLegalNameKey),
+            current.Value!.Name,
+            Value(BillingEmailKey),
+            Value(BillingMobileKey),
+            Value(BillingAddressKey),
+            Value(BillingTaxNumberKey)));
+    }
+
+    private static async Task<IResult> UpdateBillingDetailsAsync(
+        UpdateBillingDetailsRequest? request, ITenantSettingsService settings,
+        ITenantService tenants, ICurrentTenant tenant, CancellationToken ct)
+    {
+        if (!tenant.IsResolved || tenant.Id is not { } tenantId)
+            return FromTenantError(TenantErrors.TenantRequired);
+
+        request ??= new UpdateBillingDetailsRequest();
+        var legalName = Trimmed(request.LegalName);
+        var billingEmail = Trimmed(request.BillingEmail);
+        var billingMobile = Trimmed(request.BillingMobile);
+        var address = Trimmed(request.Address);
+        var taxNumber = Trimmed(request.TaxNumber);
+
+        // Optional fields: empty never errors (it clears); a value
+        // that is present must fit its plain limit/shape. Every
+        // failure rides in one response (OB-09 field errors), the
+        // first message as the detail.
+        var errors = new List<(string Field, string Message)>();
+        if (legalName is { Length: > 160 })
+            errors.Add(("legalName", "Legal name is too long (max 160 characters)."));
+        if (billingEmail is not null && billingEmail.Length > 254)
+            errors.Add(("billingEmail", "Billing email is too long (max 254 characters)."));
+        else if (billingEmail is not null && !IsEmailShape(billingEmail))
+            errors.Add(("billingEmail",
+                "Enter a valid billing email, for example name@example.com."));
+        if (billingMobile is not null && billingMobile.Length > 20)
+            errors.Add(("billingMobile", "Billing mobile is too long (max 20 characters)."));
+        else if (billingMobile is not null && !IsMobileShape(billingMobile))
+            errors.Add(("billingMobile",
+                "Enter a valid mobile number, for example 0300 1234567."));
+        if (address is { Length: > 500 })
+            errors.Add(("address", "Address is too long (max 500 characters)."));
+        if (taxNumber is { Length: > 40 })
+            errors.Add(("taxNumber", "Tax number is too long (max 40 characters)."));
+        if (errors.Count > 0)
+            return CanonicalProblem.Create(
+                "subscription", "subscription.billing_details_invalid",
+                errors[0].Message, StatusCodes.Status400BadRequest,
+                CanonicalProblem.ErrorsExtension(errors));
+
+        // Shop name first: it proves the tenant resolves before any
+        // setting is touched, and the answer carries it back.
+        var current = await tenants.GetCurrentAsync(ct);
+        if (!current.IsSuccess) return FromTenantError(current.Error!);
+
+        var fields = new (string Key, string? Value)[]
+        {
+            (BillingLegalNameKey, legalName),
+            (BillingEmailKey, billingEmail),
+            (BillingMobileKey, billingMobile),
+            (BillingAddressKey, address),
+            (BillingTaxNumberKey, taxNumber),
+        };
+
+        // Non-empty values save all-or-nothing in one SetMany; empty
+        // values remove their key. Removing a key that was never set
+        // answers NotFound from the settings service — that is the
+        // already-clear state, not an error (a genuinely missing
+        // tenant has already failed the GetCurrentAsync above).
+        var toSet = fields.Where(f => f.Value is not null)
+            .ToDictionary(f => f.Key, f => f.Value!);
+        if (toSet.Count > 0)
+        {
+            var saved = await settings.SetManyAsync(
+                tenantId, new SetTenantSettingsRequest { Values = toSet }, ct);
+            if (!saved.IsSuccess) return FromTenantError(saved.Error!);
+        }
+        foreach (var (key, _) in fields.Where(f => f.Value is null))
+        {
+            var removed = await settings.RemoveAsync(tenantId, key, ct);
+            if (!removed.IsSuccess
+                && removed.Error!.Kind != TenantErrorKind.NotFound)
+                return FromTenantError(removed.Error);
+        }
+
+        return Results.Ok(new BillingDetailsDto(
+            legalName, current.Value!.Name, billingEmail, billingMobile,
+            address, taxNumber));
+    }
+
+    private static string? Trimmed(string? value)
+        => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>Simple email shape only: one @, a non-empty local
+    /// part, and a dotted domain — no spaces anywhere. Deliverability
+    /// is not claimed; the field is where bills are sent, and a typo
+    /// is the owner's to fix, not a verification flow.</summary>
+    private static bool IsEmailShape(string value)
+    {
+        if (value.Any(char.IsWhiteSpace)) return false;
+        var at = value.IndexOf('@');
+        if (at <= 0 || at != value.LastIndexOf('@')) return false;
+        var domain = value[(at + 1)..];
+        return domain.Length >= 3
+            && domain.Contains('.')
+            && !domain.StartsWith('.')
+            && !domain.EndsWith('.')
+            && !domain.Contains("..", StringComparison.Ordinal);
+    }
+
+    /// <summary>Pakistani-mobile-ish shape: digits with an optional
+    /// leading +, spaces and dashes as separators, 10-15 digits in
+    /// total (0300 1234567 and +92 300 1234567 both fit).</summary>
+    private static bool IsMobileShape(string value)
+    {
+        var digits = 0;
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (char.IsAsciiDigit(c)) digits++;
+            else if (c == '+' && i == 0) { /* country-code marker */ }
+            else if (c is ' ' or '-') { /* separator */ }
+            else return false;
+        }
+        return digits is >= 10 and <= 15;
+    }
+
+    /// <summary>Tenant-service failures in the canonical envelope
+    /// (the EmployeeEndpointExtensions FromTenantError shape): the
+    /// tenant vocabulary's own code/message, the status its kind
+    /// maps to, field errors riding along — nothing internal added.</summary>
+    private static IResult FromTenantError(TenantError error)
+        => CanonicalProblem.Create("tenant", error.Code, error.Message, error.Kind switch
+        {
+            TenantErrorKind.NotFound => StatusCodes.Status404NotFound,
+            TenantErrorKind.Conflict => StatusCodes.Status409Conflict,
+            TenantErrorKind.Unauthorized => StatusCodes.Status401Unauthorized,
+            TenantErrorKind.Forbidden => StatusCodes.Status403Forbidden,
+            _ => StatusCodes.Status400BadRequest
+        }, CanonicalProblem.ErrorsExtension(
+            error.FieldErrors?.Select(e => (e.Field, e.Message))));
 
     private static IResult ToHttp<T>(SubscriptionResult<T> result)
         => result.IsSuccess ? (result.Value is null ? Results.Content("null", "application/json") : Results.Ok(result.Value)) : CanonicalProblem.Create(

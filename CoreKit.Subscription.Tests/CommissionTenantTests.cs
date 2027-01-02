@@ -301,7 +301,11 @@ public sealed class CommissionTenantTests : IDisposable
 
     /// <summary>Bare statement row in a named issuance state
     /// (P2-3): PendingIssuance carries the pre-credit amount due
-    /// and no invoice; NotRequired is zero-net, never invoiced.</summary>
+    /// and no invoice; NotRequired is zero-net, never invoiced.
+    /// A negative amount is a credit statement in its real shape
+    /// (gross 0, manual net negative, CreditEarned = -net,
+    /// AmountDueAtIssue 0) — the statement check constraints
+    /// refuse a negative gross/due row outright.</summary>
     private Guid SeedBareStatement(Guid subscriptionId,
         string issuanceState, DateTime periodStart, DateTime periodEnd,
         decimal amount)
@@ -312,11 +316,14 @@ public sealed class CommissionTenantTests : IDisposable
             SubscriptionId = subscriptionId, Kind = "Canonical",
             OperationKey = $"seed:{Guid.NewGuid():N}",
             PeriodStartUtc = periodStart, PeriodEndUtc = periodEnd,
-            Currency = "PKR", GrossCommission = amount,
-            ReversalTotal = 0m, ManualAdjustmentNet = 0m,
+            Currency = "PKR", GrossCommission = Math.Max(amount, 0m),
+            ReversalTotal = 0m,
+            ManualAdjustmentNet = Math.Min(amount, 0m),
             PreCreditNetAmount = amount, CommissionCreditApplied = 0m,
-            OverpaymentCreditApplied = 0m, CreditEarned = 0m,
-            AmountDueAtIssue = amount, AccrualCount = amount > 0 ? 1 : 0,
+            OverpaymentCreditApplied = 0m,
+            CreditEarned = Math.Max(-amount, 0m),
+            AmountDueAtIssue = Math.Max(amount, 0m),
+            AccrualCount = amount > 0 ? 1 : 0,
             AdjustmentCount = 0, OpenExceptionCountAtIssue = 0,
             Status = "Issued", IssuanceState = issuanceState,
             InvoiceId = null,
